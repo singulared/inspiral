@@ -1,0 +1,53 @@
+# inspiral
+
+inspiral is an inference engine written in Rust for one class of hardware: AMD Strix Halo (Ryzen AI Max, the
+`gfx1151` integrated GPU with unified memory). It tests one idea: an engine built for the exact hardware and the
+exact model can run a large mixture-of-experts model faster than a general engine can.
+
+## Status
+
+Early. The repository holds a workspace skeleton and no working model yet.
+
+## Plan
+
+The first model is **Qwen4-35B-A3B**. The work is done in this order:
+
+1. A CPU reference implementation, one component at a time: Gated DeltaNet, the sparse attention with its block
+   indexer, the gated residual, the n-gram embedding, the MoE router and the MTP layer. Each component is checked
+   against the outputs of Hugging Face transformers on small random configurations, so the tests need no weights.
+   The reference is written from the model's published description and configuration; transformers is used as a
+   test oracle only.
+2. The tokenizer.
+3. A safetensors loader, and later a GGUF loader.
+4. GPU kernels for the parts that are new in Qwen4, each with a standalone test against the CPU reference.
+5. An EXL3 converter in Rust, with the CPU reference as its calibration front end.
+
+The GPU runtime (the HIP executor, memory management, the recorder and the kernels it serves) is developed
+separately. It moves into this repository when its current refactoring is complete. Gated DeltaNet and the MoE on
+the GPU wait for that move.
+
+## Layout
+
+| Path           | Contents                                           |
+| -------------- | -------------------------------------------------- |
+| `crates/qwen4` | `inspiral-qwen4`: the CPU reference for Qwen4      |
+
+## Building
+
+A stable Rust toolchain, version 1.100 or later (there are no tests yet):
+
+```sh
+cargo build --workspace
+```
+
+## License
+
+Licensed under either of
+
+- the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)), or
+- the MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you,
+as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

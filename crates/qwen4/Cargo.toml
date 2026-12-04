@@ -1,0 +1,12 @@
+[package]
+name = "inspiral-qwen4"
+version = "0.0.0"
+description = "Qwen4-35B-A3B for inspiral: a CPU reference implementation of the model's components"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
