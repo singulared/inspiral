@@ -10,3 +10,9 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+ndarray.workspace = true
+
+[dev-dependencies]
+safetensors.workspace = true

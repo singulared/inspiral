@@ -1,0 +1,23 @@
+[project]
+name = "inspiral-oracle"
+version = "0.0.0"
+description = "Generates test fixtures for inspiral from Hugging Face transformers"
+# torch 2.15 has no wheels for Python 3.14.
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "numpy",
+    "safetensors",
+    "torch",
+    "transformers==5.26.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
