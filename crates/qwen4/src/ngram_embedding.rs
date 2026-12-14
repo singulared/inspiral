@@ -1,0 +1,669 @@
+//! The n-gram embedding: a layer that adds to the stream what a hash of the last few token ids selects from a
+//! table. The model's files call it `ple`.
+//!
+//! The configuration names the layers that have it, counted from 1 (`ple_layer_ids`): the published model's `[2]`
+//! is `layers.1`. It runs first in its layer, before the gated residual of the attention, and its output is added
+//! to the stream ([`crate::gated_residual`]) as it is.
+//!
+//! # The hash
+//!
+//! An n-gram of size `s` at token `t` is the tokens `t`, `t - 1`, … `t - s + 1`. A token before the start of the
+//! sequence counts as the padding token, which is the end-of-sequence token of the configuration. An n-gram also
+//! does not reach across an end of a sequence inside the input: when one of its tokens before `t` is the
+//! end-of-sequence token, every token before that one counts as the padding token too. The token `t` itself may
+//! be the end-of-sequence token and still has the tokens before it.
+//!
+//! 1. The hash of the n-gram is the exclusive or of `token[t - j] * multipliers[j]` for `j` below `s`. The
+//!    products are in 64 bits with a sign and keep their low bits when they are too large. The model's
+//!    multipliers are small enough that no product of a token of its vocabulary is too large.
+//! 2. The sizes are 2 to `ngram_size`, and each size has the same number of heads. Head `h` has its own part of
+//!    the table, with `sizes[h]` rows from row `offsets[h]`. It takes the row `offsets[h] + hash mod sizes[h]`
+//!    of the n-gram of its size, where `mod` gives a result that is not negative.
+//! 3. The embedding of the token is the rows of all heads, one after the other.
+//!
+//! # The layer
+//!
+//! With `e` the embedding of a token, and the stream of `branches` vectors of the hidden size:
+//!
+//! 1. `q` is the stream, normalised. `k` is `key · e`, which has the width of the stream, normalised.
+//! 2. For each branch, `d = q · k / sqrt(hidden)` over the values of the branch, and
+//!    `gate = sigmoid(sign(d) * sqrt(|d|))`.
+//! 3. `x` holds `gate * (value · e)` in each branch, with the gate of that branch.
+//! 4. `n` is `x`, normalised. A causal convolution over the tokens, with one filter for each value and no mixing
+//!    between the values, reads `n` at the token itself and at every `ngram_size`-th token before it:
+//!    `c[t] = Σ conv[kernel - 1 - j] * n[t - j * ngram_size]` for `j` below `kernel`. Tokens before the start
+//!    count as zero.
+//! 5. The output is `x + silu(c)`.
+//!
+//! A normalisation here divides each branch by `sqrt(mean of its squares + norm_eps)` and multiplies the whole by
+//! `1 + weight`.
+//!
+//! The reference computes one whole sequence with no tokens before it and has no cache. It has no mask for
+//! padding tokens either: every token of the input is a token of the sequence. The published files hold the
+//! table in parts (`shard_N`); the reference takes one table, and how the parts join is the loader's matter.
+//! All arithmetic of the layer is in `f32`.
+
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+
+use ndarray::{Array1, Array2, ArrayView2, Zip};
+
+/// The reason why [`NgramHash::new`] or [`NgramEmbedding::new`] refused its arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NgramEmbeddingError {
+    /// A parameter does not have the shape that the other parameters require.
+    Shape {
+        /// The field of [`NgramHashWeights`] or [`NgramLayerWeights`].
+        name: &'static str,
+        /// The shape that the other parameters require.
+        expected: Vec<usize>,
+        /// The shape of the parameter.
+        found: Vec<usize>,
+    },
+    /// There are fewer than 2 multipliers, so there is no n-gram size.
+    NgramSize {
+        /// The number of multipliers.
+        multipliers: usize,
+    },
+    /// The number of heads is not a positive multiple of the number of n-gram sizes.
+    Heads {
+        /// The number of heads, from the length of `sizes`.
+        heads: usize,
+        /// The number of n-gram sizes, which is the number of multipliers less 1.
+        ngram_sizes: usize,
+    },
+    /// The part of the table that a head names is empty or is not inside the table.
+    Part {
+        /// The head.
+        head: usize,
+        /// The first row of its part.
+        offset: i64,
+        /// The number of rows of its part.
+        size: i64,
+        /// The number of rows of the table.
+        rows: usize,
+    },
+    /// A size of the layer is 0: `table` has no columns, or `conv` has no taps.
+    Empty {
+        /// The field of [`NgramHashWeights`] or [`NgramLayerWeights`].
+        name: &'static str,
+    },
+    /// The length of `query_norm` is not a positive multiple of the number of branches, or there are no branches.
+    Branches {
+        /// The length of `query_norm`.
+        width: usize,
+        /// The number of branches given.
+        branches: usize,
+    },
+    /// `norm_eps` is not a finite number above 0.
+    NormEps,
+}
+
+impl Display for NgramEmbeddingError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Shape { name, expected, found } => write!(f, "`{name}` has shape {found:?}, expected {expected:?}"),
+            Self::NgramSize { multipliers } => write!(f, "{multipliers} multipliers, expected 2 or more"),
+            Self::Heads { heads, ngram_sizes } => write!(
+                f,
+                "{heads} heads are not a positive multiple of {ngram_sizes} n-gram sizes"
+            ),
+            Self::Part {
+                head,
+                offset,
+                size,
+                rows,
+            } => write!(
+                f,
+                "head {head} has {size} rows from row {offset}, which is not a part of a table of {rows} rows"
+            ),
+            Self::Empty { name } => write!(f, "`{name}` has a size of 0"),
+            Self::Branches { width, branches } => write!(
+                f,
+                "the length {width} of `query_norm` is not a positive multiple of {branches} branches"
+            ),
+            Self::NormEps => write!(f, "norm_eps is not a finite number above 0"),
+        }
+    }
+}
+
+impl Error for NgramEmbeddingError {}
+
+fn check_shape(name: &'static str, found: &[usize], expected: &[usize]) -> Result<(), NgramEmbeddingError> {
+    if found == expected {
+        Ok(())
+    } else {
+        Err(NgramEmbeddingError::Shape {
+            name,
+            expected: expected.to_vec(),
+            found: found.to_vec(),
+        })
+    }
+}
+
+/// The table of the n-gram embedding and the integers of its hash. The names in the model's files are relative
+/// to `…layers.N.ple.ple_embedding.`.
+#[derive(Debug, Clone)]
+pub struct NgramHashWeights {
+    /// `layer_multipliers`, shape `[ngram_size]`.
+    pub multipliers: Array1<i64>,
+    /// `ngram_heads_vocab_sizes`, shape `[heads]`: the number of rows of each head's part of the table.
+    pub sizes: Array1<i64>,
+    /// `ngram_heads_offsets`, shape `[heads]`: the first row of each head's part of the table.
+    pub offsets: Array1<i64>,
+    /// `ngram_embedding.weight`, shape `[rows, head_dim]`. The published files hold it in parts
+    /// (`ngram_embedding.shard_N.weight`). It may have more rows than the parts of the heads use.
+    pub table: Array2<f32>,
+}
+
+/// The hash of the n-gram embedding, with its table.
+#[derive(Debug, Clone)]
+pub struct NgramHash {
+    weights: NgramHashWeights,
+    padding: i64,
+    heads_per_size: usize,
+}
+
+impl NgramHash {
+    /// Checks the parameters against each other. `padding` is the end-of-sequence token (`eos_token_id`): it
+    /// stands for the tokens before the start of a sequence, and it ends a sequence inside the input.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`NgramEmbeddingError`] that names what does not fit.
+    pub fn new(weights: NgramHashWeights, padding: i64) -> Result<Self, NgramEmbeddingError> {
+        let multipliers = weights.multipliers.len();
+        if multipliers < 2 {
+            return Err(NgramEmbeddingError::NgramSize { multipliers });
+        }
+        let ngram_sizes = multipliers - 1;
+        let heads = weights.sizes.len();
+        if heads == 0 || !heads.is_multiple_of(ngram_sizes) {
+            return Err(NgramEmbeddingError::Heads { heads, ngram_sizes });
+        }
+        check_shape("offsets", weights.offsets.shape(), &[heads])?;
+        let (rows, head_dim) = weights.table.dim();
+        if head_dim == 0 {
+            return Err(NgramEmbeddingError::Empty { name: "table" });
+        }
+        for (head, (&offset, &size)) in weights.offsets.iter().zip(&weights.sizes).enumerate() {
+            let inside = offset >= 0
+                && size > 0
+                && offset
+                    .checked_add(size)
+                    .is_some_and(|end| usize::try_from(end).is_ok_and(|end| end <= rows));
+            if !inside {
+                return Err(NgramEmbeddingError::Part {
+                    head,
+                    offset,
+                    size,
+                    rows,
+                });
+            }
+        }
+        Ok(Self {
+            weights,
+            padding,
+            heads_per_size: heads / ngram_sizes,
+        })
+    }
+
+    /// The largest size of an n-gram.
+    pub fn ngram_size(&self) -> usize {
+        self.weights.multipliers.len()
+    }
+
+    /// The number of heads.
+    pub fn heads(&self) -> usize {
+        self.weights.sizes.len()
+    }
+
+    /// The size of the embedding of a token: the number of heads times the number of columns of the table.
+    pub fn embed_dim(&self) -> usize {
+        self.heads() * self.weights.table.ncols()
+    }
+
+    /// The rows of the table that each head takes for each token. The result has shape `[tokens, heads]`.
+    pub fn rows(&self, tokens: &[i64]) -> Array2<usize> {
+        let weights = &self.weights;
+        let mut rows = Array2::<usize>::zeros((tokens.len(), self.heads()));
+        for (token, mut rows) in rows.rows_mut().into_iter().enumerate() {
+            // After step `j`, `hash` is the hash of the n-gram of size `j + 1`.
+            let mut hash = 0_i64;
+            // Whether the n-gram reached the start of the sequence, or the end of a sequence before this one.
+            let mut padded = false;
+            for (j, &multiplier) in weights.multipliers.iter().enumerate() {
+                padded |= j > token;
+                let id = if padded { self.padding } else { tokens[token - j] };
+                padded |= j > 0 && id == self.padding;
+                hash ^= id.wrapping_mul(multiplier);
+                if j == 0 {
+                    continue;
+                }
+                let first = (j - 1) * self.heads_per_size;
+                for head in first..first + self.heads_per_size {
+                    // `new` checked that the part of the head is inside the table, so the row fits a `usize`.
+                    let row = weights.offsets[head] + hash.rem_euclid(weights.sizes[head]);
+                    rows[head] = usize::try_from(row).expect("the row is inside the table");
+                }
+            }
+        }
+        rows
+    }
+
+    /// The embedding of each token. The result has shape `[tokens, embed_dim]`.
+    pub fn embed(&self, tokens: &[i64]) -> Array2<f32> {
+        let head_dim = self.weights.table.ncols();
+        let rows = self.rows(tokens);
+        let mut embedding = Array2::<f32>::zeros((tokens.len(), self.embed_dim()));
+        for (mut embedding, rows) in embedding.rows_mut().into_iter().zip(rows.rows()) {
+            for (mut part, &row) in embedding.exact_chunks_mut(head_dim).into_iter().zip(rows) {
+                part.assign(&self.weights.table.row(row));
+            }
+        }
+        embedding
+    }
+}
+
+/// The parameters of the layer, without the hash. The names in the model's files are relative to
+/// `…layers.N.ple.`. `width` is `branches * hidden`, and `embed` is [`NgramHash::embed_dim`].
+#[derive(Debug, Clone)]
+pub struct NgramLayerWeights {
+    /// `key_proj.weight`, shape `[width, embed]`.
+    pub key: Array2<f32>,
+    /// `value_proj.weight`, shape `[hidden, embed]`.
+    pub value: Array2<f32>,
+    /// `norm_key.weight`, shape `[width]`.
+    pub key_norm: Array1<f32>,
+    /// `norm_query.weight`, shape `[width]`.
+    pub query_norm: Array1<f32>,
+    /// `norm_conv.weight`, shape `[width]`.
+    pub conv_norm: Array1<f32>,
+    /// `conv1d.weight` without its middle dimension of size 1, shape `[width, kernel]`. The last tap is for the
+    /// token itself.
+    pub conv: Array2<f32>,
+}
+
+/// The values of the configuration that the layer needs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NgramEmbeddingConfig {
+    /// The number of branches of the stream (`hc_count`). The shapes of the parameters must agree with it.
+    /// transformers refuses 1; the reference accepts it.
+    pub branches: usize,
+    /// The epsilon of the normalisations (`rms_norm_eps`). It must be finite and above 0.
+    pub norm_eps: f32,
+}
+
+/// The n-gram embedding of one layer.
+#[derive(Debug, Clone)]
+pub struct NgramEmbedding {
+    hash: NgramHash,
+    weights: NgramLayerWeights,
+    config: NgramEmbeddingConfig,
+}
+
+impl NgramEmbedding {
+    /// Checks the shapes of the parameters against each other, against the hash and against the configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`NgramEmbeddingError`] that names what does not fit.
+    pub fn new(
+        hash: NgramHash,
+        weights: NgramLayerWeights,
+        config: NgramEmbeddingConfig,
+    ) -> Result<Self, NgramEmbeddingError> {
+        let width = weights.query_norm.len();
+        let branches = config.branches;
+        if branches == 0 || width == 0 || !width.is_multiple_of(branches) {
+            return Err(NgramEmbeddingError::Branches { width, branches });
+        }
+        if !(config.norm_eps.is_finite() && config.norm_eps > 0.0) {
+            return Err(NgramEmbeddingError::NormEps);
+        }
+        let embed = hash.embed_dim();
+        check_shape("key", weights.key.shape(), &[width, embed])?;
+        check_shape("value", weights.value.shape(), &[width / branches, embed])?;
+        check_shape("key_norm", weights.key_norm.shape(), &[width])?;
+        check_shape("conv_norm", weights.conv_norm.shape(), &[width])?;
+        // `conv` gives the size of the kernel itself, so only its first size can be wrong.
+        let kernel = weights.conv.ncols();
+        check_shape("conv", weights.conv.shape(), &[width, kernel])?;
+        if kernel == 0 {
+            return Err(NgramEmbeddingError::Empty { name: "conv" });
+        }
+        Ok(Self { hash, weights, config })
+    }
+
+    /// The hash of the layer.
+    pub fn hash(&self) -> &NgramHash {
+        &self.hash
+    }
+
+    /// The number of branches of the stream.
+    pub fn branches(&self) -> usize {
+        self.config.branches
+    }
+
+    /// The hidden size.
+    pub fn hidden(&self) -> usize {
+        self.weights.query_norm.len() / self.config.branches
+    }
+
+    /// Computes what the layer adds to the stream, for the tokens of one sequence. `stream` and the result have
+    /// shape `[tokens, branches * hidden]`, and `tokens` holds the token ids of the same sequence. The stream
+    /// does not change; the caller adds the result to it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the second dimension of `stream` is not `branches * hidden`, or if `stream` and `tokens` do not
+    /// have the same number of tokens.
+    pub fn forward(&self, stream: ArrayView2<'_, f32>, tokens: &[i64]) -> Array2<f32> {
+        let weights = &self.weights;
+        let hidden = self.hidden();
+        assert_eq!(stream.ncols(), weights.query_norm.len(), "the width of `stream`");
+        assert_eq!(stream.nrows(), tokens.len(), "the tokens of `stream` and of `tokens`");
+
+        let embedding = self.hash.embed(tokens);
+        let queries = self.normalised(stream.to_owned(), &weights.query_norm);
+        let keys = self.normalised(embedding.dot(&weights.key.t()), &weights.key_norm);
+        let values = embedding.dot(&weights.value.t());
+
+        // Steps 2 and 3: `x` holds the token's value in each branch, multiplied by the gate of the branch.
+        let mut x = Array2::<f32>::zeros(stream.raw_dim());
+        let products = Zip::from(&queries).and(&keys).map_collect(|&query, &key| query * key);
+        for ((mut x, products), value) in x.rows_mut().into_iter().zip(products.rows()).zip(values.rows()) {
+            let branches = x
+                .exact_chunks_mut(hidden)
+                .into_iter()
+                .zip(products.exact_chunks(hidden));
+            for (mut branch, products) in branches {
+                let d = products.sum() / (hidden as f32).sqrt();
+                let gate = sigmoid(d.signum() * d.abs().sqrt());
+                branch.assign(&(&value * gate));
+            }
+        }
+
+        // Steps 4 and 5.
+        let n = self.normalised(x.clone(), &weights.conv_norm);
+        let kernel = weights.conv.ncols();
+        let step = self.hash.ngram_size();
+        let mut output = x;
+        for (token, mut output) in output.rows_mut().into_iter().enumerate() {
+            let mut c = Array1::<f32>::zeros(n.ncols());
+            for j in (0..kernel).take_while(|j| j * step <= token) {
+                c += &(&weights.conv.column(kernel - 1 - j) * &n.row(token - j * step));
+            }
+            output += &c.mapv(silu);
+        }
+        output
+    }
+
+    /// Each branch divided by `sqrt(mean of its squares + norm_eps)`, the whole multiplied by `1 + weight`.
+    fn normalised(&self, mut values: Array2<f32>, weight: &Array1<f32>) -> Array2<f32> {
+        let hidden = self.hidden();
+        let weight = weight + 1.0;
+        for mut token in values.rows_mut() {
+            for mut branch in token.exact_chunks_mut(hidden) {
+                let scale = 1.0 / (branch.dot(&branch) / hidden as f32 + self.config.norm_eps).sqrt();
+                branch *= scale;
+            }
+            token *= &weight;
+        }
+        values
+    }
+}
+
+fn sigmoid(v: f32) -> f32 {
+    1.0 / (1.0 + (-v).exp())
+}
+
+fn silu(v: f32) -> f32 {
+    v * sigmoid(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use ndarray::{Array1, Array2, array};
+
+    use super::{
+        NgramEmbedding, NgramEmbeddingConfig, NgramEmbeddingError, NgramHash, NgramHashWeights, NgramLayerWeights,
+    };
+
+    /// One head for 2-grams with 7 rows, then one head for 3-grams with 5 rows. Row `r` of the table holds `r`.
+    fn hash_weights() -> NgramHashWeights {
+        NgramHashWeights {
+            multipliers: array![3, 5, 11],
+            sizes: array![7, 5],
+            offsets: array![0, 7],
+            table: Array2::from_shape_fn((12, 1), |(row, _)| row as f32),
+        }
+    }
+
+    #[test]
+    fn a_head_takes_the_row_of_the_hash_of_its_n_gram() {
+        let hash = NgramHash::new(hash_weights(), 1).unwrap();
+        // With `^` for the exclusive or, and the padding 1 before token 0:
+        // token 0: 2 * 3 ^ 1 * 5 = 3, and 3 ^ 1 * 11 = 8, which is 3 modulo 5;
+        // token 1: 4 * 3 ^ 2 * 5 = 6, and 6 ^ 1 * 11 = 13, which is 3 modulo 5;
+        // token 2: 6 * 3 ^ 4 * 5 = 6, and 6 ^ 2 * 11 = 16, which is 1 modulo 5.
+        assert_eq!(hash.rows(&[2, 4, 6]), array![[3, 10], [6, 10], [6, 8]]);
+        assert_eq!(hash.embed(&[2, 4, 6]), array![[3.0, 10.0], [6.0, 10.0], [6.0, 8.0]]);
+        assert_eq!((hash.ngram_size(), hash.heads(), hash.embed_dim()), (3, 2, 2));
+    }
+
+    #[test]
+    fn the_padding_token_changes_the_first_tokens_only() {
+        let rows = |padding| NgramHash::new(hash_weights(), padding).unwrap().rows(&[2, 4, 6]);
+        // With the padding 0, token 0 has the hash 6 for both sizes, and token 1 has the hash 6 for its 3-gram.
+        // Token 2 has no padding in its n-grams.
+        assert_eq!(rows(1), array![[3, 10], [6, 10], [6, 8]]);
+        assert_eq!(rows(0), array![[6, 8], [6, 8], [6, 8]]);
+    }
+
+    #[test]
+    fn an_n_gram_does_not_reach_across_the_end_of_a_sequence() {
+        let rows = |tokens: &[i64]| NgramHash::new(hash_weights(), 4).unwrap().rows(tokens);
+        // Token 1 is the end-of-sequence token 4. As the token itself it still has token 0 before it. For
+        // token 2 it hides token 0, so the 3-gram of token 2 is the same as with a 4 for token 0.
+        let hidden = rows(&[2, 4, 6]);
+        assert_eq!(hidden.row(2), rows(&[4, 4, 6]).row(2));
+        assert_ne!(hidden.row(1), rows(&[4, 4, 6]).row(1));
+        // Token 2: 6 * 3 ^ 4 * 5 = 6, and 6 ^ 4 * 11 = 42, which is 2 modulo 5. With token 0 it would be
+        // 6 ^ 2 * 11 = 16, which is 1 modulo 5.
+        assert_eq!(hidden, array![[4, 9], [6, 9], [6, 9]]);
+    }
+
+    #[test]
+    fn a_product_keeps_its_low_bits_and_a_negative_hash_gives_a_row_inside_the_part() {
+        let mut weights = hash_weights();
+        weights.multipliers = array![i64::MAX, 0, 0];
+        let hash = NgramHash::new(weights, 0).unwrap();
+        // 2 * (2^63 - 1) keeps the low 64 bits, which are -2. -2 mod 7 is 5, and -2 mod 5 is 3.
+        assert_eq!(hash.rows(&[2]), array![[5, 10]]);
+    }
+
+    #[test]
+    fn a_sequence_with_no_tokens_gives_no_tokens() {
+        let hash = NgramHash::new(hash_weights(), 1).unwrap();
+        assert_eq!(hash.rows(&[]).dim(), (0, 2));
+        assert_eq!(hash.embed(&[]).dim(), (0, 2));
+    }
+
+    #[test]
+    fn a_wrong_hash_is_refused() {
+        let with = |change: fn(&mut NgramHashWeights)| {
+            let mut weights = hash_weights();
+            change(&mut weights);
+            NgramHash::new(weights, 1).map(|_| ()).unwrap_err()
+        };
+        assert_eq!(
+            with(|weights| weights.multipliers = array![3]),
+            NgramEmbeddingError::NgramSize { multipliers: 1 }
+        );
+        assert_eq!(
+            with(|weights| weights.multipliers = array![3, 5, 11, 13]),
+            NgramEmbeddingError::Heads {
+                heads: 2,
+                ngram_sizes: 3
+            }
+        );
+        assert_eq!(
+            with(|weights| weights.offsets = array![0]),
+            NgramEmbeddingError::Shape {
+                name: "offsets",
+                expected: vec![2],
+                found: vec![1],
+            }
+        );
+        assert_eq!(
+            with(|weights| weights.table = Array2::zeros((12, 0))),
+            NgramEmbeddingError::Empty { name: "table" }
+        );
+        let part = |offset, size| NgramEmbeddingError::Part {
+            head: 1,
+            offset,
+            size,
+            rows: 12,
+        };
+        assert_eq!(with(|weights| weights.offsets = array![0, 8]), part(8, 5));
+        assert_eq!(with(|weights| weights.offsets = array![0, -1]), part(-1, 5));
+        assert_eq!(with(|weights| weights.sizes = array![7, 0]), part(7, 0));
+        assert_eq!(with(|weights| weights.sizes = array![7, i64::MAX]), part(7, i64::MAX));
+        assert_eq!(
+            part(8, 5).to_string(),
+            "head 1 has 5 rows from row 8, which is not a part of a table of 12 rows"
+        );
+    }
+
+    /// One head for 2-grams whose row is the token id modulo 2; the rows hold 1 and -3. One branch of hidden
+    /// size 1, so a normalised value is its sign.
+    fn layer(key: f32, conv: Array2<f32>) -> NgramEmbedding {
+        let hash = NgramHashWeights {
+            multipliers: array![1, 0],
+            sizes: array![2],
+            offsets: array![0],
+            table: array![[1.0], [-3.0]],
+        };
+        let weights = NgramLayerWeights {
+            key: array![[key]],
+            value: array![[1.0]],
+            key_norm: Array1::zeros(1),
+            query_norm: Array1::zeros(1),
+            conv_norm: Array1::zeros(1),
+            conv,
+        };
+        let config = NgramEmbeddingConfig {
+            branches: 1,
+            norm_eps: 1e-12,
+        };
+        NgramEmbedding::new(NgramHash::new(hash, 0).unwrap(), weights, config).unwrap()
+    }
+
+    fn assert_close(found: &Array2<f32>, expected: &Array2<f32>) {
+        assert_eq!(found.dim(), expected.dim());
+        for (found, expected) in found.iter().zip(expected) {
+            assert!((found - expected).abs() <= 1e-6, "{found} is not {expected}");
+        }
+    }
+
+    #[test]
+    fn a_zero_key_gives_half_of_the_value() {
+        let layer = layer(0.0, array![[0.0]]);
+        let output = layer.forward(array![[5.0], [5.0]].view(), &[0, 1]);
+        assert_close(&output, &array![[0.5], [-1.5]]);
+    }
+
+    #[test]
+    fn the_gate_is_the_sigmoid_of_the_signed_root_of_the_product() {
+        // The normalised query is the sign of the stream, and the normalised key is the sign of the embedding
+        // times the key. So the product is 1 for the first token and -1 for the others.
+        let layer = layer(2.0, array![[0.0]]);
+        let output = layer.forward(array![[5.0], [5.0], [-5.0]].view(), &[0, 1, 0]);
+        assert_close(
+            &output,
+            // sigmoid(1) is 0.7310586 and sigmoid(-1) is 0.26894143.
+            &array![[0.731_058_6], [-0.806_824_3], [0.268_941_43]],
+        );
+    }
+
+    #[test]
+    fn the_convolution_reads_every_second_token_for_2_grams() {
+        // The first tap reads the token 2 before, the last tap the token itself. With a zero key every gate is
+        // a half, and the normalised values are the signs 1, -1, 1, 1, -1.
+        let layer = layer(0.0, array![[2.0, 0.5]]);
+        let output = layer.forward(Array2::ones((5, 1)).view(), &[0, 1, 0, 0, 1]);
+        let expected = array![
+            // 0.5 + silu(0.5), -1.5 + silu(-0.5), 0.5 + silu(2.5), 0.5 + silu(-1.5), -1.5 + silu(1.5).
+            [0.811_229_7],
+            [-1.688_770_3],
+            [2.810_354_5],
+            [0.226_361_72],
+            [-0.273_638_3]
+        ];
+        assert_close(&output, &expected);
+    }
+
+    #[test]
+    fn a_wrong_layer_is_refused() {
+        let hash = || NgramHash::new(hash_weights(), 1).unwrap();
+        // Two branches of hidden size 2, an embedding of size 2 and a kernel of 3.
+        let weights = || NgramLayerWeights {
+            key: Array2::zeros((4, 2)),
+            value: Array2::zeros((2, 2)),
+            key_norm: Array1::zeros(4),
+            query_norm: Array1::zeros(4),
+            conv_norm: Array1::zeros(4),
+            conv: Array2::zeros((4, 3)),
+        };
+        let config = |branches, norm_eps| NgramEmbeddingConfig { branches, norm_eps };
+        let with = |change: fn(&mut NgramLayerWeights)| {
+            let mut weights = weights();
+            change(&mut weights);
+            NgramEmbedding::new(hash(), weights, config(2, 1e-6))
+                .map(|_| ())
+                .unwrap_err()
+        };
+        assert!(NgramEmbedding::new(hash(), weights(), config(2, 1e-6)).is_ok());
+        assert_eq!(
+            NgramEmbedding::new(hash(), weights(), config(3, 1e-6)).map(|_| ()),
+            Err(NgramEmbeddingError::Branches { width: 4, branches: 3 })
+        );
+        assert_eq!(
+            NgramEmbedding::new(hash(), weights(), config(0, 1e-6)).map(|_| ()),
+            Err(NgramEmbeddingError::Branches { width: 4, branches: 0 })
+        );
+        for norm_eps in [0.0, -1e-6, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                NgramEmbedding::new(hash(), weights(), config(2, norm_eps)).map(|_| ()),
+                Err(NgramEmbeddingError::NormEps)
+            );
+        }
+        let shape = |name, expected: [usize; 2], found: [usize; 2]| NgramEmbeddingError::Shape {
+            name,
+            expected: expected.to_vec(),
+            found: found.to_vec(),
+        };
+        assert_eq!(
+            with(|weights| weights.key = Array2::zeros((4, 3))),
+            shape("key", [4, 2], [4, 3])
+        );
+        assert_eq!(
+            with(|weights| weights.value = Array2::zeros((4, 2))),
+            shape("value", [2, 2], [4, 2])
+        );
+        assert_eq!(
+            with(|weights| weights.conv = Array2::zeros((2, 3))),
+            shape("conv", [4, 3], [2, 3])
+        );
+        assert_eq!(
+            with(|weights| weights.conv = Array2::zeros((4, 0))),
+            NgramEmbeddingError::Empty { name: "conv" }
+        );
+        assert_eq!(
+            with(|weights| weights.conv_norm = Array1::zeros(2)).to_string(),
+            "`conv_norm` has shape [2], expected [4]"
+        );
+    }
+}

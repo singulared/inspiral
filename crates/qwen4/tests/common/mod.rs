@@ -32,6 +32,23 @@ pub fn f32s<D: Dimension>(file: &SafeTensors<'_>, name: &str) -> Array<f32, D> {
         .unwrap()
 }
 
+/// An `i64` tensor of a fixture, with the number of dimensions that the caller names.
+pub fn i64s<D: Dimension>(file: &SafeTensors<'_>, name: &str) -> Array<i64, D> {
+    let tensor = file.tensor(name).unwrap();
+    assert_eq!(tensor.dtype(), Dtype::I64, "{name}");
+    let values = tensor
+        .data()
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&bytes| i64::from_le_bytes(bytes))
+        .collect();
+    ArrayD::from_shape_vec(IxDyn(tensor.shape()), values)
+        .unwrap()
+        .into_dimensionality()
+        .unwrap()
+}
+
 /// The largest absolute value, or NaN if a value is NaN, so that a comparison with the result fails.
 pub fn max_abs(values: &Array2<f32>) -> f32 {
     values.iter().fold(0.0, |max: f32, value| {
