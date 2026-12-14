@@ -15,10 +15,10 @@ random model. No loader exists yet, so no published model runs.
 The first model is **Qwen4-35B-A3B**. The work is done in this order:
 
 1. A CPU reference implementation, one component at a time: Gated DeltaNet, the sparse attention with its block
-   indexer, the gated residual, the n-gram embedding, the MoE router and the MTP layer. Each component is checked
-   against the outputs of Hugging Face transformers on small random configurations, so the tests need no weights.
-   The reference is written from the model's published description and configuration; transformers is used as a
-   test oracle only.
+   indexer, the gated residual, the n-gram embedding and the MoE router. Each component is checked against the
+   outputs of Hugging Face transformers on small random configurations, so the tests need no weights. The
+   reference is written from the model's published description and configuration; transformers is used as a test
+   oracle only. The MTP layer waits until a reference implementation runs it.
 2. The tokenizer.
 3. A safetensors loader, and later a GGUF loader.
 4. GPU kernels for the parts that are new in Qwen4, each with a standalone test against the CPU reference.

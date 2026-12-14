@@ -1,9 +1,9 @@
 //! Qwen4-35B-A3B for inspiral.
 //!
 //! This crate holds a CPU reference implementation of the model, one component at a time: Gated DeltaNet, the
-//! sparse attention with its block indexer, the gated residual, the n-gram embedding, the mixture of experts and
-//! the MTP layer. Each component is checked against the outputs of Hugging Face transformers on small random
-//! configurations.
+//! sparse attention with its block indexer, the gated residual, the n-gram embedding and the mixture of experts.
+//! Each component is checked against the outputs of Hugging Face transformers on small random configurations. The
+//! MTP layer is left out: transformers does not run it, so nothing could check it.
 //!
 //! The reference is the ground truth for the GPU kernels and the calibration front end of the EXL3 converter. Its
 //! code favours clarity. Its matrix products go through `ndarray`, so that they can be made fast enough for a
