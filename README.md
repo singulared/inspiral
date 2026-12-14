@@ -6,7 +6,7 @@ exact model can run a large mixture-of-experts model faster than a general engin
 
 ## Status
 
-Early. The CPU reference has its first component, the mixture-of-experts block. No model runs yet.
+Early. The CPU reference has two components, Gated DeltaNet and the mixture-of-experts block. No model runs yet.
 
 ## Plan
 
@@ -45,7 +45,7 @@ The tests read fixtures from `crates/*/tests/fixtures`, so they need no Python. 
 transformers, at the version that `oracle/uv.lock` pins. To write them again, with [uv](https://docs.astral.sh/uv/):
 
 ```sh
-cd oracle && uv run --locked moe.py
+cd oracle && uv run --locked moe.py && uv run --locked gated_delta_net.py
 ```
 
 On another CPU, the last bits of the results can differ from the committed files.

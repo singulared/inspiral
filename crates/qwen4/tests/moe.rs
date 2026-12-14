@@ -1,27 +1,11 @@
 //! The MoE block against the outputs of Hugging Face transformers (fixtures from `oracle/moe.py`).
 
-use std::fs;
-use std::path::Path;
+mod common;
 
+use common::{f32s, max_abs, read};
 use inspiral_qwen4::moe::{Moe, MoeWeights};
-use ndarray::{Array, Array2, ArrayD, Axis, Dimension, IxDyn};
+use ndarray::{Array2, Axis};
 use safetensors::{Dtype, SafeTensors};
-
-fn f32s<D: Dimension>(file: &SafeTensors<'_>, name: &str) -> Array<f32, D> {
-    let tensor = file.tensor(name).unwrap();
-    assert_eq!(tensor.dtype(), Dtype::F32, "{name}");
-    let values = tensor
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&bytes| f32::from_le_bytes(bytes))
-        .collect();
-    ArrayD::from_shape_vec(IxDyn(tensor.shape()), values)
-        .unwrap()
-        .into_dimensionality()
-        .unwrap()
-}
 
 fn indices(file: &SafeTensors<'_>, name: &str) -> Array2<usize> {
     let tensor = file.tensor(name).unwrap();
@@ -36,15 +20,8 @@ fn indices(file: &SafeTensors<'_>, name: &str) -> Array2<usize> {
     Array2::from_shape_vec((tensor.shape()[0], tensor.shape()[1]), values).unwrap()
 }
 
-fn max_abs(values: &Array2<f32>) -> f32 {
-    values.iter().fold(0.0, |max, value| max.max(value.abs()))
-}
-
 fn check(fixture: &str) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(fixture);
-    let bytes = fs::read(path).unwrap();
+    let bytes = read(fixture);
     let file = SafeTensors::deserialize(&bytes).unwrap();
     let shared_scale: Array2<f32> = f32s(&file, "shared_expert_gate.weight");
     assert_eq!(shared_scale.nrows(), 1, "{fixture}: shared_expert_gate.weight");

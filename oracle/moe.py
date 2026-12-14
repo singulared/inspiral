@@ -1,4 +1,4 @@
-"""Writes the fixtures of the MoE block: `uv run moe.py` in this directory.
+"""Writes the fixtures of the MoE block: `uv run --locked moe.py` in this directory.
 
 Each fixture holds the block's parameters under their names in the model, an input `x` of shape [tokens, hidden],
 the router's choice (`router.indices`, `router.weights`) and the block's output `y`.

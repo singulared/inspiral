@@ -9,8 +9,9 @@
 //! code favours clarity. Its matrix products go through `ndarray`, so that they can be made fast enough for a
 //! forward pass over a real model; its speed at real sizes is not measured yet.
 //!
-//! Components so far: [`moe`].
+//! Components so far: [`gated_delta_net`] and [`moe`].
 
 #![forbid(unsafe_code)]
 
+pub mod gated_delta_net;
 pub mod moe;
