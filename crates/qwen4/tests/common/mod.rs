@@ -1,5 +1,8 @@
 //! Helpers that the fixture tests share.
 
+// Each test crate compiles this module, and not every one uses every helper.
+#![allow(dead_code)]
+
 use std::fs;
 use std::path::Path;
 
