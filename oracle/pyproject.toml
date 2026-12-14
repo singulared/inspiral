@@ -7,6 +7,7 @@ requires-python = ">=3.12,<3.14"
 dependencies = [
     "numpy",
     "safetensors",
+    "tiktoken==0.12.*",
     "torch",
     "transformers==5.26.0",
 ]

@@ -8,7 +8,8 @@ exact model can run a large mixture-of-experts model faster than a general engin
 
 Early. The CPU reference has five components: Gated DeltaNet, the sparse attention with its block indexer, the
 gated residual, the n-gram embedding and the mixture-of-experts block. Together they give the logits of a small
-random model. No loader exists yet, so no published model runs.
+random model. The tokenizer gives the ids of the model's reference tokenizer on every text tested. No loader
+exists yet, so no published model runs.
 
 ## Plan
 
@@ -30,10 +31,11 @@ the GPU wait for that move.
 
 ## Layout
 
-| Path           | Contents                                           |
-| -------------- | -------------------------------------------------- |
-| `crates/qwen4` | `inspiral-qwen4`: the CPU reference for Qwen4      |
-| `oracle`       | Python scripts that write the test fixtures        |
+| Path               | Contents                                           |
+| ------------------ | -------------------------------------------------- |
+| `crates/qwen4`     | `inspiral-qwen4`: the CPU reference for Qwen4      |
+| `crates/tokenizer` | `inspiral-tokenizer`: the tokenizer of Qwen4       |
+| `oracle`           | Python scripts that write the test fixtures        |
 
 ## Building
 
@@ -54,9 +56,12 @@ uv run --locked sparse_attention.py
 uv run --locked gated_residual.py
 uv run --locked ngram_embedding.py
 uv run --locked model.py
+uv run --locked tokenizer.py
 ```
 
-On another CPU, the last bits of the results can differ from the committed files.
+On another CPU, the last bits of the results can differ from the committed files. `tokenizer.py` downloads the
+tokenizer of Qwen4-35B-A3B from Hugging Face at a fixed revision, and runs its Python code (`trust_remote_code`)
+as the reference.
 
 ## License
 
@@ -69,3 +74,6 @@ at your option.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you,
 as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+
+The vocabulary file of Qwen4-35B-A3B in `crates/tokenizer/tests/data/qwen4` comes from the model's repository and
+is licensed under the Apache License, Version 2.0, as its own licence file there states.
