@@ -1,7 +1,7 @@
 """A small random Qwen4 text model from Hugging Face transformers.
 
-The sizes are small, so every fixture is below 200 kilobytes. Each fixture script gives its own sizes and seed.
-torch runs on one thread, because the last bits of its results change with the number of threads.
+The sizes are small, so a fixture of one component is below 200 kilobytes. Each fixture script gives its own sizes
+and seed. torch runs on one thread, because the last bits of its results change with the number of threads.
 """
 
 import torch

@@ -7,7 +7,8 @@ exact model can run a large mixture-of-experts model faster than a general engin
 ## Status
 
 Early. The CPU reference has five components: Gated DeltaNet, the sparse attention with its block indexer, the
-gated residual, the n-gram embedding and the mixture-of-experts block. No model runs yet.
+gated residual, the n-gram embedding and the mixture-of-experts block. Together they give the logits of a small
+random model. No loader exists yet, so no published model runs.
 
 ## Plan
 
@@ -52,6 +53,7 @@ uv run --locked gated_delta_net.py
 uv run --locked sparse_attention.py
 uv run --locked gated_residual.py
 uv run --locked ngram_embedding.py
+uv run --locked model.py
 ```
 
 On another CPU, the last bits of the results can differ from the committed files.

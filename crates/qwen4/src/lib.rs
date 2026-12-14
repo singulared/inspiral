@@ -10,12 +10,13 @@
 //! forward pass over a real model; its speed at real sizes is not measured yet.
 //!
 //! Components so far: [`gated_delta_net`], [`gated_residual`], [`moe`], [`ngram_embedding`] and
-//! [`sparse_attention`] with its [`rope`].
+//! [`sparse_attention`] with its [`rope`]. [`model`] joins them into the whole model, without the MTP layer.
 
 #![forbid(unsafe_code)]
 
 pub mod gated_delta_net;
 pub mod gated_residual;
+pub mod model;
 pub mod moe;
 pub mod ngram_embedding;
 pub mod rope;
