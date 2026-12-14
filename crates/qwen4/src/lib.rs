@@ -9,11 +9,13 @@
 //! code favours clarity. Its matrix products go through `ndarray`, so that they can be made fast enough for a
 //! forward pass over a real model; its speed at real sizes is not measured yet.
 //!
-//! Components so far: [`gated_delta_net`], [`moe`] and [`sparse_attention`] with its [`rope`].
+//! Components so far: [`gated_delta_net`], [`gated_residual`], [`moe`] and [`sparse_attention`] with its
+//! [`rope`].
 
 #![forbid(unsafe_code)]
 
 pub mod gated_delta_net;
+pub mod gated_residual;
 pub mod moe;
 pub mod rope;
 pub mod sparse_attention;
