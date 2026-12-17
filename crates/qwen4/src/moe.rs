@@ -20,6 +20,8 @@ use std::fmt::{self, Display, Formatter};
 
 use ndarray::{Array1, Array2, Array3, ArrayView2, Axis};
 
+use crate::shape::{Expected, fits};
+
 /// The parameters of one block. The names in the model's files are relative to the block (`…layers.N.mlp.`).
 ///
 /// `router` gives the number of experts and the hidden size; the other shapes must agree with it.
@@ -49,8 +51,8 @@ pub enum MoeError {
     Shape {
         /// The field of [`MoeWeights`].
         name: &'static str,
-        /// The shape that the other parameters require. A 0 stands for a size that this parameter itself gives.
-        expected: Vec<usize>,
+        /// The shape that the other parameters require. `None` stands for a size that this parameter itself gives.
+        expected: Vec<Option<usize>>,
         /// The shape of the parameter.
         found: Vec<usize>,
     },
@@ -66,7 +68,9 @@ pub enum MoeError {
 impl Display for MoeError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Shape { name, expected, found } => write!(f, "`{name}` has shape {found:?}, expected {expected:?}"),
+            Self::Shape { name, expected, found } => {
+                write!(f, "`{name}` has shape {found:?}, expected {}", Expected(expected))
+            }
             Self::TopK { top_k, experts } => write!(f, "top_k is {top_k}, expected 1 to {experts}"),
         }
     }
@@ -97,9 +101,8 @@ impl Moe {
     /// Makes a block from its parameters and the number of experts that the router chooses for each token.
     pub fn new(weights: MoeWeights, top_k: usize) -> Result<Self, MoeError> {
         let (experts, hidden) = weights.router.dim();
-        let check = |name, found: &[usize], expected: &[usize]| {
-            // A 0 in `expected` accepts any size.
-            if found.len() == expected.len() && found.iter().zip(expected).all(|(f, e)| *e == 0 || f == e) {
+        let check = |name, found: &[usize], expected: &[Option<usize>]| {
+            if fits(found, expected) {
                 Ok(())
             } else {
                 Err(MoeError::Shape {
@@ -109,14 +112,22 @@ impl Moe {
                 })
             }
         };
-        check("down", weights.down.shape(), &[experts, hidden, 0])?;
+        check("down", weights.down.shape(), &[Some(experts), Some(hidden), None])?;
         let intermediate = weights.down.dim().2;
-        check("gate_up", weights.gate_up.shape(), &[experts, 2 * intermediate, hidden])?;
-        check("shared_gate", weights.shared_gate.shape(), &[0, hidden])?;
+        check(
+            "gate_up",
+            weights.gate_up.shape(),
+            &[Some(experts), Some(2 * intermediate), Some(hidden)],
+        )?;
+        check("shared_gate", weights.shared_gate.shape(), &[None, Some(hidden)])?;
         let shared = weights.shared_gate.nrows();
-        check("shared_up", weights.shared_up.shape(), &[shared, hidden])?;
-        check("shared_down", weights.shared_down.shape(), &[hidden, shared])?;
-        check("shared_scale", weights.shared_scale.shape(), &[hidden])?;
+        check("shared_up", weights.shared_up.shape(), &[Some(shared), Some(hidden)])?;
+        check(
+            "shared_down",
+            weights.shared_down.shape(),
+            &[Some(hidden), Some(shared)],
+        )?;
+        check("shared_scale", weights.shared_scale.shape(), &[Some(hidden)])?;
         if top_k == 0 || top_k > experts {
             return Err(MoeError::TopK { top_k, experts });
         }
@@ -284,11 +295,28 @@ mod tests {
             );
         };
         refused(|w| w.down = Array3::zeros((2, 3, 1)), "down");
+        refused(|w| w.down = Array3::zeros((3, 2, 1)), "down");
         refused(|w| w.gate_up = Array3::zeros((2, 3, 2)), "gate_up");
+        refused(|w| w.gate_up = Array3::zeros((3, 2, 2)), "gate_up");
+        refused(|w| w.gate_up = Array3::zeros((2, 2, 3)), "gate_up");
         refused(|w| w.shared_gate = Array2::zeros((1, 3)), "shared_gate");
         refused(|w| w.shared_up = Array2::zeros((2, 2)), "shared_up");
+        refused(|w| w.shared_up = Array2::zeros((1, 3)), "shared_up");
         refused(|w| w.shared_down = Array2::zeros((2, 2)), "shared_down");
+        refused(|w| w.shared_down = Array2::zeros((3, 1)), "shared_down");
         refused(|w| w.shared_scale = Array1::zeros(3), "shared_scale");
+        // A size of 0 read from one parameter is still a size the others must have.
+        refused(|w| w.router = Array2::zeros((2, 0)), "down");
+        refused(|w| w.down = Array3::zeros((2, 2, 0)), "gate_up");
+        refused(|w| w.shared_gate = Array2::zeros((0, 2)), "shared_up");
+        let wrong = MoeWeights {
+            down: Array3::zeros((2, 3, 1)),
+            ..weights()
+        };
+        assert_eq!(
+            Moe::new(wrong, 1).unwrap_err().to_string(),
+            "`down` has shape [2, 3, 1], expected [2, 2, _]"
+        );
         assert_eq!(
             Moe::new(weights(), 3).unwrap_err(),
             MoeError::TopK { top_k: 3, experts: 2 }

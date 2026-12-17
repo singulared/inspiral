@@ -40,6 +40,7 @@ use std::fmt::{self, Display, Formatter};
 use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, Axis, Slice};
 
 use crate::rope::Rope;
+use crate::shape::{Expected, fits};
 
 /// The reason why [`Indexer::new`] or [`SparseAttention::new`] refused its arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,8 +50,8 @@ pub enum SparseAttentionError {
     Shape {
         /// The field of [`IndexerWeights`] or [`SparseAttentionWeights`].
         name: &'static str,
-        /// The shape that the other parameters require. A 0 stands for a size that this parameter itself gives.
-        expected: Vec<usize>,
+        /// The shape that the other parameters require. `None` stands for a size that this parameter itself gives.
+        expected: Vec<Option<usize>>,
         /// The shape of the parameter.
         found: Vec<usize>,
     },
@@ -94,7 +95,9 @@ pub enum SparseAttentionError {
 impl Display for SparseAttentionError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Shape { name, expected, found } => write!(f, "`{name}` has shape {found:?}, expected {expected:?}"),
+            Self::Shape { name, expected, found } => {
+                write!(f, "`{name}` has shape {found:?}, expected {}", Expected(expected))
+            }
             Self::NoHeadSize => write!(f, "`q_norm` has a length of 0"),
             Self::Rows {
                 name,
@@ -121,9 +124,8 @@ impl Display for SparseAttentionError {
 
 impl Error for SparseAttentionError {}
 
-fn check_shape(name: &'static str, found: &[usize], expected: &[usize]) -> Result<(), SparseAttentionError> {
-    // A 0 in `expected` accepts any size.
-    if found.len() == expected.len() && found.iter().zip(expected).all(|(f, e)| *e == 0 || f == e) {
+fn check_shape(name: &'static str, found: &[usize], expected: &[Option<usize>]) -> Result<(), SparseAttentionError> {
+    if fits(found, expected) {
         Ok(())
     } else {
         Err(SparseAttentionError::Shape {
@@ -210,7 +212,7 @@ impl Indexer {
         if head_dim == 0 {
             return Err(SparseAttentionError::NoHeadSize);
         }
-        check_shape("k_norm", weights.k_norm.shape(), &[head_dim])?;
+        check_shape("k_norm", weights.k_norm.shape(), &[Some(head_dim)])?;
         // One of the heads in `qk` is the key, so the parameter must have two heads or more.
         let heads = heads_in("qk", weights.qk.nrows(), head_dim)? - 1;
         if heads == 0 {
@@ -332,12 +334,12 @@ impl SparseAttention {
             return Err(SparseAttentionError::NoHeadSize);
         }
         let hidden = weights.q.ncols();
-        check_shape("k_norm", weights.k_norm.shape(), &[head_dim])?;
+        check_shape("k_norm", weights.k_norm.shape(), &[Some(head_dim)])?;
         let heads = heads_in("q", weights.q.nrows(), 2 * head_dim)?;
-        check_shape("k", weights.k.shape(), &[0, hidden])?;
+        check_shape("k", weights.k.shape(), &[None, Some(hidden)])?;
         let key_heads = heads_in("k", weights.k.nrows(), head_dim)?;
-        check_shape("v", weights.v.shape(), &[key_heads * head_dim, hidden])?;
-        check_shape("o", weights.o.shape(), &[hidden, heads * head_dim])?;
+        check_shape("v", weights.v.shape(), &[Some(key_heads * head_dim), Some(hidden)])?;
+        check_shape("o", weights.o.shape(), &[Some(hidden), Some(heads * head_dim)])?;
         if !heads.is_multiple_of(key_heads) {
             return Err(SparseAttentionError::KeyHeads { heads, key_heads });
         }
@@ -572,13 +574,13 @@ mod tests {
             let error = SparseAttention::new(wrong, 1e-6, Rope::new(0, 10000.0)).unwrap_err();
             assert_eq!(error, expected);
         };
-        let shape = |name, expected: &[usize], found: &[usize]| SparseAttentionError::Shape {
+        let shape = |name, expected: &[Option<usize>], found: &[usize]| SparseAttentionError::Shape {
             name,
             expected: expected.to_vec(),
             found: found.to_vec(),
         };
         refused(|w| w.q_norm = Array1::zeros(0), SparseAttentionError::NoHeadSize);
-        refused(|w| w.k_norm = Array1::zeros(2), shape("k_norm", &[1], &[2]));
+        refused(|w| w.k_norm = Array1::zeros(2), shape("k_norm", &[Some(1)], &[2]));
         refused(
             |w| w.q = Array2::zeros((3, 3)),
             SparseAttentionError::Rows {
@@ -587,9 +589,35 @@ mod tests {
                 of_one_head: 2,
             },
         );
-        refused(|w| w.k = Array2::zeros((1, 2)), shape("k", &[0, 3], &[1, 2]));
-        refused(|w| w.v = Array2::zeros((2, 3)), shape("v", &[1, 3], &[2, 3]));
-        refused(|w| w.o = Array2::zeros((3, 2)), shape("o", &[3, 1], &[3, 2]));
+        refused(|w| w.k = Array2::zeros((1, 2)), shape("k", &[None, Some(3)], &[1, 2]));
+        refused(
+            |w| w.v = Array2::zeros((2, 3)),
+            shape("v", &[Some(1), Some(3)], &[2, 3]),
+        );
+        refused(
+            |w| w.v = Array2::zeros((1, 2)),
+            shape("v", &[Some(1), Some(3)], &[1, 2]),
+        );
+        refused(
+            |w| w.o = Array2::zeros((3, 2)),
+            shape("o", &[Some(3), Some(1)], &[3, 2]),
+        );
+        refused(
+            |w| w.o = Array2::zeros((2, 1)),
+            shape("o", &[Some(3), Some(1)], &[2, 1]),
+        );
+        // A hidden size of 0 read from `q` is still the size the others must have.
+        refused(|w| w.q = Array2::zeros((2, 0)), shape("k", &[None, Some(0)], &[1, 3]));
+        let wrong = SparseAttentionWeights {
+            k: Array2::zeros((1, 2)),
+            ..weights()
+        };
+        assert_eq!(
+            SparseAttention::new(wrong, 1e-6, Rope::new(0, 10000.0))
+                .unwrap_err()
+                .to_string(),
+            "`k` has shape [1, 2], expected [_, 3]"
+        );
         refused(
             |w| {
                 w.q = Array2::zeros((6, 3));
@@ -636,6 +664,16 @@ mod tests {
                 name: "qk",
                 rows: 1,
                 of_one_head: 1
+            }
+        );
+        let mut wrong_k_norm = weights();
+        wrong_k_norm.k_norm = Array1::zeros(2);
+        assert_eq!(
+            Indexer::new(wrong_k_norm, config(2, 2), rope()).unwrap_err(),
+            SparseAttentionError::Shape {
+                name: "k_norm",
+                expected: vec![Some(1)],
+                found: vec![2]
             }
         );
         let mut no_head_size = weights();

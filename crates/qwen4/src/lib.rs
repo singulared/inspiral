@@ -21,3 +21,5 @@ pub mod moe;
 pub mod ngram_embedding;
 pub mod rope;
 pub mod sparse_attention;
+
+mod shape;

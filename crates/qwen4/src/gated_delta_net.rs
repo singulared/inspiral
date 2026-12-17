@@ -35,6 +35,8 @@ use std::fmt::{self, Display, Formatter};
 
 use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, Axis};
 
+use crate::shape::{Expected, fits};
+
 /// The epsilon in the normalisation of the queries and the keys. It is not a value of the configuration.
 const UNIT_EPS: f32 = 1e-6;
 
@@ -93,8 +95,8 @@ pub enum GatedDeltaNetError {
     Shape {
         /// The field of [`GatedDeltaNetWeights`].
         name: &'static str,
-        /// The shape that the other parameters require. A 0 stands for a size that this parameter itself gives.
-        expected: Vec<usize>,
+        /// The shape that the other parameters require. `None` stands for a size that this parameter itself gives.
+        expected: Vec<Option<usize>>,
         /// The shape of the parameter.
         found: Vec<usize>,
     },
@@ -127,7 +129,9 @@ pub enum GatedDeltaNetError {
 impl Display for GatedDeltaNetError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Shape { name, expected, found } => write!(f, "`{name}` has shape {found:?}, expected {expected:?}"),
+            Self::Shape { name, expected, found } => {
+                write!(f, "`{name}` has shape {found:?}, expected {}", Expected(expected))
+            }
             Self::Empty { name } => write!(f, "`{name}` has a size of 0"),
             Self::NormEps => write!(f, "norm_eps is not a finite number above 0"),
             Self::Channels { channels, value } => write!(
@@ -163,9 +167,8 @@ impl GatedDeltaNet {
     /// The value head size comes from `norm`, so a `norm` of a wrong length is reported as a wrong `z` or `out`.
     pub fn new(weights: GatedDeltaNetWeights, config: GatedDeltaNetConfig) -> Result<Self, GatedDeltaNetError> {
         let (channels, hidden) = weights.qkv.dim();
-        let check = |name, found: &[usize], expected: &[usize]| {
-            // A 0 in `expected` accepts any size.
-            if found.len() == expected.len() && found.iter().zip(expected).all(|(f, e)| *e == 0 || f == e) {
+        let check = |name, found: &[usize], expected: &[Option<usize>]| {
+            if fits(found, expected) {
                 Ok(())
             } else {
                 Err(GatedDeltaNetError::Shape {
@@ -182,18 +185,18 @@ impl GatedDeltaNet {
                 Ok(())
             }
         };
-        check("conv", weights.conv.shape(), &[channels, 0])?;
+        check("conv", weights.conv.shape(), &[Some(channels), None])?;
         filled("conv", weights.conv.ncols())?;
-        check("a", weights.a.shape(), &[0, hidden])?;
+        check("a", weights.a.shape(), &[None, Some(hidden)])?;
         filled("a", weights.a.nrows())?;
         filled("norm", weights.norm.len())?;
         let value_heads = weights.a.nrows();
-        check("b", weights.b.shape(), &[value_heads, hidden])?;
-        check("a_log", weights.a_log.shape(), &[value_heads])?;
-        check("dt_bias", weights.dt_bias.shape(), &[value_heads])?;
+        check("b", weights.b.shape(), &[Some(value_heads), Some(hidden)])?;
+        check("a_log", weights.a_log.shape(), &[Some(value_heads)])?;
+        check("dt_bias", weights.dt_bias.shape(), &[Some(value_heads)])?;
         let value = value_heads * weights.norm.len();
-        check("z", weights.z.shape(), &[value, hidden])?;
-        check("out", weights.out.shape(), &[hidden, value])?;
+        check("z", weights.z.shape(), &[Some(value), Some(hidden)])?;
+        check("out", weights.out.shape(), &[Some(hidden), Some(value)])?;
         if channels <= value || !(channels - value).is_multiple_of(2) {
             return Err(GatedDeltaNetError::Channels { channels, value });
         }
@@ -444,10 +447,23 @@ mod tests {
         refused(|w| w.conv = Array2::zeros((4, 1)), "conv");
         refused(|w| w.a = Array2::zeros((1, 4)), "a");
         refused(|w| w.b = Array2::zeros((2, 3)), "b");
+        refused(|w| w.b = Array2::zeros((1, 4)), "b");
         refused(|w| w.a_log = Array1::zeros(2), "a_log");
         refused(|w| w.dt_bias = Array1::zeros(2), "dt_bias");
         refused(|w| w.z = Array2::zeros((2, 3)), "z");
+        refused(|w| w.z = Array2::zeros((1, 4)), "z");
         refused(|w| w.out = Array2::zeros((3, 2)), "out");
+        refused(|w| w.out = Array2::zeros((4, 1)), "out");
+        // A hidden size of 0 read from `qkv` is still the size the others must have.
+        refused(|w| w.qkv = Array2::zeros((w.qkv.nrows(), 0)), "a");
+        let wrong = GatedDeltaNetWeights {
+            conv: Array2::zeros((4, 1)),
+            ..weights()
+        };
+        assert_eq!(
+            GatedDeltaNet::new(wrong, config()).unwrap_err().to_string(),
+            "`conv` has shape [4, 1], expected [3, _]"
+        );
 
         let mut odd = weights();
         odd.qkv = Array2::zeros((4, 3));
