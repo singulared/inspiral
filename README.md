@@ -9,7 +9,8 @@ exact model can run a large mixture-of-experts model faster than a general engin
 Early. The CPU reference has five components: Gated DeltaNet, the sparse attention with its block indexer, the
 gated residual, the n-gram embedding and the mixture-of-experts block. Together they give the logits of a small
 random model. The tokenizer gives the ids of the model's reference tokenizer on every text tested. No loader
-exists yet, so no published model runs.
+exists yet, so no published model runs. The GPU kernels of the runtime are here (`kernels-rs`); the runtime itself
+follows (see the plan).
 
 ## Plan
 
@@ -25,17 +26,19 @@ The first model is **Qwen4-35B-A3B**. The work is done in this order:
 4. GPU kernels for the parts that are new in Qwen4, each with a standalone test against the CPU reference.
 5. An EXL3 converter in Rust, with the CPU reference as its calibration front end.
 
-The GPU runtime (the HIP executor, memory management, the recorder and the kernels it serves) is developed
-separately. It moves into this repository when its current refactoring is complete. Gated DeltaNet and the MoE on
-the GPU wait for that move.
+The GPU runtime (the HIP executor, memory management, the recorder and the kernels it serves) was developed
+separately, for GLM-5.3-Flash. Its kernels are in `kernels-rs`; the runtime crate moves into this repository when its
+current refactoring is complete. Qwen4's Gated DeltaNet and MoE on the GPU wait for that move.
 
 ## Layout
 
-| Path               | Contents                                           |
-| ------------------ | -------------------------------------------------- |
-| `crates/qwen4`     | `inspiral-qwen4`: the CPU reference for Qwen4      |
-| `crates/tokenizer` | `inspiral-tokenizer`: the tokenizer of Qwen4       |
-| `oracle`           | Python scripts that write the test fixtures        |
+| Path               | Contents                                                                        |
+| ------------------ | ------------------------------------------------------------------------------- |
+| `crates/qwen4`     | `inspiral-qwen4`: the CPU reference for Qwen4                                   |
+| `crates/tokenizer` | `inspiral-tokenizer`: the tokenizer of Qwen4                                    |
+| `kernels-rs/gpu`   | `inspiral-kernels`: the runtime's GPU kernels for gfx1151, in Rust              |
+| `kernels-rs/abi`   | `inspiral-kernel-abi`: the launch geometry that the kernels and launchers share |
+| `oracle`           | Python scripts that write the test fixtures                                     |
 
 ## Building
 
@@ -63,6 +66,21 @@ On another CPU, the last bits of the results can differ from the committed files
 tokenizer of Qwen4-35B-A3B from Hugging Face at a fixed revision, and runs its Python code (`trust_remote_code`)
 as the reference.
 
+### The GPU kernels
+
+`kernels-rs` is outside the workspace. The kernels build for `amdgcn-amd-amdhsa` with the nightly that
+`kernels-rs/gpu/rust-toolchain.toml` pins; rustup installs it, with `rust-src` and `llvm-tools`:
+
+```sh
+cargo test --manifest-path kernels-rs/abi/Cargo.toml
+cd kernels-rs/gpu && cargo build --release
+```
+
+The second command writes the code object for gfx1151, `inspiral_kernels.elf`, into
+`kernels-rs/gpu/target/amdgcn-amd-amdhsa/release`. The runtime's build script, which comes with the runtime crate,
+builds it the same way, holds it to the rules the kernels keep (no static LDS, no scratch, no spills) and checks the
+arguments of each kernel on the kernel list (`kernels-rs/abi`): their number, offsets, sizes and kinds.
+
 ## License
 
 Licensed under either of
@@ -77,3 +95,6 @@ as defined in the Apache-2.0 license, shall be dual licensed as above, without a
 
 The vocabulary file of Qwen4-35B-A3B in `crates/tokenizer/tests/data/qwen4` comes from the model's repository and
 is licensed under the Apache License, Version 2.0, as its own licence file there states.
+
+Parts of `kernels-rs` are derived from ggml, Piotr Wilkin's fork of llama.cpp, ExLlamaV3 and Kyojin, all under the
+MIT license. `kernels-rs/ORIGINS.md` lists them file by file, and `kernels-rs/licenses` holds their notices.

@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# The GPU kernels build with a pinned nightly for the amdgcn target: outside the workspace, so that
+# `cargo test --workspace` needs neither. `kernels-rs/gpu` is a workspace of its own.
+exclude = ["kernels-rs"]
 
 [workspace.package]
 edition = "2024"

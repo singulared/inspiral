@@ -1,0 +1,7 @@
+[package]
+name = "inspiral-kernel-abi"
+version = "0.0.0"
+edition = "2021"
+description = "Launch geometry shared by inspiral's GPU kernels and their host launchers"
+license = "MIT OR Apache-2.0"
+publish = false

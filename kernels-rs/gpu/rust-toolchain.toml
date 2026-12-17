@@ -1,0 +1,7 @@
+# The compiler the kernels are built and checked with: rustc 1.100.0-nightly (574ff7d98 2026-09-14),
+# which rustup publishes as nightly-2026-09-15. rust-src for build-std; llvm-tools so build.rs reads
+# the code object with this compiler's own LLVM, on every machine that builds it.
+[toolchain]
+channel = "nightly-2026-09-15"
+components = ["rust-src", "llvm-tools"]
+profile = "minimal"

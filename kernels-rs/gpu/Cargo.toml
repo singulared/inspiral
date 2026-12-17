@@ -1,0 +1,37 @@
+# inspiral's GPU kernels in Rust: a no_std cdylib for amdgcn-amd-amdhsa, built by the runtime's build script
+# (crates/runtime/build.rs) with the toolchain pinned in rust-toolchain.toml and embedded in the host binary.
+# Its own workspace: it builds for another target with another toolchain.
+[workspace]
+
+[package]
+name = "inspiral-kernels"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+inspiral-kernel-abi = { path = "../abi" }
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+
+[profile.dev]
+opt-level = 2
+panic = "abort"
+
+[lints.rust]
+# `--cfg sa_nofma`: sparse_attn's negative control (plain a*b+c instead of the FMAs hipcc emits)
+# `--cfg lid_nobase` / `lid_pbase0`: lid_scores' pool base ignored / query 0's for every query
+# `--cfg exl3_mullo`: the EXL3 decode's previous product (one v_mul_lo_u32 per weight), the decode GEMV's timing control
+# `--cfg exl3_nodecode` / `exl3_nodram`: the decode GEMV's ablations (timing only): no codebook / every tile row
+# from cache; `exl3_nowmma`: exl3_moe_gemm2's, the expert GEMM without its WMMAs
+# `--cfg abi_control`: the kernel list's negative control, kda_put's entry with a u32 before the list's fields
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(sa_nofma)", 'cfg(sa_unfuse, values("1", "2", "3", "4"))', "cfg(lid_nobase)", "cfg(lid_pbase0)",
+    "cfg(exl3_mullo)", "cfg(exl3_nodecode)", "cfg(exl3_nodram)", "cfg(exl3_nowmma)", "cfg(abi_control)",
+] }
