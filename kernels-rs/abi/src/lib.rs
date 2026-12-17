@@ -6,8 +6,8 @@
 //!
 //! It also holds the kernel list: `for_each_kernel!` names every kernel a launch reaches with its fields and what the
 //! kernel may do through each, and generates per entry `k::<entry>::{Args, K}`, `KernelId`, `NAMES`, `ENTRIES` and
-//! `ABI_HASH` (list.rs, vocab.rs, kernels.rs). The gpu crate's listed kernels have their entries generated from it; the
-//! host does not launch through it yet.
+//! `ABI_HASH` (list.rs, vocab.rs, kernels.rs). The gpu crate's listed kernels have their entries generated from it, and
+//! the host builds each launch of a listed kernel from its entry's `Args` (`crates/runtime/src/kernels.rs`).
 #![no_std]
 #![cfg_attr(target_arch = "amdgpu", feature(f16))]
 

@@ -98,12 +98,11 @@ fn abi_hash_is_stable() {
     assert_eq!(ABI_HASH, abi_hash(&ENTRIES));
     // and the list's, pinned: adding, removing or renaming an entry, or changing a field's name, kind, offset or size
     // (two fields trading places too), changes it, and the change must be made here too, on purpose (build.rs holds
-    // offsets and sizes to the code object; only a reading of the bodies holds the kinds). Until the host launches
-    // through the list, this is all that fails when two fields of one size trade places: the device's entries follow
-    // the list, build.rs sees no names, and the host's launches spell their arguments out
-    assert_eq!(ABI_HASH, 0xe583_93f0_df73_f353, "the kernel list changed: until the host launches through the \
-                                                 list, its launchers (crates/runtime/src/kernels.rs) spell their \
-                                                 arguments out, so change them with it");
+    // offsets and sizes to the code object; only a reading of the bodies holds the kinds). The device's entries and the
+    // host's `Args` both follow the list, by field name, so a change reaches both sides at once; the pin makes it
+    // deliberate, and the hash names the ABI in the build's records and logs
+    assert_eq!(ABI_HASH, 0xe583_93f0_df73_f353, "the kernel list changed: check each changed field's kind against \
+                                                 its kernel's body, then pin the new hash here");
 }
 
 #[test]

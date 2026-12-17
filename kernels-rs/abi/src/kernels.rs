@@ -1,6 +1,6 @@
 //! The list's abi consumer: per entry `k::<entry>::{Args, K}`, and over the list `KernelId`, `NAMES`, `ENTRIES` and
-//! `ABI_HASH`. The gpu crate's entries are generated from the list and their bodies take `Args`; the host's launches
-//! still spell their parameters out.
+//! `ABI_HASH`. The gpu crate's entries are generated from the list and their bodies take `Args`; the host builds its
+//! launches of listed kernels from the same `Args`.
 
 use core::ffi::CStr;
 

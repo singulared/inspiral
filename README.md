@@ -73,10 +73,11 @@ as the reference.
 
 ```sh
 cargo test --manifest-path kernels-rs/abi/Cargo.toml
+RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path kernels-rs/abi/Cargo.toml --no-deps
 cd kernels-rs/gpu && cargo build --release
 ```
 
-The second command writes the code object for gfx1151, `inspiral_kernels.elf`, into
+The last command writes the code object for gfx1151, `inspiral_kernels.elf`, into
 `kernels-rs/gpu/target/amdgcn-amd-amdhsa/release`. The runtime's build script, which comes with the runtime crate,
 builds it the same way, holds it to the rules the kernels keep (no static LDS, no scratch, no spills) and checks the
 arguments of each kernel on the kernel list (`kernels-rs/abi`): their number, offsets, sizes and kinds.

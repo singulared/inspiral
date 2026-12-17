@@ -16,7 +16,7 @@ pub mod vadd_mutant {
     pub const NAME: &[u8] = b"vadd_mutant\0";
 }
 
-/// `expf_probe(x, y, n)`: y[i] = expf(x[i]) with the precise exp the KDA scan uses (gpu::expf), one element
+/// `expf_probe(x, y, n)`: `y[i]` = expf(`x[i]`) with the precise exp the KDA scan uses (gpu::expf), one element
 /// per thread; `expf_probe_fast` the same with `expf_fast`, its control. For the per-operation tests only.
 pub mod expf_probe {
     pub const NAME: &[u8] = b"expf_probe\0";
@@ -47,7 +47,7 @@ pub mod wmma_probe {
     const _: () = assert!(HEADS == 4 * 16 && STAGE % 8 == 0 && LDS_BYTES <= 65_536 && ROW % 8 == 0);
 
     /// `wmma_probe_pv(p16, kv, cells, out, n_sel)`: the value half's shape. Eight waves (four head tiles, two latent
-    /// halves); CELLS cells a tile, staged transposed as [latent][cell] rows of ROW halves.
+    /// halves); CELLS cells a tile, staged transposed as `[latent][cell]` rows of ROW halves.
     pub mod pv {
         pub const NAME: &[u8] = b"wmma_probe_pv\0";
         pub const BLOCK: u32 = 256;
@@ -70,7 +70,7 @@ pub mod lds_probe {
 }
 
 /// `lds_echo(out)`: unguarded; writes what the dispatch packet records for this launch —
-/// out[0] the LDS bytes, out[1] the block size, out[2] the private (scratch) bytes. A diagnostic.
+/// `out[0]` the LDS bytes, `out[1]` the block size, `out[2]` the private (scratch) bytes. A diagnostic.
 pub mod lds_echo {
     pub const NAME: &[u8] = b"lds_echo\0";
 }
@@ -108,7 +108,7 @@ pub mod topk_compact {
 }
 
 /// `exl3_gemv_spike{2,3}(trellis, x, part, kts, nts)`: the EXL3 decode GEMV spike. n stacked trellises [kts, nts, 16K],
-/// x f16 [n][16·kts], part f32 [ksplit][n][16·nts]; launched as (ceil(nts/32), ksplit, n) blocks of BLOCK, ksplit
+/// x f16 `[n][16·kts]`, part f32 `[ksplit][n][16·nts]`; launched as (ceil(nts/32), ksplit, n) blocks of BLOCK, ksplit
 /// dividing kts. Lane l of a block takes tile column 32·blockIdx.x + l; wave w the tile rows w, w + WAVES, ... of its
 /// split. Partial sums only: the host adds the splits.
 pub mod exl3_gemv_spike {

@@ -4,7 +4,7 @@
 /// `sel_expand_cells` / `_mask` / `_valid(sel, pc_i, cbase, pc_f, tail_i, tail_f, pos, out, select_k, kpool)`: the sparse
 /// selection's expansion into slots (the chosen pools' members, then the query's kpool − 1 tail), ggml's gathers,
 /// concats, sub, scale_bias, step and log bit for bit: the cells I32, the mask F32 (0 or −inf), or visible F32, each
-/// [select_k · kpool + kpool − 1, queries]. cbase F32 [queries] or null. Grid (ceil(slots / BLOCK), queries).
+/// `[select_k · kpool + kpool − 1, queries]`. cbase F32 `[queries]` or null. Grid (ceil(slots / BLOCK), queries).
 pub mod sel_expand {
     pub const NAMES: [&[u8]; 3] = [b"sel_expand_cells\0", b"sel_expand_mask\0", b"sel_expand_valid\0"];
     pub const BLOCK: u32 = 256;
@@ -46,8 +46,8 @@ pub mod sparse_attn {
 }
 
 /// `sparse_attn_wmma(out, q16, kv, cells, mask, n_sel, scale)`: the sparse attention on the tensor cores: one block
-/// per token, eight waves, tiles of CELLS cells staged as [cell][latent] rows of KROW halves and [latent][cell] rows of
-/// VROW halves; SX a wave's partial scores (32 lanes x 8 floats).
+/// per token, eight waves, tiles of CELLS cells staged as `[cell][latent]` rows of KROW halves and `[latent][cell]`
+/// rows of VROW halves; SX a wave's partial scores (32 lanes x 8 floats).
 pub mod sparse_attn_wmma {
     pub const NAME: &[u8] = b"sparse_attn_wmma\0";
     pub const HEADS: usize = 64;

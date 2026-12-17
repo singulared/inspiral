@@ -2,8 +2,8 @@
 
 /// `moe_router_ids` / `moe_router_w(logits, bias, out, n_used, clamp, scale)`: ggml's fused top-k routing
 /// (`topk_moe_cuda<288, true>`, sigmoid gating, normalized) bit for bit: per token (one wave, grid = tokens) logits F32
-/// [EXPERTS] → the chosen experts I32 [n_used] (`_ids`) or their weights F32 [n_used] (`_w`), contiguous. n_used ≤ 32.
-/// The same selection runs in both; a graph node has one output.
+/// `[EXPERTS]` → the chosen experts I32 `[n_used]` (`_ids`) or their weights F32 `[n_used]` (`_w`), contiguous. n_used
+/// ≤ 32. The same selection runs in both; a graph node has one output.
 pub mod moe_router {
     pub const NAMES: [&[u8]; 2] = [b"moe_router_ids\0", b"moe_router_w\0"];
     pub const EXPERTS: u32 = 288;

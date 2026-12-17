@@ -4,10 +4,10 @@
 
 /// `lid_scores(q, cache, w, pos, out, p, variant, pbase)`: the Rust indexer's score plane [p, t]
 /// of ggml's chain (LIGHTNING_INDEXER + its 0/−inf mask), for the decode plans and the per-operation tests.
-/// q [HEAD_DIM, HEADS, t] f32, cache [HEAD_DIM, ≥ pbase + p] f16 (the pool cache), w [HEADS, t] f32, pos [t] f32
-/// (visibility from the position), pbase [t] u32: query t's first pool row (a slot's base / kpool). ggml's mapping:
-/// 8 waves of 8 pool keys, POOLS_PER_BLOCK pools a block; grid = blocks × t. `variant` 0 is ggml's arithmetic; 1-3
-/// are controls that the per-operation tests must catch (lid.rs).
+/// q `[HEAD_DIM, HEADS, t]` f32, cache `[HEAD_DIM, ≥ pbase + p]` f16 (the pool cache), w `[HEADS, t]` f32, pos `[t]`
+/// f32 (visibility from the position), pbase `[t]` u32: query t's first pool row (a slot's base / kpool). ggml's
+/// mapping: 8 waves of 8 pool keys, POOLS_PER_BLOCK pools a block; grid = blocks × t. `variant` 0 is ggml's arithmetic;
+/// 1-3 are controls that the per-operation tests must catch (lid.rs).
 pub mod lid_scores {
     pub const NAME: &[u8] = b"lid_scores\0";
     pub const HEAD_DIM: usize = 128;
@@ -22,12 +22,12 @@ pub mod lid_scores {
 }
 
 /// `lid_wmma(q, cache, w, pos, out, p, t, pbase, nq)`: the tensor-core indexer score plane, the inexact arm
-/// (INSPIRAL_LID=wmma) of `lid_scores`: out [t][p] f32, pool i of query j = Σ_h relu(k_i · q_jh) w_jh over the 32 heads in
-/// order (fma), k_i the f16 pool cache's row pbase[j] + i, q in fp16 into v_wmma (f32 sums), −inf past the pools the
-/// query sees. One block per (TILE pools, nq queries): nq = NQ (prefill; the group's queries share pbase) or 1
-/// (decode); a (pool, query) element is the same bits in either, so a query's selection does not depend on its plan.
+/// (INSPIRAL_LID=wmma) of `lid_scores`: out `[t][p]` f32, pool i of query j = Σ_h relu(k_i · q_jh) w_jh over the 32
+/// heads in order (fma), k_i the f16 pool cache's row `pbase[j]` + i, q in fp16 into v_wmma (f32 sums), −inf past the
+/// pools the query sees. One block per (TILE pools, nq queries): nq = NQ (prefill; the group's queries share pbase) or
+/// 1 (decode); a (pool, query) element is the same bits in either, so a query's selection does not depend on its plan.
 /// Launched as (ceil(p / TILE), ceil(t / nq)) blocks of BLOCK with LDS_BYTES. q [HEAD_DIM, HEADS, t] f32, cache
-/// [HEAD_DIM, ...] f16, w [HEADS, t] f32, pos [t] f32, pbase [t] u32.
+/// `[HEAD_DIM, ...]` f16, w `[HEADS, t]` f32, pos `[t]` f32, pbase `[t]` u32.
 pub mod lid_wmma {
     pub const NAME: &[u8] = b"lid_wmma\0";
     pub const HEAD_DIM: usize = 128;
@@ -51,7 +51,7 @@ pub mod lid_wmma {
 /// per query and split; a pass scores TILE pools (8 waves × 8 keys, ggml's mapping) into LDS, then
 /// past MAX_P_BITONIC pools feeds them to the streaming top-k (KEEP kept ranks + CAP staging slots,
 /// merged by one sort of KEEP + CAP), and up to it keeps the whole row and runs ggml's network at the
-/// end (one split). q [HEAD_DIM, HEADS, t] f32, cache [HEAD_DIM, p] f16, w [HEADS, t] f32, pos [t] f32;
+/// end (one split). q `[HEAD_DIM, HEADS, t]` f32, cache `[HEAD_DIM, p]` f16, w `[HEADS, t]` f32, pos `[t]` f32;
 /// sel [k_sel, t]; cand [t, splits, k_sel] u64 with more than one split (then `topk_merge`).
 pub mod lid_select {
     pub const NAME: &[u8] = b"lid_select\0";
@@ -65,7 +65,7 @@ pub mod lid_select {
     pub const Q_OFF: usize = 0; // f32 q[HEADS][HEAD_DIM]
     pub const W_OFF: usize = Q_OFF + HEADS * HEAD_DIM * 4; // f32 w[HEADS]
     pub const TILE_OFF: usize = W_OFF + HEADS * 4; // f32 the pass's scores[TILE]
-    /// u64 ranks[KEEP + CAP] — or, up to MAX_P_BITONIC pools, f32 row[1024] then u32 slots[1024]
+    /// u64 `ranks[KEEP + CAP]` — or, up to MAX_P_BITONIC pools, f32 `row[1024]` then u32 `slots[1024]`
     pub const SEL_OFF: usize = TILE_OFF + TILE as usize * 4;
     pub const ROW_OFF: usize = SEL_OFF;
     pub const SLOTS_OFF: usize = SEL_OFF + MAX_P_BITONIC as usize * 4;
@@ -116,7 +116,7 @@ pub mod topk_select {
 
 /// `topk_radix(scores, pos, p, k, sel)`: the Rust indexer's top k (<= MAX_K) of each row
 /// of scores [p, t] past 1,024 pools, for the decode plans' few rows, over the pools the row's query
-/// sees (pos [t] f32): radix select on rocPRIM's key (8 bits a pass, histograms in LDS), the k winners
+/// sees (pos `[t]` f32): radix select on rocPRIM's key (8 bits a pass, histograms in LDS), the k winners
 /// collected (ties at the k-th key by lowest index) and sorted. One block per row.
 pub mod topk_radix {
     pub const NAME: &[u8] = b"topk_radix\0";

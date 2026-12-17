@@ -1,14 +1,14 @@
 //! The norms (list.rs's norms family): rms_norm, gated and paired too, layer_norm and l2_norm.
 
 /// `rms_norm_256` / `rms_norm_1024(x, w, y, ncols, stride, eps)`: ggml's rms_norm fused with its weight, bit for bit:
-/// y [rows][ncols] (contiguous) = x[row · stride ..] · rsqrt(mean square + eps) ⊙ w. One block per row, of ggml's size
-/// (`block(ncols)`), with LDS_BYTES for the wave sums. `rms_norm_gate_*(x, w, g, y, ...)`: the same ⊙ sigmoid(g), g
-/// [rows][ncols] contiguous (KDA's output gate, ggml's fused sigmoid·mul).
+/// y `[rows][ncols]` (contiguous) = `x[row · stride ..]` · rsqrt(mean square + eps) ⊙ w. One block per row, of ggml's
+/// size (`block(ncols)`), with LDS_BYTES for the wave sums. `rms_norm_gate_*(x, w, g, y, ...)`: the same ⊙ sigmoid(g),
+/// g `[rows][ncols]` contiguous (KDA's output gate, ggml's fused sigmoid·mul).
 pub mod rms_norm {
     pub const NAMES: [&[u8]; 2] = [b"rms_norm_256\0", b"rms_norm_1024\0"];
     pub const GATE_NAMES: [&[u8]; 2] = [b"rms_norm_gate_256\0", b"rms_norm_gate_1024\0"];
     /// `rms_norm_pair_*(x0, w0, x1, w1, y, ncols, s0, s1, eps)`, grid (rows, 2): row r of y [2 · ncols] holds
-    /// rms_norm(x0[r])·w0 then rms_norm(x1[r])·w1 (NextN's two norms and their concat).
+    /// rms_norm(`x0[r]`)·w0 then rms_norm(`x1[r]`)·w1 (NextN's two norms and their concat).
     pub const PAIR_NAMES: [&[u8]; 2] = [b"rms_norm_pair_256\0", b"rms_norm_pair_1024\0"];
     pub const LDS_BYTES: u32 = 32 * 4;
     pub const fn block(ncols: u32) -> u32 { if ncols < 1024 { 256 } else { 1024 } }

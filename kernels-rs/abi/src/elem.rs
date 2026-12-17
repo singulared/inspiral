@@ -3,9 +3,9 @@
 
 /// `kda_gate(x, dt_bias, a, y, n, d_inner, head_dim, lower, b, b_stride, n_head, nb)`: KDA's two gates as one kernel,
 /// ggml's ops bit for bit. y[0..n] is the decay gate, ggml's add, mul, scale(−1), sigmoid and
-/// scale(lower): y[i] = lower · sigmoid(−(−(x[i] + dt_bias[c]) · a[c / head_dim])), c = i mod d_inner, x contiguous;
-/// y[n..n + nb] is beta, sigmoid(b[r · b_stride + h]) for the nb = rows · n_head entries in row order (b a strided view,
-/// so no copy). One element per thread, over n + nb.
+/// scale(lower): `y[i]` = lower · sigmoid(−(−(`x[i]` + `dt_bias[c]`) · `a[c / head_dim]`)), c = i mod d_inner, x
+/// contiguous; y[n..n + nb] is beta, sigmoid(b[r · b_stride + h]) for the nb = rows · n_head entries in row order (b a
+/// strided view, so no copy). One element per thread, over n + nb.
 pub mod kda_gate {
     pub const NAME: &[u8] = b"kda_gate\0";
     pub const BLOCK: u32 = 256;
@@ -39,7 +39,7 @@ pub mod add_f32 {
 }
 
 /// `gather_rows` / `gather_rows_f16(x, idx, y, d, stride)`: ggml's get_rows into f32: y [d, rows] from x's rows
-/// idx[r], `stride` elements apart, f32 or f16 (converted exactly). Grid (ceil(d / BLOCK), rows).
+/// `idx[r]`, `stride` elements apart, f32 or f16 (converted exactly). Grid (ceil(d / BLOCK), rows).
 pub mod gather_rows {
     pub const NAME: &[u8] = b"gather_rows\0";
     pub const NAME_F16: &[u8] = b"gather_rows_f16\0";
