@@ -21,6 +21,8 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 base64 = "0.23"
 fancy-regex = "0.21"
+io-uring = "0.7.17"
+libc = "0.2"
 ndarray = "0.17"
 safetensors = { version = "0.8", default-features = false }
 serde = { version = "1.0", features = ["derive"] }

@@ -1,12 +1,15 @@
 //! Checkpoints that the tests write: reads compared with the bytes written, and each refusal of
 //! `Checkpoint::open` and `Checkpoint::read`.
 
+use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::thread;
 
-use inspiral_loader::{Checkpoint, Dtype, LoaderError, Pending, Span, SpanBytes, Tensor, f32s, i64s};
+use inspiral_loader::{Backend, Checkpoint, Dtype, LoaderError, Pending, Span, SpanBytes, Tensor, f32s, i64s};
 use serde_json::{Map, Value, json};
 
 /// A tensor to write.
@@ -107,15 +110,58 @@ fn check_bytes(bytes: &SpanBytes, expected: &[&[u8]]) {
     assert_eq!(bytes.as_slice(), expected.concat());
 }
 
+/// The backends that the tests read with: io_uring where it can be used, and `pread`. Each test that reads runs
+/// with each of them. If the variable `INSPIRAL_LOADER_REQUIRE_IO_URING` is set, the tests fail where io_uring
+/// cannot be used, so that CI cannot pass without it.
+fn backends() -> &'static [Backend] {
+    static BACKENDS: OnceLock<Vec<Backend>> = OnceLock::new();
+    BACKENDS.get_or_init(|| {
+        let path = write(
+            &directory("probe"),
+            "model.safetensors",
+            &file_bytes(&[entry("a", "F32", &[1], noise(99, 4))]),
+        );
+        match Checkpoint::open_with(&path, Backend::IoUring) {
+            Ok(_) => vec![Backend::IoUring, Backend::Pread],
+            Err(error) if env::var_os("INSPIRAL_LOADER_REQUIRE_IO_URING").is_none() => {
+                eprintln!("io_uring cannot be used here ({error}): the tests read with pread only");
+                vec![Backend::Pread]
+            }
+            Err(error) => panic!("io_uring is required, and it cannot be used: {error}"),
+        }
+    })
+}
+
+/// Opens `path` with `backend`, and checks that the checkpoint reads with it.
+fn open_with(path: impl AsRef<Path>, backend: Backend) -> Checkpoint {
+    let checkpoint = Checkpoint::open_with(path, backend).unwrap();
+    assert_eq!(checkpoint.backend(), backend);
+    checkpoint
+}
+
+/// The error that refuses `path`, the same with each backend.
 fn open_refused(path: &Path) -> LoaderError {
-    match Checkpoint::open(path) {
-        Ok(_) => panic!("`{}` was not refused", path.display()),
-        Err(error) => error,
+    let mut errors = backends()
+        .iter()
+        .map(|&backend| match Checkpoint::open_with(path, backend) {
+            Ok(_) => panic!("`{}` was not refused with {backend:?}", path.display()),
+            Err(error) => error,
+        });
+    let first = errors.next().unwrap();
+    for error in errors {
+        assert_eq!(error.to_string(), first.to_string());
     }
+    first
 }
 
 #[test]
 fn reads_whole_tensors_rows_and_experts_of_one_file() {
+    for &backend in backends() {
+        one_file(backend);
+    }
+}
+
+fn one_file(backend: Backend) {
     let entries = [
         entry("a", "F32", &[3, 4], noise(1, 48)),
         entry("experts", "BF16", &[4, 3, 5], noise(2, 120)),
@@ -124,7 +170,7 @@ fn reads_whole_tensors_rows_and_experts_of_one_file() {
         entry("empty", "F32", &[0, 4], Vec::new()),
     ];
     let path = write(&directory("one_file"), "model.safetensors", &file_bytes(&entries));
-    let checkpoint = Checkpoint::open(&path).unwrap();
+    let checkpoint = open_with(&path, backend);
     assert_eq!(checkpoint.tensors().count(), entries.len());
 
     let a = checkpoint.tensor("a").unwrap();
@@ -185,6 +231,12 @@ fn reads_whole_tensors_rows_and_experts_of_one_file() {
 
 #[test]
 fn random_spans_across_shards_in_one_request() {
+    for &backend in backends() {
+        shards(backend);
+    }
+}
+
+fn shards(backend: Backend) {
     let directory = directory("shards");
     let shards = [
         vec![
@@ -210,7 +262,7 @@ fn random_spans_across_shards_in_one_request() {
         .iter()
         .map(|(name, shard)| (name.as_str(), shard.as_str()))
         .collect();
-    let checkpoint = Checkpoint::open(write_index(&directory, &pairs)).unwrap();
+    let checkpoint = open_with(write_index(&directory, &pairs), backend);
     assert_eq!(checkpoint.tensors().count(), 6);
     assert!(
         checkpoint
@@ -253,6 +305,12 @@ fn random_spans_across_shards_in_one_request() {
 
 #[test]
 fn reads_large_tensors_in_pieces() {
+    for &backend in backends() {
+        large(backend);
+    }
+}
+
+fn large(backend: Backend) {
     // 5 rows of a little more than 4 MiB: a whole read is several pieces, and a row starts inside a piece.
     let columns = (1 << 20) + 7;
     let entries = [
@@ -261,7 +319,7 @@ fn reads_large_tensors_in_pieces() {
         entry("tail", "BF16", &[3], noise(52, 6)),
     ];
     let path = write(&directory("large"), "model.safetensors", &file_bytes(&entries));
-    let checkpoint = Checkpoint::open(&path).unwrap();
+    let checkpoint = open_with(&path, backend);
     let large = checkpoint.tensor("large").unwrap();
     let spans = [
         Span::whole(checkpoint.tensor("small").unwrap()),
@@ -285,9 +343,19 @@ fn reads_large_tensors_in_pieces() {
 
 #[test]
 fn reports_a_file_cut_short_after_opening() {
+    for &backend in backends() {
+        cut_after(backend);
+    }
+}
+
+fn cut_after(backend: Backend) {
     let entries = [entry("a", "F32", &[4, 4], noise(60, 64))];
-    let path = write(&directory("cut_after"), "model.safetensors", &file_bytes(&entries));
-    let checkpoint = Checkpoint::open(&path).unwrap();
+    let path = write(
+        &directory(&format!("cut_after_{backend:?}")),
+        "model.safetensors",
+        &file_bytes(&entries),
+    );
+    let checkpoint = open_with(&path, backend);
     let a = checkpoint.tensor("a").unwrap();
     let length = fs::metadata(&path).unwrap().len();
     OpenOptions::new()
@@ -308,6 +376,77 @@ fn reports_a_file_cut_short_after_opening() {
     // The rows before the cut still read.
     let bytes = checkpoint.read(&[Span::row(a, 1)]).unwrap().wait().unwrap();
     check_bytes(&bytes, &[rows_of(&entries[0], 1, 1)]);
+
+    // A read of several pieces, one of which ends at the cut while the others are in flight: 5 rows of 4 MiB are
+    // pieces of 8, 8 and 4 MiB, and the cut is 12 MiB into the data.
+    let columns = 1 << 20;
+    let entries = [entry("large", "F32", &[5, columns], noise(61, 20 * columns))];
+    let path = write(
+        &directory(&format!("cut_large_{backend:?}")),
+        "model.safetensors",
+        &file_bytes(&entries),
+    );
+    let checkpoint = open_with(&path, backend);
+    let large = checkpoint.tensor("large").unwrap();
+    let length = fs::metadata(&path).unwrap().len();
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(length - (8 << 20))
+        .unwrap();
+    let error = checkpoint.read(&[Span::whole(large)]).unwrap().wait().unwrap_err();
+    assert!(
+        matches!(&error, LoaderError::Io { path: failed, source } if failed == &path && source.kind() == ErrorKind::UnexpectedEof),
+        "{error}"
+    );
+    let bytes = checkpoint.read(&[Span::rows(large, 0, 3)]).unwrap().wait().unwrap();
+    check_bytes(&bytes, &[rows_of(&entries[0], 0, 3)]);
+}
+
+#[test]
+fn requests_from_several_threads_at_once() {
+    for &backend in backends() {
+        threads(backend);
+    }
+}
+
+fn threads(backend: Backend) {
+    // A whole `large` is two pieces.
+    let columns = 80_000;
+    let entries = [
+        entry("large", "F32", &[32, columns], noise(80, 32 * columns * 4)),
+        entry("small", "BF16", &[300, 8], noise(81, 4800)),
+    ];
+    let path = write(
+        &directory("threads"),
+        &format!("{backend:?}.safetensors"),
+        &file_bytes(&entries),
+    );
+    let checkpoint = open_with(&path, backend);
+    let large = checkpoint.tensor("large").unwrap();
+    let small = checkpoint.tensor("small").unwrap();
+    thread::scope(|scope| {
+        for worker in 0..4 {
+            let (checkpoint, entries) = (&checkpoint, &entries);
+            scope.spawn(move || {
+                // Each thread has several requests in flight, and waits for them in the other order.
+                let mut requests = Vec::new();
+                for round in 0..6 {
+                    let first = (worker * 7 + round * 5) % 32;
+                    let row = (worker * 31 + round * 17) % 300;
+                    let spans = [Span::rows(large, first, 32 - first), Span::row(small, row)];
+                    requests.push((checkpoint.read(&spans).unwrap(), first, row));
+                }
+                for (request, first, row) in requests.into_iter().rev() {
+                    check_bytes(
+                        &request.wait().unwrap(),
+                        &[rows_of(&entries[0], first, 32 - first), rows_of(&entries[1], row, 1)],
+                    );
+                }
+            });
+        }
+    });
 }
 
 #[test]
@@ -596,6 +735,21 @@ fn refuses_indexes_that_do_not_match_their_shards() {
 }
 
 #[test]
+fn chooses_io_uring_where_it_can() {
+    let path = write(
+        &directory("auto"),
+        "model.safetensors",
+        &file_bytes(&[entry("a", "F32", &[1], noise(90, 4))]),
+    );
+    let ring = Checkpoint::open_with(&path, Backend::IoUring).is_ok();
+    if env::var_os("INSPIRAL_LOADER_BACKEND").is_none() {
+        let expected = if ring { Backend::IoUring } else { Backend::Pread };
+        assert_eq!(Checkpoint::open(&path).unwrap().backend(), expected);
+    }
+    open_with(&path, Backend::Pread);
+}
+
+#[test]
 fn checkpoints_and_requests_move_between_threads() {
     fn send_sync<T: Send + Sync>() {}
     fn send<T: Send>() {}
@@ -603,6 +757,7 @@ fn checkpoints_and_requests_move_between_threads() {
     send_sync::<Tensor>();
     send_sync::<Span>();
     send_sync::<SpanBytes>();
+    send_sync::<Backend>();
     send_sync::<LoaderError>();
     send::<Pending>();
 }

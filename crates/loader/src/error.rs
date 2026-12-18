@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use safetensors::Dtype;
 
 use crate::checkpoint::MAX_HEADER;
+use crate::read::BACKEND_VARIABLE;
 
 /// The reason why a checkpoint could not be opened, or a read or a conversion failed.
 #[derive(Debug)]
@@ -27,6 +28,18 @@ pub enum LoaderError {
     },
     /// The thread that reads stopped before it gave the bytes.
     Stopped,
+    /// io_uring could not be set up for [`Backend::IoUring`](crate::Backend::IoUring), or the ring failed while it
+    /// read.
+    Ring {
+        /// The error of the system.
+        source: io::Error,
+    },
+    /// The variable `INSPIRAL_LOADER_BACKEND` is set to a value other than `io_uring` and `pread`. An empty value
+    /// counts as not set.
+    Backend {
+        /// The value.
+        value: String,
+    },
     /// An index is not JSON with a `weight_map` of tensor names to shard names, it names no tensors, or the name of
     /// a shard is not one file name.
     Index {
@@ -136,6 +149,11 @@ impl Display for LoaderError {
             Self::Io { path, source } => write!(f, "could not open or read `{}`: {source}", path.display()),
             Self::Spawn { source } => write!(f, "could not start a thread that reads: {source}"),
             Self::Stopped => write!(f, "the thread that reads stopped"),
+            Self::Ring { source } => write!(f, "io_uring could not be used: {source}"),
+            Self::Backend { value } => write!(
+                f,
+                "`{BACKEND_VARIABLE}` is `{value}`, and it can be `io_uring`, `pread` or not set"
+            ),
             Self::Index { path, reason } => write!(f, "`{}` is not a valid index: {reason}", path.display()),
             Self::Short { path, length } => write!(
                 f,
@@ -192,7 +210,7 @@ impl Display for LoaderError {
 impl Error for LoaderError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Io { source, .. } | Self::Spawn { source } => Some(source),
+            Self::Io { source, .. } | Self::Spawn { source } | Self::Ring { source } => Some(source),
             _ => None,
         }
     }

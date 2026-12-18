@@ -1,7 +1,7 @@
 [package]
 name = "inspiral-loader"
 version = "0.0.0"
-description = "Reads safetensors checkpoints for inspiral: their headers, whole tensors and runs of rows"
+description = "Reads safetensors checkpoints for inspiral, with io_uring: their headers, whole tensors and runs of rows"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,6 +12,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+io-uring.workspace = true
+libc.workspace = true
 safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true

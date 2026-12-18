@@ -11,7 +11,7 @@ use safetensors::tensor::Metadata;
 use serde::Deserialize;
 
 use crate::error::LoaderError;
-use crate::read::{Pending, Reader, Request};
+use crate::read::{Backend, Pending, Reader, Request};
 
 /// The longest header that a checkpoint may have, in bytes. It is the limit of the `safetensors` crate.
 pub(crate) const MAX_HEADER: u64 = 100_000_000;
@@ -114,14 +114,21 @@ impl Debug for Checkpoint {
         f.debug_struct("Checkpoint")
             .field("shards", &self.paths)
             .field("tensors", &self.tensors.len())
+            .field("backend", &self.reader.backend())
             .finish_non_exhaustive()
     }
 }
 
 impl Checkpoint {
     /// Opens a checkpoint: a safetensors file, or an index whose name ends in `.json` and the shards that it names.
-    /// It reads and checks every header (see the [crate] documentation).
+    /// It reads and checks every header (see the [crate] documentation). It reads with io_uring where it can, or as
+    /// the variable `INSPIRAL_LOADER_BACKEND` chooses ([`Backend::Auto`]).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LoaderError> {
+        Self::open_with(path, Backend::Auto)
+    }
+
+    /// Opens a checkpoint as [`open`](Self::open) does, and reads it with `backend`.
+    pub fn open_with(path: impl AsRef<Path>, backend: Backend) -> Result<Self, LoaderError> {
         let path = path.as_ref();
         let index = if path.extension().is_some_and(|extension| extension == "json") {
             Some(read_index(path)?)
@@ -159,7 +166,7 @@ impl Checkpoint {
             files.push(file);
             lengths.push(length);
         }
-        let reader = Reader::new(files, paths.clone())?;
+        let reader = Reader::new(files, paths.clone(), backend)?;
 
         let prefixes = (0..paths.len())
             .map(|file| Request {
@@ -242,6 +249,11 @@ impl Checkpoint {
         })
     }
 
+    /// The backend that the checkpoint reads with: [`Backend::IoUring`] or [`Backend::Pread`].
+    pub fn backend(&self) -> Backend {
+        self.reader.backend()
+    }
+
     /// The tensor with this name.
     pub fn tensor(&self, name: &str) -> Option<&Tensor> {
         self.tensors.get(name)
@@ -257,10 +269,11 @@ impl Checkpoint {
         (tensor.checkpoint == self.id).then(|| self.paths[tensor.file].as_path())
     }
 
-    /// Starts to read `spans`, all in one request, and returns at once. The request waits for the requests before it
-    /// (see the [crate] documentation). A span that is not valid refuses the whole request before any read starts:
-    /// a span whose tensor is from a different checkpoint, a span that is not inside its tensor's rows, and a span
-    /// that is a part of a tensor whose rows are not whole bytes (a type of fewer than 8 bits).
+    /// Starts to read `spans`, all in one request, and returns at once. With io_uring, the request shares the reads in
+    /// flight with the requests before it; with `pread`, it waits for them (see the [crate] documentation). A span
+    /// that is not valid refuses the whole request before any read starts: a span whose tensor is from a different
+    /// checkpoint, a span that is not inside its tensor's rows, and a span that is a part of a tensor whose rows are
+    /// not whole bytes (a type of fewer than 8 bits).
     pub fn read(&self, spans: &[Span]) -> Result<Pending, LoaderError> {
         let requests = spans
             .iter()
