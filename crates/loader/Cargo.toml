@@ -1,0 +1,17 @@
+[package]
+name = "inspiral-loader"
+version = "0.0.0"
+description = "Reads safetensors checkpoints for inspiral: their headers, whole tensors and runs of rows"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true

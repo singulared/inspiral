@@ -81,6 +81,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "inspiral-loader"
+version = "0.0.0"
+dependencies = [
+ "safetensors",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "inspiral-qwen4"
 version = "0.0.0"
 dependencies = [

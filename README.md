@@ -8,9 +8,9 @@ exact model can run a large mixture-of-experts model faster than a general engin
 
 Early. The CPU reference has five components: Gated DeltaNet, the sparse attention with its block indexer, the
 gated residual, the n-gram embedding and the mixture-of-experts block. Together they give the logits of a small
-random model. The tokenizer gives the ids of the model's reference tokenizer on every text tested. No loader
-exists yet, so no published model runs. The GPU kernels of the runtime are here (`kernels-rs`); the runtime itself
-follows (see the plan).
+random model. The tokenizer gives the ids of the model's reference tokenizer on every text tested. The loader
+reads the headers and tensors of safetensors checkpoints; the reference does not run the published model from it
+yet. The GPU kernels of the runtime are here (`kernels-rs`); the runtime itself follows (see the plan).
 
 ## Plan
 
@@ -34,6 +34,7 @@ current refactoring is complete. Qwen4's Gated DeltaNet and MoE on the GPU wait 
 
 | Path               | Contents                                                                        |
 | ------------------ | ------------------------------------------------------------------------------- |
+| `crates/loader`    | `inspiral-loader`: reads safetensors checkpoints (headers, tensors and rows)    |
 | `crates/qwen4`     | `inspiral-qwen4`: the CPU reference for Qwen4                                   |
 | `crates/tokenizer` | `inspiral-tokenizer`: the tokenizer of Qwen4                                    |
 | `kernels-rs/gpu`   | `inspiral-kernels`: the runtime's GPU kernels for gfx1151, in Rust              |
