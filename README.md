@@ -9,8 +9,9 @@ exact model can run a large mixture-of-experts model faster than a general engin
 Early. The CPU reference has five components: Gated DeltaNet, the sparse attention with its block indexer, the
 gated residual, the n-gram embedding and the mixture-of-experts block. Together they give the logits of a small
 random model. The tokenizer gives the ids of the model's reference tokenizer on every text tested. The loader
-reads the headers and tensors of safetensors checkpoints; the reference does not run the published model from it
-yet. The GPU kernels of the runtime are here (`kernels-rs`); the runtime itself follows (see the plan).
+reads the headers and tensors of safetensors checkpoints. The reference reads the published model's configuration
+and checks the tensors of a checkpoint against it; it does not run the published model yet. The GPU kernels of the
+runtime are here (`kernels-rs`); the runtime itself follows (see the plan).
 
 ## Plan
 
@@ -49,8 +50,9 @@ A stable Rust toolchain, version 1.100 or later:
 cargo test --workspace
 ```
 
-The tests read fixtures from `crates/*/tests/fixtures`, so they need no Python. The fixtures come from Hugging Face
-transformers, at the version that `oracle/uv.lock` pins. To write them again, with [uv](https://docs.astral.sh/uv/):
+The tests read files from `crates/*/tests/fixtures` and `crates/*/tests/data`, so they need no Python. The fixtures
+come from Hugging Face transformers, at the version that `oracle/uv.lock` pins, and the data from the repository of
+the model. To write them again, with [uv](https://docs.astral.sh/uv/):
 
 ```sh
 cd oracle
@@ -61,11 +63,13 @@ uv run --locked gated_residual.py
 uv run --locked ngram_embedding.py
 uv run --locked model.py
 uv run --locked tokenizer.py
+uv run --locked checkpoint.py
 ```
 
 On another CPU, the last bits of the results can differ from the committed files. `tokenizer.py` downloads the
 tokenizer of Qwen4-35B-A3B from Hugging Face at a fixed revision, and runs its Python code (`trust_remote_code`)
-as the reference.
+as the reference. `checkpoint.py` reads the configuration of the published checkpoint and the headers of its files
+at the same revision, without the weights.
 
 ### The GPU kernels
 
@@ -95,8 +99,9 @@ at your option.
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you,
 as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
-The vocabulary file of Qwen4-35B-A3B in `crates/tokenizer/tests/data/qwen4` comes from the model's repository and
-is licensed under the Apache License, Version 2.0, as its own licence file there states.
+The vocabulary file of Qwen4-35B-A3B in `crates/tokenizer/tests/data/qwen4` and its configuration in
+`crates/qwen4/tests/data/qwen4` come from the model's repository and are licensed under the Apache License,
+Version 2.0, as its own licence file there states.
 
 Parts of `kernels-rs` are derived from ggml, Piotr Wilkin's fork of llama.cpp, ExLlamaV3 and Kyojin, all under the
 MIT license. `kernels-rs/ORIGINS.md` lists them file by file, and `kernels-rs/licenses` holds their notices.

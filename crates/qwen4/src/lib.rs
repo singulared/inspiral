@@ -11,9 +11,13 @@
 //!
 //! Components so far: [`gated_delta_net`], [`gated_residual`], [`moe`], [`ngram_embedding`] and
 //! [`sparse_attention`] with its [`rope`]. [`model`] joins them into the whole model, without the MTP layer.
+//! [`config`] reads the published model's configuration, and [`checkpoint`] checks the tensors of a checkpoint
+//! against it.
 
 #![forbid(unsafe_code)]
 
+pub mod checkpoint;
+pub mod config;
 pub mod gated_delta_net;
 pub mod gated_residual;
 pub mod model;

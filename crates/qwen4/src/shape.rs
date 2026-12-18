@@ -1,5 +1,5 @@
-//! The shape check of the constructors of Gated DeltaNet, the sparse attention and the mixture of experts. The
-//! other components compare their shapes exactly.
+//! The shape check of the constructors of Gated DeltaNet, the sparse attention and the mixture of experts, and of
+//! the check of a checkpoint's tensors. The other components compare their shapes exactly.
 //!
 //! A constructor reads some sizes from its parameters and checks the other parameters against them. A size that a
 //! parameter gives is `None` in its own expected shape, so a size of 0 read from one parameter is still checked
