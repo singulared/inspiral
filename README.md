@@ -9,8 +9,9 @@ exact model can run a large mixture-of-experts model faster than a general engin
 Early. The CPU reference has five components: Gated DeltaNet, the sparse attention with its block indexer, the
 gated residual, the n-gram embedding and the mixture-of-experts block. Together they give the logits of a small
 random model. The tokenizer gives the ids of the model's reference tokenizer on every text tested. The loader
-reads the headers and tensors of safetensors checkpoints. The reference reads the published model's configuration
-and checks the tensors of a checkpoint against it; it does not run the published model yet. The GPU kernels of the
+reads the headers and tensors of safetensors checkpoints. The reference reads a model in the published layout from
+its directory, one layer at a time, and gives the logits of the chosen tokens; on a small random model in that
+layout, they differ from those of transformers by at most 1e-5 of the largest logit. It has not run the published model yet. The GPU kernels of the
 runtime are here (`kernels-rs`); the runtime itself follows (see the plan).
 
 ## Plan
@@ -62,11 +63,14 @@ uv run --locked sparse_attention.py
 uv run --locked gated_residual.py
 uv run --locked ngram_embedding.py
 uv run --locked model.py
+uv run --locked sharded.py
 uv run --locked tokenizer.py
 uv run --locked checkpoint.py
 ```
 
-On another CPU, the last bits of the results can differ from the committed files. `tokenizer.py` downloads the
+On another CPU, the last bits of the results can differ from the committed files. `sharded.py` writes a small
+model in the layout of the published checkpoint, in three shards, and reads it back with transformers to check the
+layout. `tokenizer.py` downloads the
 tokenizer of Qwen4-35B-A3B from Hugging Face at a fixed revision, and runs its Python code (`trust_remote_code`)
 as the reference. `checkpoint.py` reads the configuration of the published checkpoint and the headers of its files
 at the same revision, without the weights.

@@ -165,7 +165,10 @@ impl Mixer {
         assert_eq!(stream.ncols(), self.weights.norm.len(), "the width of `stream`");
         let hidden = self.hidden();
         let weight = &self.weights.norm + 1.0;
-        let mut normalised = stream.to_owned();
+        // A copy in standard layout makes each branch a contiguous slice. `dot` adds a contiguous slice in another
+        // order than a strided one, and the stream that `spread` makes is in column-major order, so a plain copy
+        // would make the rounding depend on the layout of `stream`.
+        let mut normalised = stream.as_standard_layout().into_owned();
         for mut token in normalised.rows_mut() {
             for mut branch in token.exact_chunks_mut(hidden) {
                 let scale = 1.0 / (branch.dot(&branch) / hidden as f32 + self.config.norm_eps).sqrt();
@@ -309,7 +312,7 @@ fn silu(v: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use ndarray::{Array1, Array2, array};
+    use ndarray::{Array1, Array2, ShapeBuilder, array};
 
     use super::{
         BlockInput, GatedResidual, GatedResidualConfig, GatedResidualError, Mixer, MixerWeights, sigmoid, spread,
@@ -407,6 +410,27 @@ mod tests {
         let residual = GatedResidual::new(zeros(), inject_weight, config()).unwrap();
         let read = residual.read(array![[3.0, 3.0, 500.0, -500.0]].view());
         assert_close(&read.scales, &array![[2.0 * sigmoid(3.0), 2.0 * sigmoid(-3.0)]]);
+    }
+
+    #[test]
+    fn the_layout_of_the_stream_does_not_change_the_rounding() {
+        let config = GatedResidualConfig {
+            branches: 2,
+            norm_eps: 1e-6,
+        };
+        let weights = MixerWeights {
+            norm: Array1::zeros(128),
+            down: Array2::zeros((1, 128)),
+            up: Array2::zeros((128, 1)),
+        };
+        let mixer = Mixer::new(weights.clone(), config).unwrap();
+        let residual = GatedResidual::new(weights, Array2::zeros((2, 128)), config).unwrap();
+        let value = |(token, column): (usize, usize)| ((token * 128 + column) as f32 * 0.7).sin() * 3.0 + 0.1;
+        let standard = Array2::from_shape_fn((3, 128), value);
+        let fortran = Array2::from_shape_fn((3, 128).f(), value);
+        assert!(!fortran.is_standard_layout());
+        assert_eq!(mixer.forward(fortran.view()), mixer.forward(standard.view()));
+        assert_eq!(residual.read(fortran.view()), residual.read(standard.view()));
     }
 
     #[test]

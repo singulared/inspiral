@@ -3,6 +3,8 @@
 // Each test crate compiles this module, and not every one uses every helper.
 #![allow(dead_code)]
 
+pub mod parts;
+
 use std::fs;
 use std::path::Path;
 
@@ -47,6 +49,14 @@ pub fn i64s<D: Dimension>(file: &SafeTensors<'_>, name: &str) -> Array<i64, D> {
         .unwrap()
         .into_dimensionality()
         .unwrap()
+}
+
+/// Checks that `found` is `expected` within `tolerance` times the largest absolute value of `expected`.
+pub fn assert_close(what: &str, found: &Array2<f32>, expected: &Array2<f32>, tolerance: f32) {
+    assert_eq!(found.dim(), expected.dim(), "the shape of {what}");
+    let error = max_abs(&(found - expected));
+    let scale = max_abs(expected);
+    assert!(error <= tolerance * scale, "{what} differs by {error} at scale {scale}");
 }
 
 /// The largest absolute value, or NaN if a value is NaN, so that a comparison with the result fails.

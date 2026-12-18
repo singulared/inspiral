@@ -10,9 +10,10 @@
 //! forward pass over a real model; its speed at real sizes is not measured yet.
 //!
 //! Components so far: [`gated_delta_net`], [`gated_residual`], [`moe`], [`ngram_embedding`] and
-//! [`sparse_attention`] with its [`rope`]. [`model`] joins them into the whole model, without the MTP layer.
-//! [`config`] reads the published model's configuration, and [`checkpoint`] checks the tensors of a checkpoint
-//! against it.
+//! [`sparse_attention`] with its [`rope`]. [`model`] joins them into the whole model, without the MTP layer, and runs
+//! it with every part in memory or one layer at a time. [`config`] reads the published model's configuration, and
+//! [`checkpoint`] checks the tensors of a checkpoint against it and gives its layers one at a time. [`rows`] is for
+//! the matrices of which a pass reads only some rows.
 
 #![forbid(unsafe_code)]
 
@@ -24,6 +25,7 @@ pub mod model;
 pub mod moe;
 pub mod ngram_embedding;
 pub mod rope;
+pub mod rows;
 pub mod sparse_attention;
 
 mod shape;

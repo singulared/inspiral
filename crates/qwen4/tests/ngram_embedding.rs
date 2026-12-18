@@ -45,9 +45,10 @@ fn check(fixture: &str, padding: i64, config: NgramEmbeddingConfig) {
         "{fixture}: the rows of the table"
     );
     let embedding: Array2<f32> = f32s(&file, "embedding");
-    assert_eq!(layer.hash().embed(&tokens), embedding, "{fixture}: the embedding");
+    let Ok(found) = layer.hash().embed(&tokens);
+    assert_eq!(found, embedding, "{fixture}: the embedding");
 
-    let output = layer.forward(stream.view(), &tokens);
+    let Ok(output) = layer.forward(stream.view(), &tokens);
     let error = max_abs(&(&output - &expected));
     let scale = max_abs(&expected);
     assert!(

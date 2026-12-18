@@ -43,7 +43,8 @@ use crate::sparse_attention::IndexerConfig;
 pub enum AttentionKind {
     /// Gated DeltaNet (`linear_attention`).
     GatedDeltaNet,
-    /// The sparse attention with its indexer (`full_attention`).
+    /// The sparse attention with its indexer: `full_attention` in the published file, and `indexed_attention` in a
+    /// file that transformers writes. transformers reads both as the same layer.
     Sparse,
 }
 
@@ -573,11 +574,14 @@ fn layers(text: &Text) -> Result<Vec<LayerKind>, ConfigError> {
         .map(|kind| {
             let attention = match kind.as_str() {
                 "linear_attention" => AttentionKind::GatedDeltaNet,
-                "full_attention" => AttentionKind::Sparse,
+                "full_attention" | "indexed_attention" => AttentionKind::Sparse,
                 other => {
                     return Err(invalid(
                         "text_config.layer_types",
-                        format!("has `{other}`, and the reference has `linear_attention` and `full_attention`"),
+                        format!(
+                            "has `{other}`, and the reference has `linear_attention`, and `full_attention` or \
+                             `indexed_attention` for the sparse attention"
+                        ),
                     ));
                 }
             };

@@ -512,7 +512,27 @@ fn the_layers_follow_layer_types_and_ple_layer_ids() {
     );
 
     let result = changed(|value| value["text_config"]["layer_types"][5] = json!("sliding_attention"));
-    assert_eq!(refused(result).0, "text_config.layer_types");
+    assert_eq!(
+        refused(result),
+        (
+            "text_config.layer_types",
+            "`text_config.layer_types` has `sliding_attention`, and the reference has `linear_attention`, and \
+             `full_attention` or `indexed_attention` for the sparse attention"
+                .to_owned()
+        )
+    );
+    // transformers writes the sparse attention as `indexed_attention`.
+    let config = changed(|value| {
+        value["text_config"]["layer_types"][3] = json!("indexed_attention");
+        value["text_config"]["layer_types"][4] = json!("indexed_attention");
+    })
+    .unwrap();
+    let published = published();
+    let kinds = |config: &Config| config.layers().iter().map(|layer| layer.attention).collect::<Vec<_>>();
+    let mut expected = kinds(&published);
+    expected[4] = AttentionKind::Sparse;
+    assert_eq!(kinds(&config), expected);
+    assert_eq!(expected[3], AttentionKind::Sparse);
 
     for ids in [json!([0]), json!([41]), json!([2, 2])] {
         let result = changed(|value| value["text_config"]["ple_layer_ids"] = ids);

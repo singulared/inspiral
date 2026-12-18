@@ -8,8 +8,8 @@ import torch
 from transformers.models.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
 
 
-def tiny_model(seed: int, **sizes) -> Qwen4MoeForCausalLM:
-    """Builds a model with the given sizes. Parameters come from a normal distribution with deviation 0.5."""
+def tiny_config(**sizes) -> dict:
+    """The configuration of a small text model with the given sizes."""
     config = dict(
         hidden_size=32,
         num_hidden_layers=4,
@@ -39,11 +39,21 @@ def tiny_model(seed: int, **sizes) -> Qwen4MoeForCausalLM:
         dtype="float32",
     )
     config.update(sizes)
-    torch.set_num_threads(1)
-    torch.manual_seed(seed)
-    model = Qwen4MoeForCausalLM(Qwen4MoeTextConfig(**config)).eval()
+    return config
+
+
+def randomize(model: torch.nn.Module) -> None:
+    """Draws the parameters of `model` from a normal distribution with deviation 0.5."""
     with torch.no_grad():
         for parameter in model.parameters():
             if parameter.is_floating_point():
                 parameter.copy_(torch.randn_like(parameter) * 0.5)
+
+
+def tiny_model(seed: int, **sizes) -> Qwen4MoeForCausalLM:
+    """Builds a model with the given sizes. Parameters come from a normal distribution with deviation 0.5."""
+    torch.set_num_threads(1)
+    torch.manual_seed(seed)
+    model = Qwen4MoeForCausalLM(Qwen4MoeTextConfig(**tiny_config(**sizes))).eval()
+    randomize(model)
     return model

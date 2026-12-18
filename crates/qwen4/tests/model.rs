@@ -2,181 +2,80 @@
 
 mod common;
 
-use common::{f32s, i64s, max_abs, read};
-use inspiral_qwen4::gated_delta_net::{GatedDeltaNet, GatedDeltaNetConfig, GatedDeltaNetWeights, OutputGate};
+use std::convert::Infallible;
+
+use common::parts::{self, BRANCHES, NORM_EPS, TOP_K};
+use common::{assert_close, f32s, i64s, read};
 use inspiral_qwen4::gated_residual::{GatedResidual, GatedResidualConfig, Mixer, MixerWeights};
-use inspiral_qwen4::model::{Attention, Layer, Model, ModelError, ModelParts};
+use inspiral_qwen4::model::{Attention, Layer, LayerSource, Model, ModelError, ModelParts, logits_at};
 use inspiral_qwen4::moe::{Moe, MoeWeights};
-use inspiral_qwen4::ngram_embedding::{
-    NgramEmbedding, NgramEmbeddingConfig, NgramHash, NgramHashWeights, NgramLayerWeights,
-};
-use inspiral_qwen4::rope::Rope;
-use inspiral_qwen4::sparse_attention::{
-    Indexer, IndexerConfig, IndexerWeights, SparseAttention, SparseAttentionWeights,
-};
 use ndarray::{Array1, Array2, Array3, Axis};
 use safetensors::SafeTensors;
 
-// The values of the fixture's configuration that are not in the shapes.
-const LAYERS: usize = 5;
-const BRANCHES: usize = 4;
-const NORM_EPS: f32 = 1e-6;
-const END_OF_SEQUENCE: i64 = 1;
-const KEY_HEADS: usize = 2;
-const TOP_K: usize = 2;
-const INDEXER_BLOCK: usize = 4;
-const INDEXER_BUDGET: usize = 8;
-
-fn rope() -> Rope {
-    Rope::new(4, 10000.0)
-}
-
-/// A convolution's weight without its middle dimension of size 1.
-fn conv(file: &SafeTensors<'_>, name: &str) -> Array2<f32> {
-    let conv: Array3<f32> = f32s(file, name);
-    assert_eq!(conv.dim().1, 1, "{name}");
-    conv.index_axis_move(Axis(1), 0)
-}
-
-fn mixer_weights(file: &SafeTensors<'_>, prefix: &str) -> MixerWeights {
-    MixerWeights {
-        norm: f32s(file, &format!("{prefix}.hc_norm.weight")),
-        down: f32s(file, &format!("{prefix}.input_mix_weight_down.weight")),
-        up: f32s(file, &format!("{prefix}.input_mix_weight_up.weight")),
-    }
-}
-
-fn gated_residual(file: &SafeTensors<'_>, prefix: &str) -> GatedResidual {
-    let config = GatedResidualConfig {
-        branches: BRANCHES,
-        norm_eps: NORM_EPS,
-    };
-    let inject_weight = f32s(file, &format!("{prefix}.block_inject_weight.weight"));
-    GatedResidual::new(mixer_weights(file, prefix), inject_weight, config).unwrap()
-}
-
-fn ngram(file: &SafeTensors<'_>, prefix: &str) -> NgramEmbedding {
-    let hash = NgramHashWeights {
-        multipliers: i64s(file, &format!("{prefix}.ple_embedding.layer_multipliers")),
-        sizes: i64s(file, &format!("{prefix}.ple_embedding.ngram_heads_vocab_sizes")),
-        offsets: i64s(file, &format!("{prefix}.ple_embedding.ngram_heads_offsets")),
-        table: f32s(file, &format!("{prefix}.ple_embedding.ngram_embedding.weight")),
-    };
-    let weights = NgramLayerWeights {
-        key: f32s(file, &format!("{prefix}.key_proj.weight")),
-        value: f32s(file, &format!("{prefix}.value_proj.weight")),
-        key_norm: f32s(file, &format!("{prefix}.norm_key.weight")),
-        query_norm: f32s(file, &format!("{prefix}.norm_query.weight")),
-        conv_norm: f32s(file, &format!("{prefix}.norm_conv.weight")),
-        conv: conv(file, &format!("{prefix}.conv1d.weight")),
-    };
-    let config = NgramEmbeddingConfig {
-        branches: BRANCHES,
-        norm_eps: NORM_EPS,
-    };
-    NgramEmbedding::new(NgramHash::new(hash, END_OF_SEQUENCE).unwrap(), weights, config).unwrap()
-}
-
-fn gated_delta_net(file: &SafeTensors<'_>, prefix: &str) -> GatedDeltaNet {
-    let weights = GatedDeltaNetWeights {
-        qkv: f32s(file, &format!("{prefix}.in_proj_qkv.weight")),
-        conv: conv(file, &format!("{prefix}.conv1d.weight")),
-        z: f32s(file, &format!("{prefix}.in_proj_z.weight")),
-        a: f32s(file, &format!("{prefix}.in_proj_a.weight")),
-        b: f32s(file, &format!("{prefix}.in_proj_b.weight")),
-        a_log: f32s(file, &format!("{prefix}.A_log")),
-        dt_bias: f32s(file, &format!("{prefix}.dt_bias")),
-        norm: f32s(file, &format!("{prefix}.norm.weight")),
-        out: f32s(file, &format!("{prefix}.out_proj.weight")),
-    };
-    let config = GatedDeltaNetConfig {
-        key_heads: KEY_HEADS,
-        norm_eps: NORM_EPS,
-        output_gate: OutputGate::Sigmoid,
-    };
-    GatedDeltaNet::new(weights, config).unwrap()
-}
-
-fn sparse_attention(file: &SafeTensors<'_>, prefix: &str) -> Attention {
-    let indexer_weights = IndexerWeights {
-        qk: f32s(file, &format!("{prefix}.indexer.index_qk_proj.weight")),
-        q_norm: f32s(file, &format!("{prefix}.indexer.q_layernorm.weight")),
-        k_norm: f32s(file, &format!("{prefix}.indexer.k_layernorm.weight")),
-    };
-    let weights = SparseAttentionWeights {
-        q: f32s(file, &format!("{prefix}.q_proj.weight")),
-        k: f32s(file, &format!("{prefix}.k_proj.weight")),
-        v: f32s(file, &format!("{prefix}.v_proj.weight")),
-        o: f32s(file, &format!("{prefix}.o_proj.weight")),
-        q_norm: f32s(file, &format!("{prefix}.q_norm.weight")),
-        k_norm: f32s(file, &format!("{prefix}.k_norm.weight")),
-    };
-    let config = IndexerConfig {
-        block: INDEXER_BLOCK,
-        budget: INDEXER_BUDGET,
-        norm_eps: NORM_EPS,
-    };
-    Attention::Sparse {
-        indexer: Indexer::new(indexer_weights, config, rope()).unwrap(),
-        attention: SparseAttention::new(weights, NORM_EPS, rope()).unwrap(),
-    }
-}
-
-fn moe(file: &SafeTensors<'_>, prefix: &str) -> Moe {
-    let shared_scale: Array2<f32> = f32s(file, &format!("{prefix}.shared_expert_gate.weight"));
-    assert_eq!(shared_scale.nrows(), 1, "{prefix}.shared_expert_gate.weight");
-    let weights = MoeWeights {
-        router: f32s(file, &format!("{prefix}.gate.weight")),
-        gate_up: f32s(file, &format!("{prefix}.experts.gate_up_proj")),
-        down: f32s(file, &format!("{prefix}.experts.down_proj")),
-        shared_gate: f32s(file, &format!("{prefix}.shared_expert.gate_proj.weight")),
-        shared_up: f32s(file, &format!("{prefix}.shared_expert.up_proj.weight")),
-        shared_down: f32s(file, &format!("{prefix}.shared_expert.down_proj.weight")),
-        shared_scale: shared_scale.index_axis_move(Axis(0), 0),
-    };
-    Moe::new(weights, TOP_K).unwrap()
-}
-
-/// The layer `index`. The names in the file say which attention it has and whether it has an n-gram embedding.
-fn layer(file: &SafeTensors<'_>, index: usize) -> Layer {
-    let prefix = format!("model.layers.{index}");
-    let has = |name: &str| file.tensor(&format!("{prefix}.{name}")).is_ok();
-    let attention = if has("linear_attn.A_log") {
-        Attention::GatedDeltaNet(gated_delta_net(file, &format!("{prefix}.linear_attn")))
-    } else {
-        sparse_attention(file, &format!("{prefix}.self_attn"))
-    };
-    Layer {
-        ngram: has("ple.key_proj.weight").then(|| ngram(file, &format!("{prefix}.ple"))),
-        attention_residual: gated_residual(file, &format!("{prefix}.attn_hyper_connection")),
-        attention,
-        moe_residual: gated_residual(file, &format!("{prefix}.mlp_hyper_connection")),
-        moe: moe(file, &format!("{prefix}.mlp")),
-    }
-}
-
 fn parts(file: &SafeTensors<'_>) -> ModelParts {
-    let config = GatedResidualConfig {
-        branches: BRANCHES,
-        norm_eps: NORM_EPS,
-    };
-    ModelParts {
-        embedding: f32s(file, "model.embed_tokens.weight"),
-        layers: (0..LAYERS).map(|index| layer(file, index)).collect(),
-        mixer: Mixer::new(mixer_weights(file, "model.hyper_connection_mixer"), config).unwrap(),
-        head: f32s(file, "lm_head.weight"),
-    }
+    parts::parts(file, "model")
 }
 
 fn model(file: &SafeTensors<'_>) -> Model {
     Model::new(parts(file)).unwrap()
 }
 
-fn assert_close(what: &str, found: &Array2<f32>, expected: &Array2<f32>, tolerance: f32) {
-    assert_eq!(found.dim(), expected.dim(), "the shape of {what}");
-    let error = max_abs(&(found - expected));
-    let scale = max_abs(expected);
-    assert!(error <= tolerance * scale, "{what} differs by {error} at scale {scale}");
+/// The error of [`InMemory`]: a part that does not fit.
+#[derive(Debug, PartialEq)]
+struct Refused(ModelError);
+
+impl From<ModelError> for Refused {
+    fn from(error: ModelError) -> Self {
+        Self(error)
+    }
+}
+
+impl From<Infallible> for Refused {
+    fn from(never: Infallible) -> Self {
+        match never {}
+    }
+}
+
+/// The parts of a model in memory, given to `logits_at` one layer at a time. It keeps the layers that were asked
+/// for, in their order.
+struct InMemory {
+    parts: ModelParts,
+    asked: Vec<usize>,
+}
+
+impl InMemory {
+    fn new(parts: ModelParts) -> Self {
+        Self {
+            parts,
+            asked: Vec::new(),
+        }
+    }
+}
+
+impl LayerSource for InMemory {
+    type Rows = Array2<f32>;
+    type Error = Refused;
+
+    fn embedding(&self) -> &Array2<f32> {
+        &self.parts.embedding
+    }
+
+    fn layers(&self) -> usize {
+        self.parts.layers.len()
+    }
+
+    fn layer(&mut self, index: usize) -> Result<Layer, Refused> {
+        self.asked.push(index);
+        Ok(self.parts.layers[index].clone())
+    }
+
+    fn mixer(&self) -> &Mixer {
+        &self.parts.mixer
+    }
+
+    fn head(&self) -> &Array2<f32> {
+        &self.parts.head
+    }
 }
 
 /// Checks one sequence of the fixture. The errors of the layers add up, so the tolerance is wider than for one
@@ -382,4 +281,85 @@ fn a_negative_token_panics() {
     let bytes = read("model.safetensors");
     let file = SafeTensors::deserialize(&bytes).unwrap();
     model(&file).logits(&[-1]);
+}
+
+#[test]
+fn logits_at_takes_each_layer_once_in_order_and_gives_the_logits_of_the_model() {
+    let bytes = read("model.safetensors");
+    let file = SafeTensors::deserialize(&bytes).unwrap();
+    let tokens: Array1<i64> = i64s(&file, "long.tokens");
+    let tokens = tokens.to_vec();
+    let whole = model(&file).logits(&tokens);
+    let mut source = InMemory::new(parts(&file));
+    let places = [39, 0, 20, 39];
+    assert_eq!(
+        logits_at(&mut source, &tokens, &places),
+        Ok(whole.select(Axis(0), &places))
+    );
+    assert_eq!(source.asked, [0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn logits_at_refuses_parts_that_do_not_fit() {
+    let bytes = read("model.safetensors");
+    let file = SafeTensors::deserialize(&bytes).unwrap();
+    let refused = |change: &dyn Fn(&mut ModelParts)| {
+        let mut parts = parts(&file);
+        change(&mut parts);
+        let mut source = InMemory::new(parts);
+        let result = logits_at(&mut source, &[3, 4], &[1]);
+        (result.unwrap_err().0, source.asked)
+    };
+    let hidden = |layer, part, found| ModelError::Hidden {
+        layer,
+        part,
+        expected: 16,
+        found,
+    };
+
+    for shape in [(0, 16), (64, 0)] {
+        let error = refused(&|parts| parts.embedding = Array2::zeros(shape));
+        assert_eq!(error, (ModelError::NoEmbedding, vec![]));
+    }
+    let error = refused(&|parts| parts.head = Array2::zeros((64, 15)));
+    assert_eq!(error, (hidden(None, "output head", 15), vec![]));
+    let narrow = || MixerWeights {
+        norm: Array1::zeros(32),
+        down: Array2::zeros((4, 32)),
+        up: Array2::zeros((32, 4)),
+    };
+    let config = GatedResidualConfig {
+        branches: BRANCHES,
+        norm_eps: NORM_EPS,
+    };
+    let error = refused(&|parts| parts.mixer = Mixer::new(narrow(), config).unwrap());
+    assert_eq!(error, (hidden(None, "mixer", 8), vec![]));
+
+    // A layer is checked when it comes, so the layers before it have run.
+    let error = refused(&|parts| {
+        parts.layers[3].attention_residual = GatedResidual::new(narrow(), Array2::zeros((4, 32)), config).unwrap();
+    });
+    assert_eq!(
+        error,
+        (hidden(Some(3), "gated residual of the attention", 8), vec![0, 1, 2, 3])
+    );
+    let error = refused(&|parts| {
+        let weights = MixerWeights {
+            norm: Array1::zeros(32),
+            down: Array2::zeros((4, 32)),
+            up: Array2::zeros((32, 4)),
+        };
+        let config = GatedResidualConfig {
+            branches: 2,
+            norm_eps: NORM_EPS,
+        };
+        parts.layers[1].moe_residual = GatedResidual::new(weights, Array2::zeros((2, 32)), config).unwrap();
+    });
+    let expected = ModelError::Branches {
+        layer: 1,
+        part: "gated residual of the mixture of experts",
+        expected: 4,
+        found: 2,
+    };
+    assert_eq!(error, (expected, vec![0, 1]));
 }
