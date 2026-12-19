@@ -12,6 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+half.workspace = true
 io-uring.workspace = true
 libc.workspace = true
 safetensors.workspace = true

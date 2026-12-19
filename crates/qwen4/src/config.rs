@@ -14,6 +14,9 @@
 //! - a missing `tie_word_embeddings` at the top of the file is false. transformers ties the output head to the
 //!   embedding by this value only, and not by the one in `text_config`; so does the reference.
 //!
+//! A file without `quantization_config` describes a checkpoint in the layout of the published one, and one whose
+//! `quantization_config` has the `quant_method` `exl3` describes a pack of ExLlamaV3 ([`Layout`]).
+//!
 //! Keys that the reference does not use are ignored. A value that the reference does not implement is refused, for
 //! example an activation other than `silu`, biases in the attention, an indexer with more than one key head or a
 //! number of values that rotate that is not whole and even. So are sizes that the parts would refuse when they are
@@ -57,9 +60,19 @@ pub struct LayerKind {
     pub ngram: bool,
 }
 
+/// How a checkpoint stores the model, from `quantization_config`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// As the published checkpoint does, for a file without `quantization_config`.
+    Published,
+    /// As the packs of ExLlamaV3 do, for the `quant_method` `exl3`.
+    Exl3,
+}
+
 /// The values of the text model's configuration that the reference uses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    pub(crate) layout: Layout,
     pub(crate) hidden: usize,
     pub(crate) vocabulary: usize,
     pub(crate) layers: Vec<LayerKind>,
@@ -145,6 +158,14 @@ struct File {
     text_config: Text,
     #[serde(default)]
     tie_word_embeddings: Option<bool>,
+    #[serde(default)]
+    quantization_config: Option<Quantization>,
+}
+
+/// `quantization_config`.
+#[derive(Deserialize)]
+struct Quantization {
+    quant_method: String,
 }
 
 /// `text_config`.
@@ -244,6 +265,13 @@ impl Config {
             what: error.to_string(),
         })?;
         only("model_type", &file.model_type, "qwen4_moe")?;
+        let layout = match &file.quantization_config {
+            None => Layout::Published,
+            Some(quantization) => {
+                only("quantization_config.quant_method", &quantization.quant_method, "exl3")?;
+                Layout::Exl3
+            }
+        };
         let text = file.text_config;
         only("text_config.model_type", &text.model_type, "qwen4_moe_text")?;
         only("text_config.hidden_act", &text.hidden_act, "silu")?;
@@ -407,6 +435,7 @@ impl Config {
 
         let layers = layers(&text)?;
         Ok(Self {
+            layout,
             hidden: text.hidden_size,
             vocabulary: text.vocab_size,
             layers,
@@ -450,6 +479,11 @@ impl Config {
     /// The number of tokens of the vocabulary (`vocab_size`).
     pub fn vocabulary(&self) -> usize {
         self.vocabulary
+    }
+
+    /// How the checkpoint stores the model.
+    pub fn layout(&self) -> Layout {
+        self.layout
     }
 
     /// The layers, in their order.

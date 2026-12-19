@@ -1,12 +1,13 @@
 //! The configuration and the tensors of the published model (`tests/data/qwen4`, written by
-//! `oracle/checkpoint.py`).
+//! `oracle/checkpoint.py`), and the tensors of a published pack in the EXL3 format.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use inspiral_exl3::Exl3Error;
 use inspiral_loader::Dtype;
 use inspiral_qwen4::checkpoint::{self, CheckpointError, HEAD, SKIPPED, TEXT};
-use inspiral_qwen4::config::{AttentionKind, Config, ConfigError, LayerKind};
+use inspiral_qwen4::config::{AttentionKind, Config, ConfigError, LayerKind, Layout};
 use inspiral_qwen4::gated_delta_net::{GatedDeltaNetConfig, OutputGate};
 use inspiral_qwen4::gated_residual::GatedResidualConfig;
 use inspiral_qwen4::ngram_embedding::NgramEmbeddingConfig;
@@ -45,7 +46,31 @@ fn refused(result: Result<Config, ConfigError>) -> (&'static str, String) {
 
 /// The tensors of the published checkpoint.
 fn tensors() -> Tensors {
-    fs::read_to_string(path("tensors.txt"))
+    listed("tensors.txt")
+}
+
+/// The tensors of a published pack in the EXL3 format, but those that the reference skips.
+fn pack() -> Tensors {
+    listed("../pack/tensors.txt")
+        .into_iter()
+        .flat_map(|(name, dtype, shape)| {
+            let names: Vec<String> = match name.split_once(".*.") {
+                Some((layer, tensor)) => (0..256).map(|expert| format!("{layer}.{expert}.{tensor}")).collect(),
+                None => vec![name],
+            };
+            names.into_iter().map(move |name| (name, dtype, shape.clone()))
+        })
+        .collect()
+}
+
+/// The published configuration with the `quantization_config` of a pack.
+fn packed() -> Config {
+    changed(|config| config["quantization_config"] = json!({ "quant_method": "exl3", "bits": 4.17 })).unwrap()
+}
+
+/// The tensors that the file `name` lists.
+fn listed(name: &str) -> Tensors {
+    fs::read_to_string(path(name))
         .unwrap()
         .lines()
         .filter(|line| !line.starts_with('#'))
@@ -58,6 +83,8 @@ fn tensors() -> Tensors {
                 "BF16" => Dtype::BF16,
                 "F16" => Dtype::F16,
                 "F32" => Dtype::F32,
+                "I16" => Dtype::I16,
+                "I32" => Dtype::I32,
                 "I64" => Dtype::I64,
                 other => panic!("a type that the list does not have: {other}"),
             };
@@ -159,6 +186,188 @@ fn the_published_checkpoint_fits_its_configuration() {
 }
 
 #[test]
+fn a_published_pack_fits_its_configuration() {
+    let tensors = pack();
+    // 40 layers of 256 experts with 3 matrices of 4 tensors each.
+    assert!(tensors.len() > 40 * 256 * 3 * 4);
+    assert_eq!(packed().layout(), Layout::Exl3);
+    assert_eq!(check(&packed(), &tensors), Ok(()));
+    // Each layout is read with its own configuration only.
+    assert!(matches!(
+        check(&published(), &tensors),
+        Err(CheckpointError::Missing { .. })
+    ));
+    assert!(matches!(
+        check(&packed(), &self::tensors()),
+        Err(CheckpointError::Missing { .. })
+    ));
+}
+
+/// The error of the check of the published pack with `change` made to its tensors.
+fn pack_refused(config: &Config, change: impl FnOnce(&mut Tensors)) -> CheckpointError {
+    let mut tensors = pack();
+    change(&mut tensors);
+    check(config, &tensors).unwrap_err()
+}
+
+/// The name of a tensor, a shape, and the shape that an error gives as expected.
+type Case<'a> = (String, &'a [usize], &'a [Option<usize>]);
+
+#[test]
+fn a_quantized_tensor_of_another_shape_or_type_is_refused() {
+    let attention = "model.language_model.layers.0.linear_attn.in_proj_qkv";
+    let table = format!("{NGRAM}ngram_embedding");
+    // The tensor, a shape that it must not have, and the shape that it must have.
+    let cases: [Case<'_>; 9] = [
+        (
+            format!("{attention}.trellis"),
+            &[512, 128, 128],
+            &[Some(128), Some(512), None],
+        ),
+        (
+            format!("{attention}.trellis"),
+            &[128, 504, 128],
+            &[Some(128), Some(512), None],
+        ),
+        (
+            format!("{attention}.trellis"),
+            &[128, 512],
+            &[Some(128), Some(512), None],
+        ),
+        (format!("{attention}.suh"), &[2047], &[Some(2048)]),
+        (format!("{attention}.svh"), &[2048], &[Some(8192)]),
+        (
+            "model.language_model.embed_tokens.trellis".to_owned(),
+            &[248_319, 776],
+            &[Some(248_320), None],
+        ),
+        (
+            "model.language_model.embed_tokens.signs".to_owned(),
+            &[8, 128],
+            &[Some(8), Some(256)],
+        ),
+        (format!("{table}.head_bias"), &[15, 128], &[Some(16), Some(128)]),
+        (format!("{table}.head_bias"), &[16, 127], &[Some(16), Some(128)]),
+    ];
+    for (name, shape, expected) in cases {
+        let error = pack_refused(&packed(), |tensors| find(tensors, &name).2 = shape.to_vec());
+        let shape = shape.to_vec();
+        let expected = expected.to_vec();
+        assert_eq!(error, CheckpointError::Shape { name, shape, expected });
+    }
+
+    for name in [
+        format!("{attention}.trellis"),
+        format!("{table}.shard_5.trellis"),
+        "model.language_model.embed_tokens.trellis".to_owned(),
+    ] {
+        let error = pack_refused(&packed(), |tensors| find(tensors, &name).1 = Dtype::F16);
+        let (dtype, expected) = (Dtype::F16, "I16");
+        assert_eq!(error, CheckpointError::Dtype { name, dtype, expected });
+    }
+
+    // 8 rings have 777 values of 16 bits, which 8 does not divide.
+    let name = "model.language_model.embed_tokens.trellis";
+    let error = pack_refused(&packed(), |tensors| find(tensors, name).2 = vec![248_320, 777]);
+    let source = Exl3Error::Ring {
+        width: 2048,
+        words: 777,
+    };
+    let name = name.to_owned();
+    assert_eq!(error, CheckpointError::Exl3 { name, source });
+}
+
+#[test]
+fn a_quantized_matrix_that_was_extended_is_refused() {
+    // A matrix with 500 outputs or inputs, which ExLlamaV3 extends to 512.
+    let config = changed(|config| {
+        config["quantization_config"] = json!({ "quant_method": "exl3" });
+        config["text_config"]["shared_expert_intermediate_size"] = json!(500);
+    });
+    let error = pack_refused(&config.unwrap(), |_| ());
+    let name = "model.language_model.layers.0.mlp.shared_expert.gate_proj.trellis";
+    let extended = |name: &str, shape| CheckpointError::Extended {
+        name: name.to_owned(),
+        shape,
+    };
+    assert_eq!(error, extended(name, [500, 2048]));
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "the tensor `{name}` is in the place of a matrix of shape [500, 2048], and the reference reads a quantized \
+             matrix only if its sizes are multiples of 128"
+        )
+    );
+
+    // The same for the inputs alone: the two matrices before `down_proj` are not quantized here.
+    let config = changed(|config| {
+        config["quantization_config"] = json!({ "quant_method": "exl3" });
+        config["text_config"]["shared_expert_intermediate_size"] = json!(500);
+    });
+    let error = pack_refused(&config.unwrap(), |tensors| {
+        for matrix in ["gate_proj", "up_proj"] {
+            let stem = format!("model.language_model.layers.0.mlp.shared_expert.{matrix}");
+            tensors.retain(|(name, ..)| !name.starts_with(&stem));
+            add(tensors, &format!("{stem}.weight"), &[500, 2048]);
+        }
+    });
+    let name = "model.language_model.layers.0.mlp.shared_expert.down_proj.trellis";
+    assert_eq!(error, extended(name, [2048, 500]));
+}
+
+#[test]
+fn quantized_tensors_are_not_of_the_published_layout() {
+    let mut tensors = tensors();
+    remove(&mut tensors, HEAD);
+    tensors.extend(pack().into_iter().filter(|(name, ..)| name.starts_with("lm_head.")));
+    assert_eq!(
+        check(&published(), &tensors),
+        Err(CheckpointError::Missing { name: HEAD.to_owned() })
+    );
+}
+
+#[test]
+fn sizes_far_larger_than_the_checkpoint_are_refused() {
+    // The check must not make a list of so many experts, or so many signs.
+    let config = changed(|config| {
+        config["quantization_config"] = json!({ "quant_method": "exl3" });
+        config["text_config"]["num_experts"] = json!(1_u64 << 40);
+    });
+    let error = pack_refused(&config.unwrap(), |tensors| {
+        for (name, _, shape) in tensors {
+            if name.ends_with("mlp.gate.weight") {
+                shape[0] = 1 << 40;
+            }
+        }
+    });
+    let name = "model.language_model.layers.0.mlp.experts.256.gate_proj.weight".to_owned();
+    assert_eq!(error, CheckpointError::Missing { name });
+
+    let config = changed(|config| {
+        config["quantization_config"] = json!({ "quant_method": "exl3" });
+        config["text_config"]["hidden_size"] = json!(1_u64 << 62);
+    });
+    let error = pack_refused(&config.unwrap(), |tensors| {
+        find(tensors, "model.language_model.embed_tokens.signs").2[0] = 1 << 54;
+        find(tensors, "model.language_model.embed_tokens.trellis").2[1] = 97 << 54;
+    });
+    // The embedding fits, and the first tensor after it does not.
+    assert!(
+        matches!(&error, CheckpointError::Shape { name, .. } if !name.contains("embed_tokens")),
+        "{error}"
+    );
+}
+
+#[test]
+fn another_quantization_is_refused() {
+    let (key, message) = refused(changed(|config| {
+        config["quantization_config"] = json!({ "quant_method": "gptq" });
+    }));
+    assert_eq!(key, "quantization_config.quant_method");
+    assert!(message.contains("`gptq`") && message.contains("`exl3`"), "{message}");
+}
+
+#[test]
 fn a_missing_tensor_is_refused() {
     let mut tensors = tensors();
     let name = "model.language_model.layers.39.self_attn.indexer.index_qk_proj.weight";
@@ -222,19 +431,14 @@ fn a_tensor_of_another_type_is_refused() {
     let error = check(&published(), &tensors).unwrap_err();
     assert_eq!(
         error.to_string(),
-        format!("the tensor `{name}` has the type I64, expected BF16 or F32")
+        format!("the tensor `{name}` has the type I64, expected BF16, F16 or F32")
     );
 
-    // F32 is read as well as BF16. The loader does not convert F16.
+    // F16 and F32 are read as well as BF16.
     let mut tensors = self::tensors();
     find(&mut tensors, HEAD).1 = Dtype::F32;
-    assert_eq!(check(&published(), &tensors), Ok(()));
     find(&mut tensors, name).1 = Dtype::F16;
-    let error = check(&published(), &tensors).unwrap_err();
-    assert!(
-        matches!(error, CheckpointError::Dtype { dtype: Dtype::F16, .. }),
-        "{error}"
-    );
+    assert_eq!(check(&published(), &tensors), Ok(()));
 }
 
 #[test]

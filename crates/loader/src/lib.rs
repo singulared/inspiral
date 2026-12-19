@@ -3,7 +3,8 @@
 //! A checkpoint is one safetensors file, or an index (`model.safetensors.index.json`) that names the file of each
 //! tensor. These files are the shards. A safetensors file has three parts: 8 bytes that give the length of the
 //! header as a little-endian number, the header in JSON, and the data. The header gives the type, the shape and the
-//! byte range in the data of each tensor.
+//! byte range in the data of each tensor. [`Checkpoint::open_files`] opens more files together with these, whose
+//! tensors the index does not name.
 //!
 //! [`Checkpoint::open`] reads and checks every header before it gives a checkpoint:
 //!

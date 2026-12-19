@@ -129,6 +129,13 @@ impl Checkpoint {
 
     /// Opens a checkpoint as [`open`](Self::open) does, and reads it with `backend`.
     pub fn open_with(path: impl AsRef<Path>, backend: Backend) -> Result<Self, LoaderError> {
+        Self::open_files(path, &[], backend)
+    }
+
+    /// Opens a checkpoint as [`open_with`](Self::open_with) does, together with the safetensors files `more`, whose
+    /// tensors the index does not name. Each file of `more` is a path of its own, not a name in the directory of the
+    /// index. A path that is also the path of a shard, in the same form, is left out. A tensor may be in one file only.
+    pub fn open_files(path: impl AsRef<Path>, more: &[PathBuf], backend: Backend) -> Result<Self, LoaderError> {
         let path = path.as_ref();
         let index = if path.extension().is_some_and(|extension| extension == "json") {
             Some(read_index(path)?)
@@ -140,13 +147,18 @@ impl Checkpoint {
             Some(index) => index.weight_map.values().collect::<BTreeSet<_>>().into_iter().collect(),
             None => Vec::new(),
         };
-        let paths: Vec<PathBuf> = match &index {
+        let mut paths: Vec<PathBuf> = match &index {
             Some(_) => {
                 let directory = path.parent().unwrap_or(Path::new(""));
                 shards.iter().map(|shard| directory.join(shard)).collect()
             }
             None => vec![path.to_path_buf()],
         };
+        for file in more {
+            if !paths.contains(file) {
+                paths.push(file.clone());
+            }
+        }
 
         let mut files = Vec::with_capacity(paths.len());
         let mut lengths = Vec::with_capacity(paths.len());
@@ -345,8 +357,8 @@ fn read_index(path: &Path) -> Result<Index, LoaderError> {
     Ok(index)
 }
 
-/// Checks that the index names every tensor, each in the shard that has it. `shards` are the names of the files,
-/// in the order of `paths`.
+/// Checks that the index names every tensor of its shards, each in the shard that has it. `shards` are the names of the
+/// shards, in the order of `paths`, which can have more files after them.
 fn check_index(
     index: &Index,
     shards: &[&String],
@@ -363,7 +375,8 @@ fn check_index(
             });
         }
     }
-    if let Some((name, tensor)) = tensors.iter().find(|(name, _)| !index.weight_map.contains_key(*name)) {
+    let unindexed = |name: &str, tensor: &Tensor| tensor.file < shards.len() && !index.weight_map.contains_key(name);
+    if let Some((name, tensor)) = tensors.iter().find(|(name, tensor)| unindexed(name, tensor)) {
         return Err(LoaderError::Unindexed {
             name: name.clone(),
             path: paths[tensor.file].clone(),

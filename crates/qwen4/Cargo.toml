@@ -12,10 +12,12 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+inspiral-exl3.workspace = true
 inspiral-loader.workspace = true
 ndarray.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+half.workspace = true
 safetensors.workspace = true

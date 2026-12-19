@@ -86,6 +86,17 @@ def hadamard(blocks: int) -> torch.Tensor:
     return torch.kron(torch.eye(blocks, dtype=torch.float64), matrix / math.sqrt(128))
 
 
+def dense(reconstruct, trellis: torch.Tensor, rate: float, suh: torch.Tensor, svh: torch.Tensor) -> torch.Tensor:
+    """The weight [outputs, inputs] of a linear layer, computed in f64."""
+    inputs, outputs = len(suh), len(svh)
+    weight = hadamard(inputs // 128) @ reconstruct(trellis, rate).double() @ hadamard(outputs // 128)
+    weight = suh.double()[:, None] * weight * svh.double()
+    # The decoder's own weight is the same one, rounded to f16.
+    rounded = reconstruct(trellis, rate, suh=suh, svh=svh, had=True).double()
+    assert torch.allclose(weight, rounded, rtol=2**-10, atol=1e-5)
+    return weight.T.float().contiguous()
+
+
 def linear(reconstruct) -> dict[str, torch.Tensor]:
     tensors = {}
     for rate in RATES:
@@ -96,14 +107,9 @@ def linear(reconstruct) -> dict[str, torch.Tensor]:
     trellis, suh, svh = bits(inputs // 16, outputs // 16, int(16 * rate)), scales(inputs), scales(outputs)
     # The converter gives an output that is always zero the scale zero.
     svh[5] = 0
-    rotated = reconstruct(trellis, rate)
-    weight = hadamard(inputs // 128) @ rotated.double() @ hadamard(outputs // 128)
-    weight = suh.double()[:, None] * weight * svh.double()
-    # The decoder's own weight is the same one, rounded to f16.
-    rounded = reconstruct(trellis, rate, suh=suh, svh=svh, had=True).double()
-    assert torch.allclose(weight, rounded, rtol=2**-10, atol=1e-5)
-    tensors.update({"layer.trellis": trellis, "layer.suh": suh, "layer.svh": svh, "layer.rotated": rotated})
-    tensors["layer.weight"] = weight.T.float().contiguous()
+    tensors.update({"layer.trellis": trellis, "layer.suh": suh, "layer.svh": svh})
+    tensors["layer.rotated"] = reconstruct(trellis, rate)
+    tensors["layer.weight"] = dense(reconstruct, trellis, rate, suh, svh)
     return tensors
 
 

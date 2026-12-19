@@ -259,6 +259,14 @@ fn a_checkpoint_in_one_file_is_read_without_an_index() {
 }
 
 #[test]
+fn a_file_of_tables_beside_a_published_checkpoint_is_not_read() {
+    // Only a pack has its n-gram tables in this file.
+    let directory = copy("stray_tables", |_, _| ());
+    fs::write(directory.join("ngram_embedding.safetensors"), "not a safetensors file").unwrap();
+    assert!(CheckpointSource::open(directory).is_ok());
+}
+
+#[test]
 fn a_tied_head_is_the_embedding() {
     let directory = copy("tied_head", |config, tensors| {
         config["tie_word_embeddings"] = json!(true);

@@ -6,6 +6,7 @@ use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::OnceLock;
 use std::thread;
 
@@ -760,4 +761,47 @@ fn checkpoints_and_requests_move_between_threads() {
     send_sync::<Backend>();
     send_sync::<LoaderError>();
     send::<Pending>();
+}
+
+#[test]
+fn opens_files_that_the_index_does_not_name() {
+    let directory = directory("more_files");
+    let one = entry("a", "F32", &[2], noise(90, 8));
+    let two = entry("b", "F32", &[3], noise(91, 12));
+    let shard = write(&directory, "one.safetensors", &file_bytes(slice::from_ref(&one)));
+    let more = write(&directory, "two.safetensors", &file_bytes(slice::from_ref(&two)));
+    let index = write_index(&directory, &[("a", "one.safetensors")]);
+
+    // The file of the index is one of its shards, so it is opened once.
+    let checkpoint = Checkpoint::open_files(&index, &[more.clone(), shard.clone()], Backend::Auto).unwrap();
+    assert_eq!(checkpoint.tensors().count(), 2);
+    let (a, b) = (checkpoint.tensor("a").unwrap(), checkpoint.tensor("b").unwrap());
+    assert_eq!((checkpoint.path(a), checkpoint.path(b)), (Some(&*shard), Some(&*more)));
+    let bytes = checkpoint
+        .read(&[Span::whole(b), Span::whole(a)])
+        .unwrap()
+        .wait()
+        .unwrap();
+    check_bytes(&bytes, &[&two.data, &one.data]);
+
+    // The same beside one file without an index.
+    let checkpoint = Checkpoint::open_files(&shard, &[more], Backend::Auto).unwrap();
+    assert_eq!(checkpoint.tensors().count(), 2);
+
+    let again = write(&directory, "again.safetensors", &file_bytes(&[one]));
+    assert!(matches!(
+        Checkpoint::open_files(&index, &[again], Backend::Auto).unwrap_err(),
+        LoaderError::Duplicate { name, .. } if name == "a"
+    ));
+    assert!(matches!(
+        Checkpoint::open_files(&index, &[directory.join("absent.safetensors")], Backend::Auto).unwrap_err(),
+        LoaderError::Io { path, .. } if path.ends_with("absent.safetensors")
+    ));
+
+    // The index names a tensor in the shard, and the file beside the shard has it.
+    let index = write_index(&directory, &[("b", "one.safetensors")]);
+    assert!(matches!(
+        Checkpoint::open_files(&index, &[directory.join("two.safetensors")], Backend::Auto).unwrap_err(),
+        LoaderError::Missing { name, .. } if name == "b"
+    ));
 }

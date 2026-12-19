@@ -1,0 +1,2288 @@
+# From turboderp/Qwen4-35B-A3B-exl3 at revision daa9b5fc34816312ed38e4e3602c59fc47a597d7, by oracle/checkpoint.py.
+lm_head.mul1	I32	
+lm_head.suh	F16	2048
+lm_head.svh	F16	248320
+lm_head.trellis	I16	128,15520,80
+model.language_model.embed_tokens.signs	F16	8,256
+model.language_model.embed_tokens.trellis	I16	248320,776
+model.language_model.hyper_connection_mixer.hc_norm.weight	F16	8192
+model.language_model.hyper_connection_mixer.input_mix_weight_down.weight	F16	256,8192
+model.language_model.hyper_connection_mixer.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.0.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.0.linear_attn.A_log	BF16	32
+model.language_model.layers.0.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.0.linear_attn.dt_bias	BF16	32
+model.language_model.layers.0.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.0.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.0.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.0.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.0.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.0.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.0.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.0.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.0.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.0.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.0.linear_attn.norm.weight	BF16	128
+model.language_model.layers.0.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.0.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.0.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.0.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.0.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.0.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.0.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.0.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.0.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.0.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.0.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.0.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.0.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.0.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.0.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.0.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.0.mlp.gate.weight	F16	256,2048
+model.language_model.layers.0.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.0.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.0.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.0.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.0.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.0.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.0.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.0.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.0.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.0.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.0.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.0.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.0.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.0.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.1.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.1.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.1.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.1.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.1.linear_attn.A_log	BF16	32
+model.language_model.layers.1.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.1.linear_attn.dt_bias	BF16	32
+model.language_model.layers.1.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.1.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.1.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.1.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.1.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.1.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.1.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.1.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.1.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.1.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.1.linear_attn.norm.weight	BF16	128
+model.language_model.layers.1.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.1.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.1.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.1.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.1.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.1.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.1.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.1.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.1.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.1.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.1.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.1.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.1.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.1.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.1.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.1.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.1.mlp.gate.weight	F16	256,2048
+model.language_model.layers.1.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.1.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.1.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.1.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.1.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.1.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.1.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.1.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.1.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.1.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.1.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.1.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.1.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.1.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.1.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.1.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.1.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.1.ple.conv1d.weight	F16	8192,1,4
+model.language_model.layers.1.ple.key_proj.weight	F16	8192,2048
+model.language_model.layers.1.ple.norm_conv.weight	BF16	8192
+model.language_model.layers.1.ple.norm_key.weight	BF16	8192
+model.language_model.layers.1.ple.norm_query.weight	BF16	8192
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.head_bias	F16	16,128
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.head_offsets	I64	16
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.head_vocab_sizes	I64	16
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.layer_multipliers	I64	3
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_10.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_100.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_101.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_102.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_103.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_104.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_105.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_106.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_107.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_108.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_109.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_11.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_110.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_111.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_112.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_113.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_114.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_115.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_116.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_117.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_118.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_119.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_12.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_120.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_121.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_122.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_123.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_124.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_125.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_126.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_127.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_13.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_14.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_15.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_16.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_17.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_18.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_19.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_2.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_20.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_21.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_22.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_23.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_24.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_25.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_26.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_27.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_28.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_29.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_3.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_30.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_31.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_32.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_33.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_34.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_35.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_36.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_37.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_38.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_39.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_4.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_40.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_41.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_42.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_43.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_44.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_45.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_46.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_47.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_48.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_49.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_5.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_50.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_51.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_52.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_53.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_54.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_55.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_56.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_57.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_58.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_59.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_6.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_60.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_61.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_62.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_63.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_64.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_65.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_66.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_67.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_68.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_69.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_7.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_70.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_71.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_72.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_73.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_74.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_75.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_76.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_77.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_78.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_79.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_8.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_80.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_81.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_82.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_83.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_84.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_85.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_86.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_87.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_88.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_89.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_9.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_90.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_91.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_92.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_93.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_94.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_95.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_96.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_97.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_98.trellis	I16	1250028,65
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_99.trellis	I16	1250028,65
+model.language_model.layers.1.ple.value_proj.weight	F16	2048,2048
+model.language_model.layers.10.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.10.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.10.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.10.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.10.linear_attn.A_log	BF16	32
+model.language_model.layers.10.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.10.linear_attn.dt_bias	BF16	32
+model.language_model.layers.10.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.10.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.10.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.10.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.10.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.10.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.10.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.10.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.10.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.10.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.10.linear_attn.norm.weight	BF16	128
+model.language_model.layers.10.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.10.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.10.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.10.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.10.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.10.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.10.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.10.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.10.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.10.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.10.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.10.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.10.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.10.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.10.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.10.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.10.mlp.gate.weight	F16	256,2048
+model.language_model.layers.10.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.10.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.10.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.10.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.10.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.10.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.10.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.10.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.10.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.10.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.10.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.10.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.10.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.10.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.10.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.10.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.10.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.11.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.11.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.11.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.11.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.11.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.11.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.11.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.11.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.11.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.11.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.11.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.11.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.11.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.11.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.11.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.11.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.11.mlp.gate.weight	F16	256,2048
+model.language_model.layers.11.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.11.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.11.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.11.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.11.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.11.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.11.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.11.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.11.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.11.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.11.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.11.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.11.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.11.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.11.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.11.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.11.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.11.self_attn.indexer.index_qk_proj.mul1	I32	
+model.language_model.layers.11.self_attn.indexer.index_qk_proj.suh	F16	2048
+model.language_model.layers.11.self_attn.indexer.index_qk_proj.svh	F16	640
+model.language_model.layers.11.self_attn.indexer.index_qk_proj.trellis	I16	128,40,128
+model.language_model.layers.11.self_attn.indexer.k_layernorm.weight	BF16	128
+model.language_model.layers.11.self_attn.indexer.q_layernorm.weight	BF16	128
+model.language_model.layers.11.self_attn.k_norm.weight	BF16	256
+model.language_model.layers.11.self_attn.k_proj.mul1	I32	
+model.language_model.layers.11.self_attn.k_proj.suh	F16	2048
+model.language_model.layers.11.self_attn.k_proj.svh	F16	512
+model.language_model.layers.11.self_attn.k_proj.trellis	I16	128,32,128
+model.language_model.layers.11.self_attn.o_proj.mul1	I32	
+model.language_model.layers.11.self_attn.o_proj.suh	F16	4096
+model.language_model.layers.11.self_attn.o_proj.svh	F16	2048
+model.language_model.layers.11.self_attn.o_proj.trellis	I16	256,128,128
+model.language_model.layers.11.self_attn.q_norm.weight	BF16	256
+model.language_model.layers.11.self_attn.q_proj.mul1	I32	
+model.language_model.layers.11.self_attn.q_proj.suh	F16	2048
+model.language_model.layers.11.self_attn.q_proj.svh	F16	8192
+model.language_model.layers.11.self_attn.q_proj.trellis	I16	128,512,128
+model.language_model.layers.11.self_attn.v_proj.mul1	I32	
+model.language_model.layers.11.self_attn.v_proj.suh	F16	2048
+model.language_model.layers.11.self_attn.v_proj.svh	F16	512
+model.language_model.layers.11.self_attn.v_proj.trellis	I16	128,32,128
+model.language_model.layers.12.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.12.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.12.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.12.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.12.linear_attn.A_log	BF16	32
+model.language_model.layers.12.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.12.linear_attn.dt_bias	BF16	32
+model.language_model.layers.12.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.12.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.12.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.12.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.12.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.12.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.12.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.12.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.12.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.12.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.12.linear_attn.norm.weight	BF16	128
+model.language_model.layers.12.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.12.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.12.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.12.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.12.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.12.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.12.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.12.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.12.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.12.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.12.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.12.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.12.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.12.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.12.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.12.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.12.mlp.gate.weight	F16	256,2048
+model.language_model.layers.12.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.12.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.12.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.12.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.12.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.12.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.12.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.12.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.12.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.12.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.12.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.12.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.12.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.12.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.12.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.12.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.12.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.13.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.13.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.13.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.13.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.13.linear_attn.A_log	BF16	32
+model.language_model.layers.13.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.13.linear_attn.dt_bias	BF16	32
+model.language_model.layers.13.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.13.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.13.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.13.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.13.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.13.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.13.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.13.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.13.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.13.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.13.linear_attn.norm.weight	BF16	128
+model.language_model.layers.13.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.13.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.13.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.13.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.13.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.13.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.13.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.13.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.13.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.13.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.13.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.13.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.13.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.13.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.13.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.13.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.13.mlp.gate.weight	F16	256,2048
+model.language_model.layers.13.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.13.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.13.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.13.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.13.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.13.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.13.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.13.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.13.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.13.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.13.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.13.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.13.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.13.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.13.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.13.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.13.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.14.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.14.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.14.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.14.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.14.linear_attn.A_log	BF16	32
+model.language_model.layers.14.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.14.linear_attn.dt_bias	BF16	32
+model.language_model.layers.14.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.14.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.14.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.14.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.14.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.14.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.14.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.14.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.14.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.14.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.14.linear_attn.norm.weight	BF16	128
+model.language_model.layers.14.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.14.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.14.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.14.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.14.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.14.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.14.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.14.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.14.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.14.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.14.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.14.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.14.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.14.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.14.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.14.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.14.mlp.gate.weight	F16	256,2048
+model.language_model.layers.14.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.14.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.14.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.14.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.14.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.14.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.14.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.14.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.14.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.14.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.14.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.14.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.14.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.14.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.14.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.14.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.14.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.15.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.15.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.15.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.15.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.15.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.15.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.15.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.15.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.15.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.15.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.15.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.15.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.15.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.15.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.15.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.15.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.15.mlp.gate.weight	F16	256,2048
+model.language_model.layers.15.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.15.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.15.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.15.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.15.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.15.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.15.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.15.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.15.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.15.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.15.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.15.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.15.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.15.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.15.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.15.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.15.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.15.self_attn.indexer.index_qk_proj.mul1	I32	
+model.language_model.layers.15.self_attn.indexer.index_qk_proj.suh	F16	2048
+model.language_model.layers.15.self_attn.indexer.index_qk_proj.svh	F16	640
+model.language_model.layers.15.self_attn.indexer.index_qk_proj.trellis	I16	128,40,128
+model.language_model.layers.15.self_attn.indexer.k_layernorm.weight	BF16	128
+model.language_model.layers.15.self_attn.indexer.q_layernorm.weight	BF16	128
+model.language_model.layers.15.self_attn.k_norm.weight	BF16	256
+model.language_model.layers.15.self_attn.k_proj.mul1	I32	
+model.language_model.layers.15.self_attn.k_proj.suh	F16	2048
+model.language_model.layers.15.self_attn.k_proj.svh	F16	512
+model.language_model.layers.15.self_attn.k_proj.trellis	I16	128,32,128
+model.language_model.layers.15.self_attn.o_proj.mul1	I32	
+model.language_model.layers.15.self_attn.o_proj.suh	F16	4096
+model.language_model.layers.15.self_attn.o_proj.svh	F16	2048
+model.language_model.layers.15.self_attn.o_proj.trellis	I16	256,128,128
+model.language_model.layers.15.self_attn.q_norm.weight	BF16	256
+model.language_model.layers.15.self_attn.q_proj.mul1	I32	
+model.language_model.layers.15.self_attn.q_proj.suh	F16	2048
+model.language_model.layers.15.self_attn.q_proj.svh	F16	8192
+model.language_model.layers.15.self_attn.q_proj.trellis	I16	128,512,128
+model.language_model.layers.15.self_attn.v_proj.mul1	I32	
+model.language_model.layers.15.self_attn.v_proj.suh	F16	2048
+model.language_model.layers.15.self_attn.v_proj.svh	F16	512
+model.language_model.layers.15.self_attn.v_proj.trellis	I16	128,32,128
+model.language_model.layers.16.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.16.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.16.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.16.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.16.linear_attn.A_log	BF16	32
+model.language_model.layers.16.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.16.linear_attn.dt_bias	BF16	32
+model.language_model.layers.16.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.16.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.16.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.16.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.16.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.16.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.16.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.16.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.16.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.16.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.16.linear_attn.norm.weight	BF16	128
+model.language_model.layers.16.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.16.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.16.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.16.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.16.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.16.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.16.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.16.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.16.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.16.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.16.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.16.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.16.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.16.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.16.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.16.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.16.mlp.gate.weight	F16	256,2048
+model.language_model.layers.16.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.16.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.16.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.16.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.16.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.16.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.16.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.16.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.16.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.16.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.16.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.16.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.16.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.16.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.16.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.16.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.16.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.17.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.17.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.17.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.17.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.17.linear_attn.A_log	BF16	32
+model.language_model.layers.17.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.17.linear_attn.dt_bias	BF16	32
+model.language_model.layers.17.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.17.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.17.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.17.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.17.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.17.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.17.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.17.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.17.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.17.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.17.linear_attn.norm.weight	BF16	128
+model.language_model.layers.17.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.17.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.17.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.17.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.17.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.17.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.17.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.17.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.17.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.17.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.17.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.17.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.17.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.17.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.17.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.17.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.17.mlp.gate.weight	F16	256,2048
+model.language_model.layers.17.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.17.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.17.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.17.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.17.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.17.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.17.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.17.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.17.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.17.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.17.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.17.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.17.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.17.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.17.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.17.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.17.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.18.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.18.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.18.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.18.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.18.linear_attn.A_log	BF16	32
+model.language_model.layers.18.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.18.linear_attn.dt_bias	BF16	32
+model.language_model.layers.18.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.18.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.18.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.18.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.18.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.18.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.18.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.18.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.18.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.18.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.18.linear_attn.norm.weight	BF16	128
+model.language_model.layers.18.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.18.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.18.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.18.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.18.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.18.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.18.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.18.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.18.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.18.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.18.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.18.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.18.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.18.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.18.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.18.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.18.mlp.gate.weight	F16	256,2048
+model.language_model.layers.18.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.18.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.18.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.18.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.18.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.18.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.18.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.18.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.18.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.18.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.18.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.18.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.18.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.18.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.18.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.18.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.18.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.19.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.19.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.19.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.19.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.19.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.19.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.19.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.19.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.19.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.19.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.19.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.19.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.19.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.19.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.19.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.19.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.19.mlp.gate.weight	F16	256,2048
+model.language_model.layers.19.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.19.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.19.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.19.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.19.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.19.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.19.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.19.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.19.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.19.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.19.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.19.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.19.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.19.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.19.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.19.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.19.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.19.self_attn.indexer.index_qk_proj.mul1	I32	
+model.language_model.layers.19.self_attn.indexer.index_qk_proj.suh	F16	2048
+model.language_model.layers.19.self_attn.indexer.index_qk_proj.svh	F16	640
+model.language_model.layers.19.self_attn.indexer.index_qk_proj.trellis	I16	128,40,128
+model.language_model.layers.19.self_attn.indexer.k_layernorm.weight	BF16	128
+model.language_model.layers.19.self_attn.indexer.q_layernorm.weight	BF16	128
+model.language_model.layers.19.self_attn.k_norm.weight	BF16	256
+model.language_model.layers.19.self_attn.k_proj.mul1	I32	
+model.language_model.layers.19.self_attn.k_proj.suh	F16	2048
+model.language_model.layers.19.self_attn.k_proj.svh	F16	512
+model.language_model.layers.19.self_attn.k_proj.trellis	I16	128,32,128
+model.language_model.layers.19.self_attn.o_proj.mul1	I32	
+model.language_model.layers.19.self_attn.o_proj.suh	F16	4096
+model.language_model.layers.19.self_attn.o_proj.svh	F16	2048
+model.language_model.layers.19.self_attn.o_proj.trellis	I16	256,128,128
+model.language_model.layers.19.self_attn.q_norm.weight	BF16	256
+model.language_model.layers.19.self_attn.q_proj.mul1	I32	
+model.language_model.layers.19.self_attn.q_proj.suh	F16	2048
+model.language_model.layers.19.self_attn.q_proj.svh	F16	8192
+model.language_model.layers.19.self_attn.q_proj.trellis	I16	128,512,128
+model.language_model.layers.19.self_attn.v_proj.mul1	I32	
+model.language_model.layers.19.self_attn.v_proj.suh	F16	2048
+model.language_model.layers.19.self_attn.v_proj.svh	F16	512
+model.language_model.layers.19.self_attn.v_proj.trellis	I16	128,32,128
+model.language_model.layers.2.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.2.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.2.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.2.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.2.linear_attn.A_log	BF16	32
+model.language_model.layers.2.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.2.linear_attn.dt_bias	BF16	32
+model.language_model.layers.2.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.2.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.2.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.2.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.2.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.2.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.2.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.2.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.2.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.2.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.2.linear_attn.norm.weight	BF16	128
+model.language_model.layers.2.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.2.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.2.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.2.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.2.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.2.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.2.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.2.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.2.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.2.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.2.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.2.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.2.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.2.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.2.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.2.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.2.mlp.gate.weight	F16	256,2048
+model.language_model.layers.2.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.2.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.2.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.2.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.2.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.2.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.2.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.2.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.2.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.2.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.2.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.2.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.2.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.2.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.2.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.2.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.2.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.20.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.20.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.20.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.20.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.20.linear_attn.A_log	BF16	32
+model.language_model.layers.20.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.20.linear_attn.dt_bias	BF16	32
+model.language_model.layers.20.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.20.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.20.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.20.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.20.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.20.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.20.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.20.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.20.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.20.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.20.linear_attn.norm.weight	BF16	128
+model.language_model.layers.20.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.20.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.20.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.20.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.20.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.20.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.20.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.20.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.20.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.20.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.20.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.20.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.20.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.20.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.20.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.20.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.20.mlp.gate.weight	F16	256,2048
+model.language_model.layers.20.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.20.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.20.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.20.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.20.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.20.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.20.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.20.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.20.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.20.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.20.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.20.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.20.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.20.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.20.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.20.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.20.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.21.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.21.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.21.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.21.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.21.linear_attn.A_log	BF16	32
+model.language_model.layers.21.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.21.linear_attn.dt_bias	BF16	32
+model.language_model.layers.21.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.21.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.21.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.21.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.21.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.21.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.21.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.21.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.21.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.21.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.21.linear_attn.norm.weight	BF16	128
+model.language_model.layers.21.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.21.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.21.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.21.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.21.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.21.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.21.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.21.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.21.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.21.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.21.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.21.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.21.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.21.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.21.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.21.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.21.mlp.gate.weight	F16	256,2048
+model.language_model.layers.21.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.21.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.21.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.21.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.21.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.21.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.21.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.21.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.21.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.21.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.21.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.21.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.21.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.21.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.21.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.21.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.21.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.22.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.22.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.22.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.22.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.22.linear_attn.A_log	BF16	32
+model.language_model.layers.22.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.22.linear_attn.dt_bias	BF16	32
+model.language_model.layers.22.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.22.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.22.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.22.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.22.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.22.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.22.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.22.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.22.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.22.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.22.linear_attn.norm.weight	BF16	128
+model.language_model.layers.22.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.22.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.22.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.22.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.22.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.22.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.22.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.22.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.22.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.22.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.22.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.22.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.22.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.22.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.22.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.22.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.22.mlp.gate.weight	F16	256,2048
+model.language_model.layers.22.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.22.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.22.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.22.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.22.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.22.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.22.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.22.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.22.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.22.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.22.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.22.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.22.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.22.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.22.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.22.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.22.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.23.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.23.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.23.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.23.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.23.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.23.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.23.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.23.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.23.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.23.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.23.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.23.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.23.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.23.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.23.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.23.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.23.mlp.gate.weight	F16	256,2048
+model.language_model.layers.23.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.23.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.23.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.23.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.23.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.23.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.23.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.23.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.23.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.23.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.23.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.23.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.23.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.23.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.23.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.23.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.23.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.23.self_attn.indexer.index_qk_proj.mul1	I32	
+model.language_model.layers.23.self_attn.indexer.index_qk_proj.suh	F16	2048
+model.language_model.layers.23.self_attn.indexer.index_qk_proj.svh	F16	640
+model.language_model.layers.23.self_attn.indexer.index_qk_proj.trellis	I16	128,40,128
+model.language_model.layers.23.self_attn.indexer.k_layernorm.weight	BF16	128
+model.language_model.layers.23.self_attn.indexer.q_layernorm.weight	BF16	128
+model.language_model.layers.23.self_attn.k_norm.weight	BF16	256
+model.language_model.layers.23.self_attn.k_proj.mul1	I32	
+model.language_model.layers.23.self_attn.k_proj.suh	F16	2048
+model.language_model.layers.23.self_attn.k_proj.svh	F16	512
+model.language_model.layers.23.self_attn.k_proj.trellis	I16	128,32,128
+model.language_model.layers.23.self_attn.o_proj.mul1	I32	
+model.language_model.layers.23.self_attn.o_proj.suh	F16	4096
+model.language_model.layers.23.self_attn.o_proj.svh	F16	2048
+model.language_model.layers.23.self_attn.o_proj.trellis	I16	256,128,128
+model.language_model.layers.23.self_attn.q_norm.weight	BF16	256
+model.language_model.layers.23.self_attn.q_proj.mul1	I32	
+model.language_model.layers.23.self_attn.q_proj.suh	F16	2048
+model.language_model.layers.23.self_attn.q_proj.svh	F16	8192
+model.language_model.layers.23.self_attn.q_proj.trellis	I16	128,512,128
+model.language_model.layers.23.self_attn.v_proj.mul1	I32	
+model.language_model.layers.23.self_attn.v_proj.suh	F16	2048
+model.language_model.layers.23.self_attn.v_proj.svh	F16	512
+model.language_model.layers.23.self_attn.v_proj.trellis	I16	128,32,128
+model.language_model.layers.24.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.24.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.24.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.24.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.24.linear_attn.A_log	BF16	32
+model.language_model.layers.24.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.24.linear_attn.dt_bias	BF16	32
+model.language_model.layers.24.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.24.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.24.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.24.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.24.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.24.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.24.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.24.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.24.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.24.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.24.linear_attn.norm.weight	BF16	128
+model.language_model.layers.24.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.24.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.24.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.24.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.24.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.24.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.24.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.24.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.24.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.24.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.24.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.24.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.24.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.24.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.24.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.24.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.24.mlp.gate.weight	F16	256,2048
+model.language_model.layers.24.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.24.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.24.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.24.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.24.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.24.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.24.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.24.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.24.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.24.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.24.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.24.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.24.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.24.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.24.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.24.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.24.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.25.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.25.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.25.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.25.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.25.linear_attn.A_log	BF16	32
+model.language_model.layers.25.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.25.linear_attn.dt_bias	BF16	32
+model.language_model.layers.25.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.25.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.25.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.25.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.25.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.25.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.25.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.25.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.25.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.25.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.25.linear_attn.norm.weight	BF16	128
+model.language_model.layers.25.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.25.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.25.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.25.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.25.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.25.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.25.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.25.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.25.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.25.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.25.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.25.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.25.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.25.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.25.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.25.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.25.mlp.gate.weight	F16	256,2048
+model.language_model.layers.25.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.25.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.25.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.25.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.25.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.25.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.25.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.25.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.25.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.25.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.25.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.25.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.25.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.25.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.25.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.25.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.25.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.26.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.26.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.26.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.26.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.26.linear_attn.A_log	BF16	32
+model.language_model.layers.26.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.26.linear_attn.dt_bias	BF16	32
+model.language_model.layers.26.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.26.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.26.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.26.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.26.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.26.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.26.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.26.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.26.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.26.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.26.linear_attn.norm.weight	BF16	128
+model.language_model.layers.26.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.26.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.26.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.26.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.26.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.26.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.26.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.26.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.26.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.26.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.26.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.26.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.26.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.26.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.26.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.26.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.26.mlp.gate.weight	F16	256,2048
+model.language_model.layers.26.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.26.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.26.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.26.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.26.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.26.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.26.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.26.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.26.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.26.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.26.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.26.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.26.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.26.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.26.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.26.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.26.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.27.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.27.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.27.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.27.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.27.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.27.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.27.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.27.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.27.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.27.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.27.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.27.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.27.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.27.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.27.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.27.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.27.mlp.gate.weight	F16	256,2048
+model.language_model.layers.27.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.27.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.27.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.27.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.27.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.27.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.27.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.27.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.27.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.27.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.27.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.27.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.27.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.27.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.27.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.27.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.27.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.27.self_attn.indexer.index_qk_proj.mul1	I32	
+model.language_model.layers.27.self_attn.indexer.index_qk_proj.suh	F16	2048
+model.language_model.layers.27.self_attn.indexer.index_qk_proj.svh	F16	640
+model.language_model.layers.27.self_attn.indexer.index_qk_proj.trellis	I16	128,40,128
+model.language_model.layers.27.self_attn.indexer.k_layernorm.weight	BF16	128
+model.language_model.layers.27.self_attn.indexer.q_layernorm.weight	BF16	128
+model.language_model.layers.27.self_attn.k_norm.weight	BF16	256
+model.language_model.layers.27.self_attn.k_proj.mul1	I32	
+model.language_model.layers.27.self_attn.k_proj.suh	F16	2048
+model.language_model.layers.27.self_attn.k_proj.svh	F16	512
+model.language_model.layers.27.self_attn.k_proj.trellis	I16	128,32,128
+model.language_model.layers.27.self_attn.o_proj.mul1	I32	
+model.language_model.layers.27.self_attn.o_proj.suh	F16	4096
+model.language_model.layers.27.self_attn.o_proj.svh	F16	2048
+model.language_model.layers.27.self_attn.o_proj.trellis	I16	256,128,128
+model.language_model.layers.27.self_attn.q_norm.weight	BF16	256
+model.language_model.layers.27.self_attn.q_proj.mul1	I32	
+model.language_model.layers.27.self_attn.q_proj.suh	F16	2048
+model.language_model.layers.27.self_attn.q_proj.svh	F16	8192
+model.language_model.layers.27.self_attn.q_proj.trellis	I16	128,512,128
+model.language_model.layers.27.self_attn.v_proj.mul1	I32	
+model.language_model.layers.27.self_attn.v_proj.suh	F16	2048
+model.language_model.layers.27.self_attn.v_proj.svh	F16	512
+model.language_model.layers.27.self_attn.v_proj.trellis	I16	128,32,128
+model.language_model.layers.28.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.28.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.28.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.28.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.28.linear_attn.A_log	BF16	32
+model.language_model.layers.28.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.28.linear_attn.dt_bias	BF16	32
+model.language_model.layers.28.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.28.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.28.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.28.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.28.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.28.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.28.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.28.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.28.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.28.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.28.linear_attn.norm.weight	BF16	128
+model.language_model.layers.28.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.28.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.28.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.28.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.28.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.28.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.28.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.28.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.28.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.28.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.28.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.28.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.28.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.28.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.28.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.28.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.28.mlp.gate.weight	F16	256,2048
+model.language_model.layers.28.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.28.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.28.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.28.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.28.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.28.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.28.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.28.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.28.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.28.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.28.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.28.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.28.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.28.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.28.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.28.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.28.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.29.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.29.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.29.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.29.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.29.linear_attn.A_log	BF16	32
+model.language_model.layers.29.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.29.linear_attn.dt_bias	BF16	32
+model.language_model.layers.29.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.29.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.29.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.29.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.29.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.29.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.29.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.29.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.29.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.29.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.29.linear_attn.norm.weight	BF16	128
+model.language_model.layers.29.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.29.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.29.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.29.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.29.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.29.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.29.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.29.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.29.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.29.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.29.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.29.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.29.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.29.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.29.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.29.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.29.mlp.gate.weight	F16	256,2048
+model.language_model.layers.29.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.29.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.29.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.29.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.29.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.29.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.29.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.29.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.29.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.29.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.29.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.29.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.29.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.29.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.29.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.29.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.29.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.3.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.3.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.3.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.3.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.3.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.3.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.3.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.3.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.3.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.3.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.3.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.3.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.3.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.3.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.3.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.3.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.3.mlp.gate.weight	F16	256,2048
+model.language_model.layers.3.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.3.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.3.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.3.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.3.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.3.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.3.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.3.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.3.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.3.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.3.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.3.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.3.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.3.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.3.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.3.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.3.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.3.self_attn.indexer.index_qk_proj.mul1	I32	
+model.language_model.layers.3.self_attn.indexer.index_qk_proj.suh	F16	2048
+model.language_model.layers.3.self_attn.indexer.index_qk_proj.svh	F16	640
+model.language_model.layers.3.self_attn.indexer.index_qk_proj.trellis	I16	128,40,128
+model.language_model.layers.3.self_attn.indexer.k_layernorm.weight	BF16	128
+model.language_model.layers.3.self_attn.indexer.q_layernorm.weight	BF16	128
+model.language_model.layers.3.self_attn.k_norm.weight	BF16	256
+model.language_model.layers.3.self_attn.k_proj.mul1	I32	
+model.language_model.layers.3.self_attn.k_proj.suh	F16	2048
+model.language_model.layers.3.self_attn.k_proj.svh	F16	512
+model.language_model.layers.3.self_attn.k_proj.trellis	I16	128,32,128
+model.language_model.layers.3.self_attn.o_proj.mul1	I32	
+model.language_model.layers.3.self_attn.o_proj.suh	F16	4096
+model.language_model.layers.3.self_attn.o_proj.svh	F16	2048
+model.language_model.layers.3.self_attn.o_proj.trellis	I16	256,128,128
+model.language_model.layers.3.self_attn.q_norm.weight	BF16	256
+model.language_model.layers.3.self_attn.q_proj.mul1	I32	
+model.language_model.layers.3.self_attn.q_proj.suh	F16	2048
+model.language_model.layers.3.self_attn.q_proj.svh	F16	8192
+model.language_model.layers.3.self_attn.q_proj.trellis	I16	128,512,128
+model.language_model.layers.3.self_attn.v_proj.mul1	I32	
+model.language_model.layers.3.self_attn.v_proj.suh	F16	2048
+model.language_model.layers.3.self_attn.v_proj.svh	F16	512
+model.language_model.layers.3.self_attn.v_proj.trellis	I16	128,32,128
+model.language_model.layers.30.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.30.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.30.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.30.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.30.linear_attn.A_log	BF16	32
+model.language_model.layers.30.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.30.linear_attn.dt_bias	BF16	32
+model.language_model.layers.30.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.30.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.30.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.30.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.30.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.30.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.30.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.30.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.30.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.30.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.30.linear_attn.norm.weight	BF16	128
+model.language_model.layers.30.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.30.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.30.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.30.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.30.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.30.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.30.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.30.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.30.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.30.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.30.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.30.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.30.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.30.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.30.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.30.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.30.mlp.gate.weight	F16	256,2048
+model.language_model.layers.30.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.30.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.30.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.30.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.30.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.30.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.30.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.30.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.30.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.30.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.30.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.30.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.30.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.30.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.30.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.30.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.30.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.31.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.31.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.31.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.31.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.31.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.31.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.31.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.31.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.31.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.31.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.31.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.31.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.31.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.31.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.31.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.31.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.31.mlp.gate.weight	F16	256,2048
+model.language_model.layers.31.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.31.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.31.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.31.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.31.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.31.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.31.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.31.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.31.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.31.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.31.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.31.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.31.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.31.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.31.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.31.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.31.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.31.self_attn.indexer.index_qk_proj.mul1	I32	
+model.language_model.layers.31.self_attn.indexer.index_qk_proj.suh	F16	2048
+model.language_model.layers.31.self_attn.indexer.index_qk_proj.svh	F16	640
+model.language_model.layers.31.self_attn.indexer.index_qk_proj.trellis	I16	128,40,128
+model.language_model.layers.31.self_attn.indexer.k_layernorm.weight	BF16	128
+model.language_model.layers.31.self_attn.indexer.q_layernorm.weight	BF16	128
+model.language_model.layers.31.self_attn.k_norm.weight	BF16	256
+model.language_model.layers.31.self_attn.k_proj.mul1	I32	
+model.language_model.layers.31.self_attn.k_proj.suh	F16	2048
+model.language_model.layers.31.self_attn.k_proj.svh	F16	512
+model.language_model.layers.31.self_attn.k_proj.trellis	I16	128,32,128
+model.language_model.layers.31.self_attn.o_proj.mul1	I32	
+model.language_model.layers.31.self_attn.o_proj.suh	F16	4096
+model.language_model.layers.31.self_attn.o_proj.svh	F16	2048
+model.language_model.layers.31.self_attn.o_proj.trellis	I16	256,128,128
+model.language_model.layers.31.self_attn.q_norm.weight	BF16	256
+model.language_model.layers.31.self_attn.q_proj.mul1	I32	
+model.language_model.layers.31.self_attn.q_proj.suh	F16	2048
+model.language_model.layers.31.self_attn.q_proj.svh	F16	8192
+model.language_model.layers.31.self_attn.q_proj.trellis	I16	128,512,128
+model.language_model.layers.31.self_attn.v_proj.mul1	I32	
+model.language_model.layers.31.self_attn.v_proj.suh	F16	2048
+model.language_model.layers.31.self_attn.v_proj.svh	F16	512
+model.language_model.layers.31.self_attn.v_proj.trellis	I16	128,32,128
+model.language_model.layers.32.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.32.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.32.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.32.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.32.linear_attn.A_log	BF16	32
+model.language_model.layers.32.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.32.linear_attn.dt_bias	BF16	32
+model.language_model.layers.32.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.32.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.32.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.32.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.32.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.32.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.32.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.32.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.32.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.32.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.32.linear_attn.norm.weight	BF16	128
+model.language_model.layers.32.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.32.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.32.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.32.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.32.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.32.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.32.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.32.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.32.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.32.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.32.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.32.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.32.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.32.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.32.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.32.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.32.mlp.gate.weight	F16	256,2048
+model.language_model.layers.32.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.32.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.32.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.32.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.32.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.32.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.32.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.32.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.32.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.32.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.32.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.32.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.32.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.32.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.32.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.32.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.32.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.33.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.33.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.33.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.33.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.33.linear_attn.A_log	BF16	32
+model.language_model.layers.33.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.33.linear_attn.dt_bias	BF16	32
+model.language_model.layers.33.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.33.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.33.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.33.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.33.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.33.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.33.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.33.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.33.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.33.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.33.linear_attn.norm.weight	BF16	128
+model.language_model.layers.33.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.33.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.33.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.33.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.33.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.33.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.33.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.33.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.33.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.33.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.33.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.33.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.33.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.33.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.33.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.33.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.33.mlp.gate.weight	F16	256,2048
+model.language_model.layers.33.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.33.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.33.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.33.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.33.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.33.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.33.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.33.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.33.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.33.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.33.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.33.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.33.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.33.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.33.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.33.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.33.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.34.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.34.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.34.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.34.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.34.linear_attn.A_log	BF16	32
+model.language_model.layers.34.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.34.linear_attn.dt_bias	BF16	32
+model.language_model.layers.34.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.34.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.34.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.34.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.34.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.34.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.34.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.34.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.34.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.34.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.34.linear_attn.norm.weight	BF16	128
+model.language_model.layers.34.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.34.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.34.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.34.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.34.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.34.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.34.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.34.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.34.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.34.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.34.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.34.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.34.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.34.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.34.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.34.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.34.mlp.gate.weight	F16	256,2048
+model.language_model.layers.34.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.34.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.34.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.34.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.34.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.34.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.34.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.34.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.34.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.34.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.34.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.34.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.34.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.34.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.34.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.34.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.34.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.35.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.35.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.35.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.35.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.35.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.35.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.35.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.35.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.35.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.35.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.35.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.35.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.35.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.35.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.35.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.35.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.35.mlp.gate.weight	F16	256,2048
+model.language_model.layers.35.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.35.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.35.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.35.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.35.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.35.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.35.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.35.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.35.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.35.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.35.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.35.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.35.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.35.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.35.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.35.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.35.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.35.self_attn.indexer.index_qk_proj.mul1	I32	
+model.language_model.layers.35.self_attn.indexer.index_qk_proj.suh	F16	2048
+model.language_model.layers.35.self_attn.indexer.index_qk_proj.svh	F16	640
+model.language_model.layers.35.self_attn.indexer.index_qk_proj.trellis	I16	128,40,128
+model.language_model.layers.35.self_attn.indexer.k_layernorm.weight	BF16	128
+model.language_model.layers.35.self_attn.indexer.q_layernorm.weight	BF16	128
+model.language_model.layers.35.self_attn.k_norm.weight	BF16	256
+model.language_model.layers.35.self_attn.k_proj.mul1	I32	
+model.language_model.layers.35.self_attn.k_proj.suh	F16	2048
+model.language_model.layers.35.self_attn.k_proj.svh	F16	512
+model.language_model.layers.35.self_attn.k_proj.trellis	I16	128,32,128
+model.language_model.layers.35.self_attn.o_proj.mul1	I32	
+model.language_model.layers.35.self_attn.o_proj.suh	F16	4096
+model.language_model.layers.35.self_attn.o_proj.svh	F16	2048
+model.language_model.layers.35.self_attn.o_proj.trellis	I16	256,128,128
+model.language_model.layers.35.self_attn.q_norm.weight	BF16	256
+model.language_model.layers.35.self_attn.q_proj.mul1	I32	
+model.language_model.layers.35.self_attn.q_proj.suh	F16	2048
+model.language_model.layers.35.self_attn.q_proj.svh	F16	8192
+model.language_model.layers.35.self_attn.q_proj.trellis	I16	128,512,128
+model.language_model.layers.35.self_attn.v_proj.mul1	I32	
+model.language_model.layers.35.self_attn.v_proj.suh	F16	2048
+model.language_model.layers.35.self_attn.v_proj.svh	F16	512
+model.language_model.layers.35.self_attn.v_proj.trellis	I16	128,32,128
+model.language_model.layers.36.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.36.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.36.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.36.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.36.linear_attn.A_log	BF16	32
+model.language_model.layers.36.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.36.linear_attn.dt_bias	BF16	32
+model.language_model.layers.36.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.36.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.36.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.36.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.36.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.36.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.36.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.36.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.36.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.36.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.36.linear_attn.norm.weight	BF16	128
+model.language_model.layers.36.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.36.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.36.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.36.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.36.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.36.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.36.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.36.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.36.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.36.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.36.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.36.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.36.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.36.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.36.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.36.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.36.mlp.gate.weight	F16	256,2048
+model.language_model.layers.36.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.36.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.36.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.36.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.36.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.36.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.36.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.36.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.36.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.36.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.36.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.36.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.36.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.36.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.36.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.36.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.36.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.37.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.37.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.37.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.37.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.37.linear_attn.A_log	BF16	32
+model.language_model.layers.37.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.37.linear_attn.dt_bias	BF16	32
+model.language_model.layers.37.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.37.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.37.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.37.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.37.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.37.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.37.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.37.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.37.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.37.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.37.linear_attn.norm.weight	BF16	128
+model.language_model.layers.37.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.37.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.37.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.37.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.37.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.37.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.37.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.37.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.37.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.37.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.37.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.37.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.37.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.37.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.37.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.37.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.37.mlp.gate.weight	F16	256,2048
+model.language_model.layers.37.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.37.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.37.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.37.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.37.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.37.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.37.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.37.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.37.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.37.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.37.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.37.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.37.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.37.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.37.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.37.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.37.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.38.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.38.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.38.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.38.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.38.linear_attn.A_log	BF16	32
+model.language_model.layers.38.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.38.linear_attn.dt_bias	BF16	32
+model.language_model.layers.38.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.38.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.38.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.38.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.38.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.38.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.38.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.38.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.38.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.38.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.38.linear_attn.norm.weight	BF16	128
+model.language_model.layers.38.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.38.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.38.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.38.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.38.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.38.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.38.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.38.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.38.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.38.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.38.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.38.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.38.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.38.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.38.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.38.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.38.mlp.gate.weight	F16	256,2048
+model.language_model.layers.38.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.38.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.38.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.38.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.38.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.38.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.38.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.38.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.38.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.38.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.38.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.38.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.38.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.38.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.38.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.38.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.38.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.39.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.39.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.39.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.39.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.39.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.39.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.39.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.39.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.39.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.39.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.39.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.39.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.39.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.39.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.39.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.39.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.39.mlp.gate.weight	F16	256,2048
+model.language_model.layers.39.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.39.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.39.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.39.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.39.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.39.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.39.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.39.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.39.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.39.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.39.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.39.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.39.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.39.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.39.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.39.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.39.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.39.self_attn.indexer.index_qk_proj.mul1	I32	
+model.language_model.layers.39.self_attn.indexer.index_qk_proj.suh	F16	2048
+model.language_model.layers.39.self_attn.indexer.index_qk_proj.svh	F16	640
+model.language_model.layers.39.self_attn.indexer.index_qk_proj.trellis	I16	128,40,128
+model.language_model.layers.39.self_attn.indexer.k_layernorm.weight	BF16	128
+model.language_model.layers.39.self_attn.indexer.q_layernorm.weight	BF16	128
+model.language_model.layers.39.self_attn.k_norm.weight	BF16	256
+model.language_model.layers.39.self_attn.k_proj.mul1	I32	
+model.language_model.layers.39.self_attn.k_proj.suh	F16	2048
+model.language_model.layers.39.self_attn.k_proj.svh	F16	512
+model.language_model.layers.39.self_attn.k_proj.trellis	I16	128,32,128
+model.language_model.layers.39.self_attn.o_proj.mul1	I32	
+model.language_model.layers.39.self_attn.o_proj.suh	F16	4096
+model.language_model.layers.39.self_attn.o_proj.svh	F16	2048
+model.language_model.layers.39.self_attn.o_proj.trellis	I16	256,128,128
+model.language_model.layers.39.self_attn.q_norm.weight	BF16	256
+model.language_model.layers.39.self_attn.q_proj.mul1	I32	
+model.language_model.layers.39.self_attn.q_proj.suh	F16	2048
+model.language_model.layers.39.self_attn.q_proj.svh	F16	8192
+model.language_model.layers.39.self_attn.q_proj.trellis	I16	128,512,128
+model.language_model.layers.39.self_attn.v_proj.mul1	I32	
+model.language_model.layers.39.self_attn.v_proj.suh	F16	2048
+model.language_model.layers.39.self_attn.v_proj.svh	F16	512
+model.language_model.layers.39.self_attn.v_proj.trellis	I16	128,32,128
+model.language_model.layers.4.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.4.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.4.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.4.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.4.linear_attn.A_log	BF16	32
+model.language_model.layers.4.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.4.linear_attn.dt_bias	BF16	32
+model.language_model.layers.4.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.4.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.4.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.4.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.4.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.4.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.4.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.4.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.4.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.4.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.4.linear_attn.norm.weight	BF16	128
+model.language_model.layers.4.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.4.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.4.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.4.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.4.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.4.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.4.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.4.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.4.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.4.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.4.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.4.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.4.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.4.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.4.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.4.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.4.mlp.gate.weight	F16	256,2048
+model.language_model.layers.4.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.4.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.4.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.4.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.4.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.4.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.4.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.4.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.4.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.4.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.4.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.4.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.4.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.4.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.4.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.4.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.4.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.5.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.5.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.5.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.5.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.5.linear_attn.A_log	BF16	32
+model.language_model.layers.5.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.5.linear_attn.dt_bias	BF16	32
+model.language_model.layers.5.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.5.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.5.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.5.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.5.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.5.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.5.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.5.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.5.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.5.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.5.linear_attn.norm.weight	BF16	128
+model.language_model.layers.5.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.5.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.5.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.5.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.5.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.5.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.5.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.5.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.5.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.5.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.5.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.5.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.5.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.5.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.5.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.5.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.5.mlp.gate.weight	F16	256,2048
+model.language_model.layers.5.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.5.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.5.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.5.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.5.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.5.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.5.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.5.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.5.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.5.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.5.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.5.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.5.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.5.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.5.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.5.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.5.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.6.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.6.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.6.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.6.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.6.linear_attn.A_log	BF16	32
+model.language_model.layers.6.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.6.linear_attn.dt_bias	BF16	32
+model.language_model.layers.6.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.6.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.6.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.6.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.6.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.6.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.6.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.6.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.6.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.6.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.6.linear_attn.norm.weight	BF16	128
+model.language_model.layers.6.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.6.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.6.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.6.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.6.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.6.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.6.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.6.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.6.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.6.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.6.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.6.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.6.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.6.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.6.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.6.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.6.mlp.gate.weight	F16	256,2048
+model.language_model.layers.6.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.6.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.6.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.6.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.6.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.6.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.6.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.6.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.6.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.6.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.6.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.6.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.6.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.6.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.6.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.6.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.6.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.7.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.7.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.7.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.7.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.7.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.7.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.7.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.7.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.7.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.7.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.7.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.7.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.7.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.7.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.7.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.7.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.7.mlp.gate.weight	F16	256,2048
+model.language_model.layers.7.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.7.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.7.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.7.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.7.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.7.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.7.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.7.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.7.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.7.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.7.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.7.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.7.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.7.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.7.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.7.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.7.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.7.self_attn.indexer.index_qk_proj.mul1	I32	
+model.language_model.layers.7.self_attn.indexer.index_qk_proj.suh	F16	2048
+model.language_model.layers.7.self_attn.indexer.index_qk_proj.svh	F16	640
+model.language_model.layers.7.self_attn.indexer.index_qk_proj.trellis	I16	128,40,128
+model.language_model.layers.7.self_attn.indexer.k_layernorm.weight	BF16	128
+model.language_model.layers.7.self_attn.indexer.q_layernorm.weight	BF16	128
+model.language_model.layers.7.self_attn.k_norm.weight	BF16	256
+model.language_model.layers.7.self_attn.k_proj.mul1	I32	
+model.language_model.layers.7.self_attn.k_proj.suh	F16	2048
+model.language_model.layers.7.self_attn.k_proj.svh	F16	512
+model.language_model.layers.7.self_attn.k_proj.trellis	I16	128,32,128
+model.language_model.layers.7.self_attn.o_proj.mul1	I32	
+model.language_model.layers.7.self_attn.o_proj.suh	F16	4096
+model.language_model.layers.7.self_attn.o_proj.svh	F16	2048
+model.language_model.layers.7.self_attn.o_proj.trellis	I16	256,128,128
+model.language_model.layers.7.self_attn.q_norm.weight	BF16	256
+model.language_model.layers.7.self_attn.q_proj.mul1	I32	
+model.language_model.layers.7.self_attn.q_proj.suh	F16	2048
+model.language_model.layers.7.self_attn.q_proj.svh	F16	8192
+model.language_model.layers.7.self_attn.q_proj.trellis	I16	128,512,128
+model.language_model.layers.7.self_attn.v_proj.mul1	I32	
+model.language_model.layers.7.self_attn.v_proj.suh	F16	2048
+model.language_model.layers.7.self_attn.v_proj.svh	F16	512
+model.language_model.layers.7.self_attn.v_proj.trellis	I16	128,32,128
+model.language_model.layers.8.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.8.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.8.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.8.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.8.linear_attn.A_log	BF16	32
+model.language_model.layers.8.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.8.linear_attn.dt_bias	BF16	32
+model.language_model.layers.8.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.8.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.8.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.8.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.8.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.8.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.8.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.8.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.8.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.8.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.8.linear_attn.norm.weight	BF16	128
+model.language_model.layers.8.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.8.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.8.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.8.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.8.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.8.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.8.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.8.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.8.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.8.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.8.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.8.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.8.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.8.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.8.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.8.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.8.mlp.gate.weight	F16	256,2048
+model.language_model.layers.8.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.8.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.8.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.8.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.8.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.8.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.8.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.8.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.8.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.8.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.8.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.8.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.8.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.8.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.8.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.8.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.8.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.9.attn_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.9.attn_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.9.attn_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.9.attn_hyper_connection.input_mix_weight_up.weight	F16	8192,256
+model.language_model.layers.9.linear_attn.A_log	BF16	32
+model.language_model.layers.9.linear_attn.conv1d.weight	BF16	8192,1,4
+model.language_model.layers.9.linear_attn.dt_bias	BF16	32
+model.language_model.layers.9.linear_attn.in_proj_a.weight	F16	32,2048
+model.language_model.layers.9.linear_attn.in_proj_b.weight	F16	32,2048
+model.language_model.layers.9.linear_attn.in_proj_qkv.mul1	I32	
+model.language_model.layers.9.linear_attn.in_proj_qkv.suh	F16	2048
+model.language_model.layers.9.linear_attn.in_proj_qkv.svh	F16	8192
+model.language_model.layers.9.linear_attn.in_proj_qkv.trellis	I16	128,512,128
+model.language_model.layers.9.linear_attn.in_proj_z.mul1	I32	
+model.language_model.layers.9.linear_attn.in_proj_z.suh	F16	2048
+model.language_model.layers.9.linear_attn.in_proj_z.svh	F16	4096
+model.language_model.layers.9.linear_attn.in_proj_z.trellis	I16	128,256,128
+model.language_model.layers.9.linear_attn.norm.weight	BF16	128
+model.language_model.layers.9.linear_attn.out_proj.mul1	I32	
+model.language_model.layers.9.linear_attn.out_proj.suh	F16	4096
+model.language_model.layers.9.linear_attn.out_proj.svh	F16	2048
+model.language_model.layers.9.linear_attn.out_proj.trellis	I16	256,128,128
+model.language_model.layers.9.mlp.experts.*.down_proj.mul1	I32	
+model.language_model.layers.9.mlp.experts.*.down_proj.suh	F16	512
+model.language_model.layers.9.mlp.experts.*.down_proj.svh	F16	2048
+model.language_model.layers.9.mlp.experts.*.down_proj.trellis	I16	32,128,64
+model.language_model.layers.9.mlp.experts.*.gate_proj.mul1	I32	
+model.language_model.layers.9.mlp.experts.*.gate_proj.suh	F16	2048
+model.language_model.layers.9.mlp.experts.*.gate_proj.svh	F16	512
+model.language_model.layers.9.mlp.experts.*.gate_proj.trellis	I16	128,32,64
+model.language_model.layers.9.mlp.experts.*.up_proj.mul1	I32	
+model.language_model.layers.9.mlp.experts.*.up_proj.suh	F16	2048
+model.language_model.layers.9.mlp.experts.*.up_proj.svh	F16	512
+model.language_model.layers.9.mlp.experts.*.up_proj.trellis	I16	128,32,64
+model.language_model.layers.9.mlp.gate.weight	F16	256,2048
+model.language_model.layers.9.mlp.shared_expert.down_proj.mul1	I32	
+model.language_model.layers.9.mlp.shared_expert.down_proj.suh	F16	512
+model.language_model.layers.9.mlp.shared_expert.down_proj.svh	F16	2048
+model.language_model.layers.9.mlp.shared_expert.down_proj.trellis	I16	32,128,128
+model.language_model.layers.9.mlp.shared_expert.gate_proj.mul1	I32	
+model.language_model.layers.9.mlp.shared_expert.gate_proj.suh	F16	2048
+model.language_model.layers.9.mlp.shared_expert.gate_proj.svh	F16	512
+model.language_model.layers.9.mlp.shared_expert.gate_proj.trellis	I16	128,32,128
+model.language_model.layers.9.mlp.shared_expert.up_proj.mul1	I32	
+model.language_model.layers.9.mlp.shared_expert.up_proj.suh	F16	2048
+model.language_model.layers.9.mlp.shared_expert.up_proj.svh	F16	512
+model.language_model.layers.9.mlp.shared_expert.up_proj.trellis	I16	128,32,128
+model.language_model.layers.9.mlp.shared_expert_gate.weight	F16	1,2048
+model.language_model.layers.9.mlp_hyper_connection.block_inject_weight.weight	F16	4,8192
+model.language_model.layers.9.mlp_hyper_connection.hc_norm.weight	F16	8192
+model.language_model.layers.9.mlp_hyper_connection.input_mix_weight_down.weight	F16	256,8192
+model.language_model.layers.9.mlp_hyper_connection.input_mix_weight_up.weight	F16	8192,256

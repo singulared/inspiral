@@ -81,13 +81,14 @@ pub enum LoaderError {
         /// The length of the data in the file.
         file: u64,
     },
-    /// Two shards have a tensor with the same name.
+    /// Two files have a tensor with the same name.
     Duplicate {
         /// The name of the tensor.
         name: String,
-        /// The shard that comes first in the order of the shards' names.
+        /// The file that comes first: the shards are in the order of their names, and the files that the index does not
+        /// name ([`Checkpoint::open_files`](crate::Checkpoint::open_files)) are after them, in the order given.
         first: PathBuf,
-        /// The other shard.
+        /// The other file.
         second: PathBuf,
     },
     /// The index names a tensor in a shard that does not have it.

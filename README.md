@@ -12,9 +12,9 @@ random model. The tokenizer gives the ids of the model's reference tokenizer on 
 reads the headers and tensors of safetensors checkpoints. The reference reads a model in the published layout from
 its directory, one layer at a time, and gives the logits of the chosen tokens; on a small random model in that
 layout, they differ from those of transformers by at most 1e-5 of the largest logit. It has not run the published
-model yet. The EXL3 decoder, for the codebook `mul1`, agrees with two decoders in PyTorch on tensors of random bits;
-the reference does not read EXL3 files yet. The GPU kernels of the runtime are here (`kernels-rs`); the runtime
-itself follows (see the plan).
+model yet. The EXL3 decoder, for the codebook `mul1`, agrees with two decoders in PyTorch on tensors of random bits.
+The reference also reads the model from an EXL3 pack of ExLlamaV3; on a small pack of random bits, the same bound
+holds. The GPU kernels of the runtime are here (`kernels-rs`); the runtime itself follows (see the plan).
 
 ## Plan
 
@@ -57,8 +57,8 @@ cargo test --workspace
 
 The tests read files from `crates/*/tests/fixtures` and `crates/*/tests/data`, so they need no Python. The fixtures
 come from Hugging Face transformers, at the version that `oracle/uv.lock` pins. Those of `crates/exl3` come from
-decoders of ExLlamaV3 and [Kyojin](https://github.com/Yamz-Labs/kyojin). The data come from the repository of the
-model. To write them again, with [uv](https://docs.astral.sh/uv/):
+decoders of ExLlamaV3 and [Kyojin](https://github.com/Yamz-Labs/kyojin). The data come from the repositories of
+the model and of a published EXL3 pack. To write them again, with [uv](https://docs.astral.sh/uv/):
 
 ```sh
 cd oracle
@@ -72,15 +72,16 @@ uv run --locked sharded.py
 uv run --locked tokenizer.py
 uv run --locked checkpoint.py
 uv run --locked exl3.py
+uv run --locked pack.py
 ```
 
 On another CPU, the last bits of the results can differ from the committed files. `sharded.py` writes a small
 model in the layout of the published checkpoint, in three shards, and reads it back with transformers to check the
-layout. `tokenizer.py` downloads the
-tokenizer of Qwen4-35B-A3B from Hugging Face at a fixed revision, and runs its Python code (`trust_remote_code`)
-as the reference. `checkpoint.py` reads the configuration of the published checkpoint and the headers of its files
-at the same revision, without the weights. `exl3.py` downloads two Python files, from ExLlamaV3 and Kyojin, at fixed
-commits, checks their hashes and runs them.
+layout. `tokenizer.py` downloads the tokenizer of Qwen4-35B-A3B from Hugging Face at a fixed revision, and runs its
+Python code (`trust_remote_code`) as the reference. `checkpoint.py` reads the configuration of the published
+checkpoint and the headers of its files at the same revision, without the weights. It also reads the headers of a
+published EXL3 pack. `exl3.py` and `pack.py` download two Python files, from ExLlamaV3 and Kyojin, at fixed commits,
+check their hashes and run them.
 
 ### The GPU kernels
 

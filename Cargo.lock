@@ -122,6 +122,7 @@ dependencies = [
 name = "inspiral-loader"
 version = "0.0.0"
 dependencies = [
+ "half",
  "io-uring",
  "libc",
  "safetensors",
@@ -133,6 +134,8 @@ dependencies = [
 name = "inspiral-qwen4"
 version = "0.0.0"
 dependencies = [
+ "half",
+ "inspiral-exl3",
  "inspiral-loader",
  "ndarray",
  "safetensors",

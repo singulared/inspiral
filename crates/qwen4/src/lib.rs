@@ -5,15 +5,16 @@
 //! Each component is checked against the outputs of Hugging Face transformers on small random configurations. The
 //! MTP layer is left out: transformers does not run it, so nothing could check it.
 //!
-//! The reference is the ground truth for the GPU kernels and the calibration front end of the EXL3 converter. Its
-//! code favours clarity. Its matrix products go through `ndarray`, so that they can be made fast enough for a
-//! forward pass over a real model; its speed at real sizes is not measured yet.
+//! The reference is the ground truth for the GPU kernels. Its code favours clarity. Its matrix products go through
+//! `ndarray`, so that they can be made fast enough for a forward pass over a real model; its speed at real sizes is
+//! not measured yet.
 //!
 //! Components so far: [`gated_delta_net`], [`gated_residual`], [`moe`], [`ngram_embedding`] and
 //! [`sparse_attention`] with its [`rope`]. [`model`] joins them into the whole model, without the MTP layer, and runs
 //! it with every part in memory or one layer at a time. [`config`] reads the published model's configuration, and
 //! [`checkpoint`] checks the tensors of a checkpoint against it and gives its layers one at a time. [`rows`] is for
-//! the matrices of which a pass reads only some rows.
+//! the matrices of which a pass reads only some rows. A checkpoint is in the layout of the published one, or it is a
+//! pack of ExLlamaV3 in the EXL3 format.
 
 #![forbid(unsafe_code)]
 
@@ -28,4 +29,5 @@ pub mod rope;
 pub mod rows;
 pub mod sparse_attention;
 
+mod quantized;
 mod shape;
