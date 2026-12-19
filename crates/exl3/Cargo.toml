@@ -1,0 +1,19 @@
+[package]
+name = "inspiral-exl3"
+version = "0.0.0"
+description = "Decodes EXL3 tensors with the codebook mul1 for inspiral: linear layers, embeddings and n-gram tables"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+half.workspace = true
+ndarray.workspace = true
+
+[dev-dependencies]
+safetensors.workspace = true

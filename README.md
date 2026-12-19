@@ -11,8 +11,10 @@ gated residual, the n-gram embedding and the mixture-of-experts block. Together 
 random model. The tokenizer gives the ids of the model's reference tokenizer on every text tested. The loader
 reads the headers and tensors of safetensors checkpoints. The reference reads a model in the published layout from
 its directory, one layer at a time, and gives the logits of the chosen tokens; on a small random model in that
-layout, they differ from those of transformers by at most 1e-5 of the largest logit. It has not run the published model yet. The GPU kernels of the
-runtime are here (`kernels-rs`); the runtime itself follows (see the plan).
+layout, they differ from those of transformers by at most 1e-5 of the largest logit. It has not run the published
+model yet. The EXL3 decoder, for the codebook `mul1`, agrees with two decoders in PyTorch on tensors of random bits;
+the reference does not read EXL3 files yet. The GPU kernels of the runtime are here (`kernels-rs`); the runtime
+itself follows (see the plan).
 
 ## Plan
 
@@ -26,7 +28,8 @@ The first model is **Qwen4-35B-A3B**. The work is done in this order:
 2. The tokenizer.
 3. A safetensors loader, and later a GGUF loader.
 4. GPU kernels for the parts that are new in Qwen4, each with a standalone test against the CPU reference.
-5. An EXL3 converter in Rust, with the CPU reference as its calibration front end.
+5. A reader for EXL3, the quantized format of [ExLlamaV3](https://github.com/turboderp-org/exllamav3), so that the
+   reference and then the runtime can run the packs that are published in it. A converter in Rust may follow.
 
 The GPU runtime (the HIP executor, memory management, the recorder and the kernels it serves) was developed
 separately, for GLM-5.3-Flash. Its kernels are in `kernels-rs`; the runtime crate moves into this repository when its
@@ -34,14 +37,15 @@ current refactoring is complete. Qwen4's Gated DeltaNet and MoE on the GPU wait 
 
 ## Layout
 
-| Path               | Contents                                                                        |
-| ------------------ | ------------------------------------------------------------------------------- |
-| `crates/loader`    | `inspiral-loader`: reads safetensors checkpoints (headers, tensors and rows)    |
-| `crates/qwen4`     | `inspiral-qwen4`: the CPU reference for Qwen4                                   |
-| `crates/tokenizer` | `inspiral-tokenizer`: the tokenizer of Qwen4                                    |
-| `kernels-rs/gpu`   | `inspiral-kernels`: the runtime's GPU kernels for gfx1151, in Rust              |
-| `kernels-rs/abi`   | `inspiral-kernel-abi`: the launch geometry that the kernels and launchers share |
-| `oracle`           | Python scripts that write the test fixtures                                     |
+| Path               | Contents                                                                          |
+| ------------------ | --------------------------------------------------------------------------------- |
+| `crates/exl3`      | `inspiral-exl3`: decodes EXL3 tensors with the codebook `mul1`                    |
+| `crates/loader`    | `inspiral-loader`: reads safetensors checkpoints (headers, tensors and rows)      |
+| `crates/qwen4`     | `inspiral-qwen4`: the CPU reference for Qwen4                                     |
+| `crates/tokenizer` | `inspiral-tokenizer`: the tokenizer of Qwen4                                      |
+| `kernels-rs/gpu`   | `inspiral-kernels`: the runtime's GPU kernels for gfx1151, in Rust                |
+| `kernels-rs/abi`   | `inspiral-kernel-abi`: the launch geometry that the kernels and launchers share   |
+| `oracle`           | Python scripts that write the test fixtures                                       |
 
 ## Building
 
@@ -52,8 +56,9 @@ cargo test --workspace
 ```
 
 The tests read files from `crates/*/tests/fixtures` and `crates/*/tests/data`, so they need no Python. The fixtures
-come from Hugging Face transformers, at the version that `oracle/uv.lock` pins, and the data from the repository of
-the model. To write them again, with [uv](https://docs.astral.sh/uv/):
+come from Hugging Face transformers, at the version that `oracle/uv.lock` pins. Those of `crates/exl3` come from
+decoders of ExLlamaV3 and [Kyojin](https://github.com/Yamz-Labs/kyojin). The data come from the repository of the
+model. To write them again, with [uv](https://docs.astral.sh/uv/):
 
 ```sh
 cd oracle
@@ -66,6 +71,7 @@ uv run --locked model.py
 uv run --locked sharded.py
 uv run --locked tokenizer.py
 uv run --locked checkpoint.py
+uv run --locked exl3.py
 ```
 
 On another CPU, the last bits of the results can differ from the committed files. `sharded.py` writes a small
@@ -73,7 +79,8 @@ model in the layout of the published checkpoint, in three shards, and reads it b
 layout. `tokenizer.py` downloads the
 tokenizer of Qwen4-35B-A3B from Hugging Face at a fixed revision, and runs its Python code (`trust_remote_code`)
 as the reference. `checkpoint.py` reads the configuration of the published checkpoint and the headers of its files
-at the same revision, without the weights.
+at the same revision, without the weights. `exl3.py` downloads two Python files, from ExLlamaV3 and Kyojin, at fixed
+commits, checks their hashes and runs them.
 
 ### The GPU kernels
 
@@ -109,3 +116,5 @@ Version 2.0, as its own licence file there states.
 
 Parts of `kernels-rs` are derived from ggml, Piotr Wilkin's fork of llama.cpp, ExLlamaV3 and Kyojin, all under the
 MIT license. `kernels-rs/ORIGINS.md` lists them file by file, and `kernels-rs/licenses` holds their notices.
+`crates/exl3` follows the source of ExLlamaV3, and `crates/exl3/licenses` holds its notice. The derived parts also
+remain under the MIT license, so a copy of them must keep the notices.
