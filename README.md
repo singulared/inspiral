@@ -48,6 +48,7 @@ current refactoring is complete. Qwen4's Gated DeltaNet and MoE on the GPU wait 
 | `crates/exl3`      | `inspiral-exl3`: decodes EXL3 tensors with the codebook `mul1`                    |
 | `crates/loader`    | `inspiral-loader`: reads safetensors checkpoints (headers, tensors and rows)      |
 | `crates/qwen4`     | `inspiral-qwen4`: the CPU reference for Qwen4                                     |
+| `crates/replay`    | `inspiral-replay`: runs token sequences with experts of two precisions            |
 | `crates/tokenizer` | `inspiral-tokenizer`: the tokenizer of Qwen4                                      |
 | `kernels-rs/gpu`   | `inspiral-kernels`: the runtime's GPU kernels for gfx1151, in Rust                |
 | `kernels-rs/abi`   | `inspiral-kernel-abi`: the launch geometry that the kernels and launchers share   |

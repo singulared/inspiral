@@ -144,6 +144,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "inspiral-replay"
+version = "0.0.0"
+dependencies = [
+ "inspiral-qwen4",
+ "ndarray",
+ "safetensors",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "inspiral-tokenizer"
 version = "0.0.0"
 dependencies = [

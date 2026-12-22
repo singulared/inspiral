@@ -24,6 +24,7 @@ fancy-regex = "0.21"
 half = "2"
 inspiral-exl3 = { path = "crates/exl3" }
 inspiral-loader = { path = "crates/loader" }
+inspiral-qwen4 = { path = "crates/qwen4" }
 io-uring = "0.7.17"
 libc = "0.2"
 ndarray = "0.17"
