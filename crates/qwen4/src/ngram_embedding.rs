@@ -52,8 +52,9 @@
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
-use ndarray::{Array1, Array2, ArrayView2, Zip};
+use ndarray::{Array1, Array2, ArrayView2, Axis, Zip};
 
+use crate::parallel::{ROWS, in_parallel, product};
 use crate::rows::Rows;
 
 /// The reason why [`NgramHash::new`] or [`NgramEmbedding::new`] refused its arguments.
@@ -387,55 +388,70 @@ impl<T: Rows> NgramEmbedding<T> {
         assert_eq!(stream.nrows(), tokens.len(), "the tokens of `stream` and of `tokens`");
 
         let embedding = self.hash.embed(tokens)?;
-        // In standard layout, as in `Mixer::normalised`, so that the rounding does not depend on the layout of
-        // `stream`.
-        let queries = self.normalised(stream.as_standard_layout().into_owned(), &weights.query_norm);
-        let keys = self.normalised(embedding.dot(&weights.key.t()), &weights.key_norm);
-        let values = embedding.dot(&weights.value.t());
-
-        // Steps 2 and 3: `x` holds the token's value in each branch, multiplied by the gate of the branch.
-        let mut x = Array2::<f32>::zeros(stream.raw_dim());
-        let products = Zip::from(&queries).and(&keys).map_collect(|&query, &key| query * key);
-        for ((mut x, products), value) in x.rows_mut().into_iter().zip(products.rows()).zip(values.rows()) {
-            let branches = x
-                .exact_chunks_mut(hidden)
-                .into_iter()
-                .zip(products.exact_chunks(hidden));
-            for (mut branch, products) in branches {
-                let d = products.sum() / (hidden as f32).sqrt();
-                let gate = sigmoid(d.signum() * d.abs().sqrt());
-                branch.assign(&(&value * gate));
+        // Steps 1 to 3: `x` holds the token's value in each branch, multiplied by the gate of the branch. Then the
+        // normalisation of step 4.
+        let keys = product(embedding.view(), weights.key.view());
+        let values = product(embedding.view(), weights.value.view());
+        let mut x = Array2::<f32>::zeros(stream.dim());
+        let mut n = Array2::<f32>::zeros(stream.dim());
+        let blocks = stream
+            .axis_chunks_iter(Axis(0), ROWS)
+            .zip(keys.axis_chunks_iter(Axis(0), ROWS))
+            .zip(values.axis_chunks_iter(Axis(0), ROWS))
+            .zip(x.axis_chunks_iter_mut(Axis(0), ROWS))
+            .zip(n.axis_chunks_iter_mut(Axis(0), ROWS));
+        let norm_eps = self.config.norm_eps;
+        let normalised = |values, weight| normalised(values, weight, hidden, norm_eps);
+        in_parallel(blocks.collect(), |((((stream, keys), values), mut x), mut n)| {
+            // In standard layout, as in `Mixer::normalised`, so that the rounding does not depend on the layout of
+            // `stream`.
+            let queries = normalised(stream.as_standard_layout().into_owned(), &weights.query_norm);
+            let keys = normalised(keys.to_owned(), &weights.key_norm);
+            let products = Zip::from(&queries).and(&keys).map_collect(|&query, &key| query * key);
+            for ((mut x, products), value) in x.rows_mut().into_iter().zip(products.rows()).zip(values.rows()) {
+                let branches = x
+                    .exact_chunks_mut(hidden)
+                    .into_iter()
+                    .zip(products.exact_chunks(hidden));
+                for (mut branch, products) in branches {
+                    let d = products.sum() / (hidden as f32).sqrt();
+                    let gate = sigmoid(d.signum() * d.abs().sqrt());
+                    branch.assign(&(&value * gate));
+                }
             }
-        }
+            n.assign(&normalised(x.to_owned(), &weights.conv_norm));
+        });
 
-        // Steps 4 and 5.
-        let n = self.normalised(x.clone(), &weights.conv_norm);
+        // The rest of step 4, and step 5.
         let kernel = weights.conv.ncols();
         let step = self.hash.ngram_size();
         let mut output = x;
-        for (token, mut output) in output.rows_mut().into_iter().enumerate() {
-            let mut c = Array1::<f32>::zeros(n.ncols());
-            for j in (0..kernel).take_while(|j| j * step <= token) {
-                c += &(&weights.conv.column(kernel - 1 - j) * &n.row(token - j * step));
+        let blocks = output.axis_chunks_iter_mut(Axis(0), ROWS).enumerate().collect();
+        in_parallel(blocks, |(block, mut rows)| {
+            for (token, mut output) in (block * ROWS..).zip(rows.rows_mut()) {
+                let mut c = Array1::<f32>::zeros(n.ncols());
+                for j in (0..kernel).take_while(|j| j * step <= token) {
+                    c += &(&weights.conv.column(kernel - 1 - j) * &n.row(token - j * step));
+                }
+                output += &c.mapv(silu);
             }
-            output += &c.mapv(silu);
-        }
+        });
         Ok(output)
     }
+}
 
-    /// Each branch divided by `sqrt(mean of its squares + norm_eps)`, the whole multiplied by `1 + weight`.
-    fn normalised(&self, mut values: Array2<f32>, weight: &Array1<f32>) -> Array2<f32> {
-        let hidden = self.hidden();
-        let weight = weight + 1.0;
-        for mut token in values.rows_mut() {
-            for mut branch in token.exact_chunks_mut(hidden) {
-                let scale = 1.0 / (branch.dot(&branch) / hidden as f32 + self.config.norm_eps).sqrt();
-                branch *= scale;
-            }
-            token *= &weight;
+/// Each branch of `hidden` values divided by `sqrt(mean of its squares + norm_eps)`, the whole multiplied by
+/// `1 + weight`.
+fn normalised(mut values: Array2<f32>, weight: &Array1<f32>, hidden: usize, norm_eps: f32) -> Array2<f32> {
+    let weight = weight + 1.0;
+    for mut token in values.rows_mut() {
+        for mut branch in token.exact_chunks_mut(hidden) {
+            let scale = 1.0 / (branch.dot(&branch) / hidden as f32 + norm_eps).sqrt();
+            branch *= scale;
         }
-        values
+        token *= &weight;
     }
+    values
 }
 
 fn sigmoid(v: f32) -> f32 {
@@ -448,11 +464,12 @@ fn silu(v: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use ndarray::{Array1, Array2, ShapeBuilder, array};
+    use ndarray::{Array1, Array2, Axis, ShapeBuilder, Slice, array};
 
     use super::{
         NgramEmbedding, NgramEmbeddingConfig, NgramEmbeddingError, NgramHash, NgramHashWeights, NgramLayerWeights,
     };
+    use crate::parallel::ROWS;
 
     /// One head for 2-grams with 7 rows, then one head for 3-grams with 5 rows. Row `r` of the table holds `r`.
     fn hash_weights() -> NgramHashWeights {
@@ -584,6 +601,67 @@ mod tests {
             norm_eps: 1e-12,
         };
         NgramEmbedding::new(NgramHash::new(hash, 0).unwrap(), weights, config).unwrap()
+    }
+
+    /// A layer of 2 branches of 20 values, long enough for the layout of a branch to change the order of a sum.
+    fn wide_layer(hash: NgramHashWeights) -> NgramEmbedding {
+        let vector = |seed: usize| Array1::from_shape_fn(40, |index| value(seed)((0, index)));
+        let hash = NgramHash::new(hash, 1).unwrap();
+        let embed = hash.embed_dim();
+        let weights = NgramLayerWeights {
+            key: Array2::from_shape_fn((40, embed), value(0)),
+            value: Array2::from_shape_fn((20, embed), value(1)),
+            key_norm: vector(2),
+            query_norm: vector(3),
+            conv_norm: vector(4),
+            conv: Array2::from_shape_fn((40, 4), value(5)),
+        };
+        let config = NgramEmbeddingConfig {
+            branches: 2,
+            norm_eps: 1e-6,
+        };
+        NgramEmbedding::new(hash, weights, config).unwrap()
+    }
+
+    fn value(seed: usize) -> impl Fn((usize, usize)) -> f32 {
+        move |(row, column)| ((row * 31 + column + seed) as f32 * 0.37).sin()
+    }
+
+    #[test]
+    fn a_token_needs_only_the_few_tokens_before_it_also_across_blocks() {
+        let layer = wide_layer(hash_weights());
+        let count = 2 * ROWS + 1;
+        let stream = Array2::from_shape_fn((count, 40), value(6));
+        let tokens: Vec<i64> = (0..count as i64).map(|token| 2 + token * token % 23).collect();
+        let Ok(output) = layer.forward(stream.view(), &tokens);
+        // The convolution reads 3, 6 and 9 tokens back, and the 3-gram of the last of them 2 more.
+        for token in 11..count {
+            let first = token - 11;
+            let window = Slice::from(first..token + 1);
+            let Ok(of_window) = layer.forward(stream.slice_axis(Axis(0), window), &tokens[first..=token]);
+            assert_eq!(of_window.row(11), output.row(token), "token {token}");
+        }
+    }
+
+    #[test]
+    fn the_first_token_has_the_bits_that_it_has_alone() {
+        // `dot` gives the product with a vector of one value in another layout than the others.
+        let one_value = NgramHashWeights {
+            multipliers: array![3, 5],
+            sizes: array![101],
+            offsets: array![0],
+            table: Array2::from_shape_fn((101, 1), value(7)),
+        };
+        for hash in [hash_weights(), one_value] {
+            let layer = wide_layer(hash);
+            for token in 0..100 {
+                let stream = Array2::from_shape_fn((2, 40), value(token));
+                let tokens = [token as i64, 1];
+                let Ok(both) = layer.forward(stream.view(), &tokens);
+                let Ok(alone) = layer.forward(stream.slice_axis(Axis(0), Slice::from(..1)), &tokens[..1]);
+                assert_eq!(alone.row(0), both.row(0), "token {token}");
+            }
+        }
     }
 
     fn assert_close(found: &Array2<f32>, expected: &Array2<f32>) {

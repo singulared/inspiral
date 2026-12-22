@@ -15,11 +15,13 @@
 //! value. All arithmetic is in `f32`. The published weights are `bf16`; a `bf16` evaluation of the same weights
 //! rounds differently, and near a tie it can choose other experts.
 
+use std::cmp::Reverse;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
 use ndarray::{Array1, Array2, Array3, ArrayView2, Axis};
 
+use crate::parallel::{ROWS, in_parallel};
 use crate::shape::{Expected, fits};
 
 /// The parameters of one block. The names in the model's files are relative to the block (`…layers.N.mlp.`).
@@ -215,25 +217,36 @@ impl Moe {
         for (((token, _), &expert), &weight) in routing.indices.indexed_iter().zip(&routing.weights) {
             tokens_of[expert].push((token, weight));
         }
-        for (expert, tokens) in tokens_of.iter().enumerate() {
-            if tokens.is_empty() {
-                continue;
-            }
+        let mut results: Vec<Array2<f32>> = vec![Array2::zeros((0, self.hidden())); self.experts()];
+        let experts = results.iter_mut().zip(&tokens_of).enumerate();
+        let mut experts: Vec<_> = experts.filter(|(_, (_, tokens))| !tokens.is_empty()).collect();
+        // The experts with the most tokens first, so that no long job is left for the end.
+        experts.sort_by_key(|(_, (_, tokens))| Reverse(tokens.len()));
+        in_parallel(experts, |(expert, (result, tokens))| {
             let rows: Vec<usize> = tokens.iter().map(|&(token, _)| token).collect();
             let gate_up = x
                 .select(Axis(0), &rows)
                 .dot(&weights.gate_up.index_axis(Axis(0), expert).t());
             let (gate, up) = gate_up.view().split_at(Axis(1), intermediate);
-            let result = (gate.mapv(silu) * up).dot(&weights.down.index_axis(Axis(0), expert).t());
+            *result = (gate.mapv(silu) * up).dot(&weights.down.index_axis(Axis(0), expert).t());
+        });
+        // The sum of a token is in the order of the experts.
+        for (tokens, result) in tokens_of.iter().zip(&results) {
             for (&(token, weight), result) in tokens.iter().zip(result.outer_iter()) {
                 out.row_mut(token).scaled_add(weight, &result);
             }
         }
 
-        let shared =
-            (x.dot(&weights.shared_gate.t()).mapv(silu) * x.dot(&weights.shared_up.t())).dot(&weights.shared_down.t());
-        let scale = x.dot(&weights.shared_scale).mapv(sigmoid);
-        out + shared * scale.insert_axis(Axis(1))
+        let blocks = x
+            .axis_chunks_iter(Axis(0), ROWS)
+            .zip(out.axis_chunks_iter_mut(Axis(0), ROWS));
+        in_parallel(blocks.collect(), |(x, mut out)| {
+            let gated = x.dot(&weights.shared_gate.t()).mapv(silu) * x.dot(&weights.shared_up.t());
+            let shared = gated.dot(&weights.shared_down.t());
+            let scale = x.dot(&weights.shared_scale).mapv(sigmoid);
+            out += &(shared * scale.insert_axis(Axis(1)));
+        });
+        out
     }
 }
 
@@ -247,9 +260,10 @@ fn silu(v: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use ndarray::{Array1, Array2, Array3, array};
+    use ndarray::{Array1, Array2, Array3, Axis, Slice, array};
 
     use super::{Moe, MoeError, MoeWeights, Routing};
+    use crate::parallel::ROWS;
 
     /// Two experts, hidden size 2, intermediate size 1. The router's logits are the token's two values.
     fn weights() -> MoeWeights {
@@ -282,6 +296,34 @@ mod tests {
         let expected = 2.0 / (1.0 + (-2.0f32).exp()) * 2.0;
         assert!((y[[0, 0]] - expected).abs() < 1e-6);
         assert_eq!(y[[0, 1]], 0.0);
+    }
+
+    #[test]
+    fn a_token_in_any_block_has_the_bits_that_it_has_alone() {
+        let value = |seed: usize| move |(row, column): (usize, usize)| ((row * 31 + column + seed) as f32 * 0.37).sin();
+        let experts = |seed: usize, rows, columns| {
+            Array3::from_shape_fn((6, rows, columns), |(expert, row, column)| {
+                value(seed + 7 * expert)((row, column))
+            })
+        };
+        let weights = MoeWeights {
+            router: Array2::from_shape_fn((6, 8), value(0)),
+            gate_up: experts(1, 10, 8),
+            down: experts(2, 8, 5),
+            shared_gate: Array2::from_shape_fn((3, 8), value(3)),
+            shared_up: Array2::from_shape_fn((3, 8), value(4)),
+            shared_down: Array2::from_shape_fn((8, 3), value(5)),
+            shared_scale: Array1::from_shape_fn(8, |index| value(6)((0, index))),
+        };
+        let moe = Moe::new(weights, 3).unwrap();
+        let tokens = 2 * ROWS + 3;
+        let x = Array2::from_shape_fn((tokens, 8), value(8));
+        let output = moe.forward(x.view());
+        for token in 0..tokens {
+            let row = Slice::from(token..token + 1);
+            let alone = moe.forward(x.slice_axis(Axis(0), row));
+            assert_eq!(alone, output.slice_axis(Axis(0), row), "token {token}");
+        }
     }
 
     #[test]

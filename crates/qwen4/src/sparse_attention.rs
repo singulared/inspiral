@@ -39,6 +39,7 @@ use std::fmt::{self, Display, Formatter};
 
 use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, Axis, Slice};
 
+use crate::parallel::{in_parallel, product};
 use crate::rope::Rope;
 use crate::shape::{Expected, fits};
 
@@ -260,7 +261,7 @@ impl Indexer {
         let head_dim = weights.q_norm.len();
         let tokens = x.nrows();
 
-        let projected = x.dot(&weights.qk.t());
+        let projected = product(x, weights.qk.view());
         let (queries, keys) = projected.view().split_at(Axis(1), self.heads * head_dim);
         let queries = prepared(queries, self.heads, &weights.q_norm, norm_eps, &self.rope, |token| {
             token
@@ -273,7 +274,8 @@ impl Indexer {
             number * block
         });
 
-        let chosen = (0..tokens).map(|token| {
+        let mut chosen: Vec<Vec<usize>> = vec![Vec::new(); tokens];
+        in_parallel(chosen.iter_mut().enumerate().collect(), |(token, chosen)| {
             let candidates = (token + 1) / block;
             let scores: Vec<f32> = (0..candidates)
                 .map(|number| {
@@ -289,11 +291,9 @@ impl Indexer {
             let of_blocks = order
                 .into_iter()
                 .flat_map(|number| number * block..(number + 1) * block);
-            of_blocks.chain(candidates * block..=token).collect()
+            *chosen = of_blocks.chain(candidates * block..=token).collect();
         });
-        Selection {
-            tokens: chosen.collect(),
-        }
+        Selection { tokens: chosen }
     }
 }
 
@@ -384,8 +384,8 @@ impl SparseAttention {
         let head_dim = weights.q_norm.len();
         let heads_per_key_head = self.heads / self.key_heads;
 
-        let queries_and_gates = x.dot(&weights.q.t());
-        let keys = x.dot(&weights.k.t());
+        let queries_and_gates = product(x, weights.q.view());
+        let keys = product(x, weights.k.view());
         let keys = prepared(
             keys.view(),
             self.key_heads,
@@ -394,12 +394,13 @@ impl SparseAttention {
             &self.rope,
             |token| token,
         );
-        let values = x.dot(&weights.v.t());
+        let values = product(x, weights.v.view());
 
         let mut gated = Array2::<f32>::zeros((tokens, self.heads * head_dim));
-        for (token, attended) in selection.tokens.iter().enumerate() {
+        let rows = gated.outer_iter_mut().zip(&selection.tokens).enumerate();
+        in_parallel(rows.collect(), |(token, (mut gated, attended))| {
             if attended.is_empty() {
-                continue;
+                return;
             }
             for head in 0..self.heads {
                 let key_head = head / heads_per_key_head;
@@ -429,11 +430,11 @@ impl SparseAttention {
                 }
                 let start = head * head_dim;
                 for (index, (&result, &gate)) in result.iter().zip(&gate).enumerate() {
-                    gated[[token, start + index]] = result * sigmoid(gate);
+                    gated[start + index] = result * sigmoid(gate);
                 }
             }
-        }
-        gated.dot(&weights.o.t())
+        });
+        product(gated.view(), weights.o.view())
     }
 }
 

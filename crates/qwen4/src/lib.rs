@@ -5,9 +5,9 @@
 //! Each component is checked against the outputs of Hugging Face transformers on small random configurations. The
 //! MTP layer is left out: transformers does not run it, so nothing could check it.
 //!
-//! The reference is the ground truth for the GPU kernels. Its code favours clarity. Its matrix products go through
-//! `ndarray`, so that they can be made fast enough for a forward pass over a real model; its speed at real sizes is
-//! not measured yet.
+//! The reference is the ground truth for the GPU kernels. Its code favours clarity. It uses all cores, and its results
+//! are the same bit for bit on any number of cores. 4,096 tokens through all layers of the published model, from an
+//! EXL3 pack, take about two minutes of computing on 8 cores of a Ryzen AI Max+ PRO 395.
 //!
 //! Components so far: [`gated_delta_net`], [`gated_residual`], [`moe`], [`ngram_embedding`] and
 //! [`sparse_attention`] with its [`rope`]. [`model`] joins them into the whole model, without the MTP layer, and runs
@@ -29,5 +29,6 @@ pub mod rope;
 pub mod rows;
 pub mod sparse_attention;
 
+mod parallel;
 mod quantized;
 mod shape;

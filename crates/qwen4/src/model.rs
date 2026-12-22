@@ -30,7 +30,8 @@
 //! those of [`Model`] with the same parts, bit for bit. The same code computes each layer, the norms make a copy
 //! in standard layout of whatever they are given, and without ndarray's `blas` feature, which this crate does not
 //! turn on, ndarray multiplies `f32` matrices with matrixmultiply, which adds the products of each value in the same
-//! order for any number of rows, block of columns and layout. With a BLAS the last bits can differ.
+//! order for any number of rows, block of columns and layout. For the same reason the parts can compute blocks of
+//! tokens on all cores and give the same bits. With a BLAS the last bits can differ.
 
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -41,6 +42,7 @@ use crate::gated_delta_net::GatedDeltaNet;
 use crate::gated_residual::{GatedResidual, Mixer, spread};
 use crate::moe::Moe;
 use crate::ngram_embedding::NgramEmbedding;
+use crate::parallel::product;
 use crate::rows::Rows;
 use crate::sparse_attention::{Indexer, SparseAttention};
 
@@ -336,7 +338,7 @@ impl Model {
     ///
     /// Panics if `tokens` is empty, or if a token is not in the vocabulary.
     pub fn logits(&self, tokens: &[i64]) -> Array2<f32> {
-        self.mixed(tokens).dot(&self.parts.head.t())
+        product(self.mixed(tokens).view(), self.parts.head.view())
     }
 
     /// Computes the stream after the last layer. `each` sees the stream before the first layer and after each
@@ -441,7 +443,7 @@ fn head_logits<H: Rows>(mixed: ArrayView2<'_, f32>, head: &H, block: usize) -> R
         let rows = head.gather(&indices)?;
         logits
             .slice_axis_mut(Axis(1), Slice::from(first..end))
-            .assign(&mixed.dot(&rows.t()));
+            .assign(&product(mixed, rows.view()));
     }
     Ok(logits)
 }

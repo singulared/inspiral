@@ -33,8 +33,9 @@
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
-use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, Axis};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 
+use crate::parallel::{ROWS, in_parallel, product};
 use crate::shape::{Expected, fits};
 
 /// The epsilon in the normalisation of the queries and the keys. It is not a value of the configuration.
@@ -235,8 +236,8 @@ impl GatedDeltaNet {
         let key_head_dim = self.key / self.config.key_heads;
         let value_heads_per_key_head = value_heads / self.config.key_heads;
 
-        let qkv = self.convolved(x.dot(&weights.qkv.t())).mapv(silu);
-        let z = x.dot(&weights.z.t());
+        let qkv = self.convolved(&product(x, weights.qkv.view()));
+        let z = product(x, weights.z.view());
         let beta = x.dot(&weights.b.t()).mapv(sigmoid);
         let rate = weights.a_log.mapv(f32::exp);
         let alpha = (x.dot(&weights.a.t()) + &weights.dt_bias).mapv(softplus) * &rate;
@@ -246,14 +247,16 @@ impl GatedDeltaNet {
             OutputGate::Sigmoid => sigmoid,
         };
 
-        let mut state = Array3::<f32>::zeros((value_heads, key_head_dim, value_head_dim));
         let mut gated = Array2::<f32>::zeros((tokens, value_heads * value_head_dim));
-        for token in 0..tokens {
-            let row = qkv.row(token);
-            let (queries, rest) = row.split_at(Axis(0), self.key);
-            let (keys, values) = rest.split_at(Axis(0), self.key);
-            for head in 0..value_heads {
-                let key_head = head / value_heads_per_key_head;
+        // A head needs the tokens in their order, and nothing of the other heads.
+        let heads = gated.axis_chunks_iter_mut(Axis(1), value_head_dim).enumerate();
+        in_parallel(heads.collect(), |(head, mut gated)| {
+            let key_head = head / value_heads_per_key_head;
+            let mut state = Array2::<f32>::zeros((key_head_dim, value_head_dim));
+            for token in 0..tokens {
+                let row = qkv.row(token);
+                let (queries, rest) = row.split_at(Axis(0), self.key);
+                let (keys, values) = rest.split_at(Axis(0), self.key);
                 let (_, query) = queries.split_at(Axis(0), key_head * key_head_dim);
                 let (query, _) = query.split_at(Axis(0), key_head_dim);
                 let (_, key) = keys.split_at(Axis(0), key_head * key_head_dim);
@@ -263,7 +266,6 @@ impl GatedDeltaNet {
                 let query = unit(query) / (key_head_dim as f32).sqrt();
                 let key = unit(key);
 
-                let mut state = state.index_axis_mut(Axis(0), head);
                 state *= alpha[[token, head]];
                 let unpredicted = (&value - &key.dot(&state)) * beta[[token, head]];
                 for (mut state_row, &key_value) in state.rows_mut().into_iter().zip(&key) {
@@ -275,28 +277,32 @@ impl GatedDeltaNet {
                 let scale = 1.0 / (mean_square + self.config.norm_eps).sqrt();
                 let start = head * value_head_dim;
                 for (index, (&read, &norm)) in read.iter().zip(&weights.norm).enumerate() {
-                    gated[[token, start + index]] = read * scale * norm * gate(z[[token, start + index]]);
+                    gated[[token, index]] = read * scale * norm * gate(z[[token, start + index]]);
                 }
             }
-        }
-        gated.dot(&weights.out.t())
+        });
+        product(gated.view(), weights.out.view())
     }
 
-    /// The causal depthwise convolution along the tokens. `projected` has shape `[tokens, channels]`.
-    fn convolved(&self, projected: Array2<f32>) -> Array2<f32> {
+    /// The causal depthwise convolution along the tokens, and `silu`. `projected` has shape `[tokens, channels]`.
+    fn convolved(&self, projected: &Array2<f32>) -> Array2<f32> {
         let conv = &self.weights.conv;
         let kernel = conv.ncols();
         let mut out = Array2::zeros(projected.raw_dim());
-        for token in 0..projected.nrows() {
-            for tap in 0..kernel {
-                // The last tap reads the token itself. A tap before the first token reads zeros.
-                let Some(source) = (token + tap + 1).checked_sub(kernel) else {
-                    continue;
-                };
-                let product = &projected.row(source) * &conv.column(tap);
-                out.row_mut(token).scaled_add(1.0, &product);
+        let blocks = out.axis_chunks_iter_mut(Axis(0), ROWS).enumerate().collect();
+        in_parallel(blocks, |(block, mut rows)| {
+            for (token, mut out) in (block * ROWS..).zip(rows.rows_mut()) {
+                for tap in 0..kernel {
+                    // The last tap reads the token itself. A tap before the first token reads zeros.
+                    let Some(source) = (token + tap + 1).checked_sub(kernel) else {
+                        continue;
+                    };
+                    let product = &projected.row(source) * &conv.column(tap);
+                    out.scaled_add(1.0, &product);
+                }
+                out.mapv_inplace(silu);
             }
-        }
+        });
         out
     }
 }
@@ -328,6 +334,7 @@ mod tests {
         GatedDeltaNet, GatedDeltaNetConfig, GatedDeltaNetError, GatedDeltaNetWeights, OutputGate, sigmoid, silu,
         softplus,
     };
+    use crate::parallel::ROWS;
 
     /// One key head and one value head of size 1, hidden size 3, a kernel of one tap that copies its input.
     /// The hidden state gives the query and the key (`x[0]`), the value (`x[1]`) and all gates (`x[2]`).
@@ -350,6 +357,27 @@ mod tests {
             key_heads: 1,
             norm_eps: 1e-6,
             output_gate: OutputGate::Sigmoid,
+        }
+    }
+
+    #[test]
+    fn the_convolution_reads_the_tokens_of_the_block_before() {
+        // The taps read 3, 2, 1 and 0 tokens back.
+        let conv = Array2::from_shape_fn((3, 4), |(channel, tap)| {
+            [1.0, 10.0, 100.0, 1000.0][tap] + channel as f32
+        });
+        let layer = GatedDeltaNet::new(GatedDeltaNetWeights { conv, ..weights() }, config()).unwrap();
+        let tokens = 2 * ROWS + 3;
+        let projected = Array2::from_shape_fn((tokens, 3), |(token, channel)| (token * 3 + channel) as f32 * 1e-3);
+        let convolved = layer.convolved(&projected);
+        for ((token, channel), &found) in convolved.indexed_iter() {
+            let mut sum = 0.0;
+            for (tap, back) in (0..4).zip([3, 2, 1, 0]) {
+                if back <= token {
+                    sum += projected[[token - back, channel]] * layer.weights.conv[[channel, tap]];
+                }
+            }
+            assert_eq!(found, silu(sum), "token {token}, channel {channel}");
         }
     }
 

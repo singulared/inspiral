@@ -32,6 +32,8 @@ use std::fmt::{self, Display, Formatter};
 
 use ndarray::{Array1, Array2, ArrayView2, Axis, Zip, concatenate};
 
+use crate::parallel::{ROWS, in_parallel};
+
 /// The reason why [`Mixer::new`] or [`GatedResidual::new`] refused its arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -157,17 +159,27 @@ impl Mixer {
     ///
     /// Panics if the second dimension of `stream` is not `branches * hidden`.
     pub fn forward(&self, stream: ArrayView2<'_, f32>) -> Array2<f32> {
-        self.mix(self.normalised(stream).view())
+        self.check_width(stream);
+        let mut mixed = Array2::zeros((stream.nrows(), self.hidden()));
+        let blocks = stream
+            .axis_chunks_iter(Axis(0), ROWS)
+            .zip(mixed.axis_chunks_iter_mut(Axis(0), ROWS));
+        in_parallel(blocks.collect(), |(stream, mut mixed)| {
+            mixed.assign(&self.mix(self.normalised(stream).view()));
+        });
+        mixed
+    }
+
+    fn check_width(&self, stream: ArrayView2<'_, f32>) {
+        assert_eq!(stream.ncols(), self.weights.norm.len(), "the width of `stream`");
     }
 
     /// Step 1: each branch divided by `sqrt(mean of its squares + norm_eps)`, the whole multiplied by `1 + norm`.
     fn normalised(&self, stream: ArrayView2<'_, f32>) -> Array2<f32> {
-        assert_eq!(stream.ncols(), self.weights.norm.len(), "the width of `stream`");
         let hidden = self.hidden();
         let weight = &self.weights.norm + 1.0;
         // A copy in standard layout makes each branch a contiguous slice. `dot` adds a contiguous slice in another
-        // order than a strided one, and the stream that `spread` makes is in column-major order, so a plain copy
-        // would make the rounding depend on the layout of `stream`.
+        // order than a strided one, so a plain copy would make the rounding depend on the layout of `stream`.
         let mut normalised = stream.as_standard_layout().into_owned();
         for mut token in normalised.rows_mut() {
             for mut branch in token.exact_chunks_mut(hidden) {
@@ -227,12 +239,18 @@ impl BlockInput {
         if hidden == 0 {
             return;
         }
-        let rows = stream.rows_mut().into_iter().zip(self.scales.rows()).zip(output.rows());
-        for ((mut token, scales), output) in rows {
-            for (mut branch, &scale) in token.exact_chunks_mut(hidden).into_iter().zip(scales) {
-                branch.scaled_add(scale, &output);
+        let blocks = stream
+            .axis_chunks_iter_mut(Axis(0), ROWS)
+            .zip(self.scales.axis_chunks_iter(Axis(0), ROWS))
+            .zip(output.axis_chunks_iter(Axis(0), ROWS));
+        in_parallel(blocks.collect(), |((mut stream, scales), output)| {
+            let rows = stream.rows_mut().into_iter().zip(scales.rows()).zip(output.rows());
+            for ((mut token, scales), output) in rows {
+                for (mut branch, &scale) in token.exact_chunks_mut(hidden).into_iter().zip(scales) {
+                    branch.scaled_add(scale, &output);
+                }
             }
-        }
+        });
     }
 }
 
@@ -281,12 +299,20 @@ impl GatedResidual {
     ///
     /// Panics if the second dimension of `stream` is not `branches * hidden`.
     pub fn read(&self, stream: ArrayView2<'_, f32>) -> BlockInput {
-        let normalised = self.mixer.normalised(stream);
-        let raw = normalised.dot(&self.inject_weight.t()) / self.branches() as f32;
-        BlockInput {
-            input: self.mixer.mix(normalised.view()),
-            scales: raw.mapv(|v| 2.0 * sigmoid(v)),
-        }
+        self.mixer.check_width(stream);
+        let mut input = Array2::zeros((stream.nrows(), self.hidden()));
+        let mut scales = Array2::zeros((stream.nrows(), self.branches()));
+        let blocks = stream
+            .axis_chunks_iter(Axis(0), ROWS)
+            .zip(input.axis_chunks_iter_mut(Axis(0), ROWS))
+            .zip(scales.axis_chunks_iter_mut(Axis(0), ROWS));
+        in_parallel(blocks.collect(), |((stream, mut input), mut scales)| {
+            let normalised = self.mixer.normalised(stream);
+            let raw = normalised.dot(&self.inject_weight.t()) / self.branches() as f32;
+            scales.assign(&raw.mapv(|v| 2.0 * sigmoid(v)));
+            input.assign(&self.mixer.mix(normalised.view()));
+        });
+        BlockInput { input, scales }
     }
 }
 
@@ -299,7 +325,9 @@ impl GatedResidual {
 pub fn spread(embedding: ArrayView2<'_, f32>, branches: usize) -> Array2<f32> {
     assert!(branches > 0, "a stream has at least one branch");
     let copies = vec![embedding; branches];
-    concatenate(Axis(1), &copies).expect("the copies have one shape")
+    let stream = concatenate(Axis(1), &copies).expect("the copies have one shape");
+    // `concatenate` puts the values of a column together. Every step reads the stream token by token.
+    stream.as_standard_layout().into_owned()
 }
 
 fn sigmoid(v: f32) -> f32 {
@@ -312,11 +340,12 @@ fn silu(v: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use ndarray::{Array1, Array2, ShapeBuilder, array};
+    use ndarray::{Array1, Array2, Axis, ShapeBuilder, Slice, array};
 
     use super::{
         BlockInput, GatedResidual, GatedResidualConfig, GatedResidualError, Mixer, MixerWeights, sigmoid, spread,
     };
+    use crate::parallel::ROWS;
 
     /// Two branches of hidden size 2 and rank 1, with every parameter at zero.
     fn zeros() -> MixerWeights {
@@ -360,6 +389,37 @@ mod tests {
         };
         read.add_output(&mut stream, array![[10.0, 100.0]].view());
         assert_eq!(stream, array![[21.0, 202.0, -7.0, -96.0]]);
+    }
+
+    #[test]
+    fn a_token_in_any_block_has_the_bits_that_it_has_alone() {
+        let value = |seed: usize| move |(row, column): (usize, usize)| ((row * 31 + column + seed) as f32 * 0.37).sin();
+        let weights = MixerWeights {
+            norm: Array1::from_shape_fn(24, |index| value(0)((0, index))),
+            down: Array2::from_shape_fn((5, 24), value(1)),
+            up: Array2::from_shape_fn((24, 5), value(2)),
+        };
+        let mixer = Mixer::new(weights.clone(), config()).unwrap();
+        let residual = GatedResidual::new(weights, Array2::from_shape_fn((2, 24), value(3)), config()).unwrap();
+        let tokens = 2 * ROWS + 3;
+        let stream = Array2::from_shape_fn((tokens, 24), value(4));
+        let output = Array2::from_shape_fn((tokens, 12), value(5));
+
+        let mixed = mixer.forward(stream.view());
+        let read = residual.read(stream.view());
+        let mut after = stream.clone();
+        read.add_output(&mut after, output.view());
+        for token in 0..tokens {
+            let row = Slice::from(token..token + 1);
+            let alone = stream.slice_axis(Axis(0), row);
+            assert_eq!(mixer.forward(alone), mixed.slice_axis(Axis(0), row), "token {token}");
+            let read_alone = residual.read(alone);
+            assert_eq!(read_alone.input, read.input.slice_axis(Axis(0), row), "token {token}");
+            assert_eq!(read_alone.scales, read.scales.slice_axis(Axis(0), row), "token {token}");
+            let mut after_alone = alone.to_owned();
+            read_alone.add_output(&mut after_alone, output.slice_axis(Axis(0), row));
+            assert_eq!(after_alone, after.slice_axis(Axis(0), row), "token {token}");
+        }
     }
 
     #[test]

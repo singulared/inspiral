@@ -1,12 +1,11 @@
 //! The matrices that a pack of ExLlamaV3 holds quantized, decoded on all cores.
 
 use std::fmt::{self, Debug, Formatter};
-use std::num::NonZero;
-use std::sync::Mutex;
-use std::thread;
 
 use inspiral_exl3::{BLOCK, Embedding, Linear, Rings};
 use ndarray::{Array2, Array3, Axis};
+
+use crate::parallel::in_parallel;
 
 /// The tensors of a linear layer. `B` holds the bytes of its `trellis`: borrowed from a read, or owned.
 pub struct QuantizedLinear<B> {
@@ -107,31 +106,12 @@ impl NgramRows {
     }
 }
 
-/// Calls `run` with each of `jobs`, on all cores. A job starts when a core is free, in the order of `jobs`.
-pub fn in_parallel<T: Send>(jobs: Vec<T>, run: impl Fn(T) + Sync) {
-    let threads = thread::available_parallelism().map_or(1, NonZero::get).min(jobs.len());
-    let jobs = Mutex::new(jobs.into_iter());
-    let next = || jobs.lock().expect("no thread panics while it takes a job").next();
-    let work = || {
-        while let Some(job) = next() {
-            run(job);
-        }
-    };
-    thread::scope(|scope| {
-        // This thread works too.
-        for _ in 1..threads {
-            scope.spawn(work);
-        }
-        work();
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use inspiral_exl3::Rings;
     use ndarray::{Array1, Array2, Axis, array, concatenate};
 
-    use super::{NgramRows, QuantizedLinear, in_parallel};
+    use super::{NgramRows, QuantizedLinear};
 
     /// A layer of 256 inputs and 384 outputs at 2 bits, with bytes that do not repeat soon.
     fn layer() -> QuantizedLinear<Vec<u8>> {
@@ -194,14 +174,5 @@ mod tests {
             table.decode(&[0, 6, 7, 1000, 3], &bytes),
             &plain + &bias.insert_axis(Axis(1))
         );
-    }
-
-    #[test]
-    fn every_job_runs_once() {
-        for count in [0, 1, 1000] {
-            let mut runs = vec![0; count];
-            in_parallel(runs.iter_mut().collect(), |run| *run += 1);
-            assert!(runs.iter().all(|&run| run == 1));
-        }
     }
 }
