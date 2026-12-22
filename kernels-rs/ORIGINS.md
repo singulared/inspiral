@@ -71,7 +71,13 @@ A file name below without a directory is in `ggml/src/ggml-cuda/` for ggml and P
 | `hc.rs` | comparison | ggml: the semantics of `dsv4_hc_post_f32`, and the packed row of this project's own mix operation. |
 | `legacy.rs` | design and comparison | ggml: the bitonic network of `argsort.cu`; rocPRIM's order; the EXL3 format. |
 
-The build files (`gpu/Cargo.toml`, `gpu/.cargo/config.toml`, `gpu/rust-toolchain.toml`, `abi/Cargo.toml`) are
+## `check/src`
+
+All of it is original. `model.rs` computes what the kernels of `gpu/src/exl3.rs` compute, in the same order and with the
+same roundings (comparison), and decodes with `crates/exl3`, which has its own notice.
+
+The build files (`gpu/Cargo.toml`, `gpu/.cargo/config.toml`, `gpu/rust-toolchain.toml`, `abi/Cargo.toml`,
+`check/Cargo.toml`, `check/rustfmt.toml`) are
 original.
 
 ## Followed, but not a source of code

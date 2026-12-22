@@ -1,0 +1,149 @@
+//! The layers that the kernels are checked on.
+
+use std::error::Error;
+
+use inspiral_exl3::Linear;
+use inspiral_loader::{Checkpoint, Span, f32s};
+
+/// The rates that the kernels have, in bits per value.
+pub const RATES: [u32; 5] = [2, 3, 4, 5, 8];
+
+/// A linear layer in the EXL3 format.
+pub struct Layer {
+    /// What it is, for the report.
+    pub name: String,
+    /// The bits per value.
+    pub k: u32,
+    /// The tiles, `[inputs / 16, outputs / 16, 16 k]`.
+    pub trellis: Vec<u16>,
+    /// The scale of each input.
+    pub suh: Vec<f32>,
+    /// The scale of each output.
+    pub svh: Vec<f32>,
+    bytes: Vec<u8>,
+}
+
+impl Layer {
+    /// A layer of random bits: any bits are a valid layer.
+    pub fn random(inputs: usize, outputs: usize, k: u32) -> Self {
+        let mut random = Random(((inputs as u64) << 40) | ((outputs as u64) << 8) | u64::from(k));
+        let words = inputs * outputs / 16 * k as usize;
+        let bytes: Vec<u8> = (0..words).flat_map(|_| (random.next() as u16).to_le_bytes()).collect();
+        let mut scales = |count| (0..count).map(|_| random.scale()).collect();
+        let (mut suh, mut svh): (Vec<f32>, Vec<f32>) = (scales(inputs), scales(outputs));
+        // A pack can have inputs and outputs that are not used.
+        (suh[inputs / 2], svh[outputs / 2]) = (0.0, 0.0);
+        Self::new(format!("random {inputs} x {outputs}"), k, bytes, suh, svh)
+    }
+
+    /// The layer `name` of a pack of ExLlamaV3.
+    pub fn read(pack: &Checkpoint, name: &str) -> Result<Self, Box<dyn Error>> {
+        let part = |part: &str| {
+            let name = format!("{name}.{part}");
+            pack.tensor(&name).ok_or_else(|| format!("the pack has no `{name}`"))
+        };
+        part("mul1")?;
+        let (trellis, suh, svh) = (part("trellis")?, part("suh")?, part("svh")?);
+        let bytes = pack
+            .read(&[Span::whole(trellis), Span::whole(suh), Span::whole(svh)])?
+            .wait()?;
+        let part = |index| bytes.get(index).ok_or("a tensor was not read");
+        let &[_, _, words] = trellis.shape() else {
+            return Err(format!("the trellis of `{name}` does not have three dimensions").into());
+        };
+        let (suh, svh) = (f32s(suh.dtype(), part(1)?)?, f32s(svh.dtype(), part(2)?)?);
+        if !words.is_multiple_of(16) {
+            let rate = words as f32 / 16.0;
+            return Err(
+                format!("`{name}` has {rate} bits per value, and no kernel has a rate that is not whole").into(),
+            );
+        }
+        let k = u32::try_from(words / 16)?;
+        let shape = trellis.shape().try_into()?;
+        let bytes = part(0)?.to_vec();
+        Linear::new(&bytes, shape, &suh, &svh)?;
+        Ok(Self::new(name.to_owned(), k, bytes, suh, svh))
+    }
+
+    fn new(name: String, k: u32, bytes: Vec<u8>, suh: Vec<f32>, svh: Vec<f32>) -> Self {
+        let trellis = bytes
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&word| u16::from_le_bytes(word))
+            .collect();
+        Self {
+            name,
+            k,
+            trellis,
+            suh,
+            svh,
+            bytes,
+        }
+    }
+
+    /// The layer for the CPU decoder.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the sizes are not those of a layer.
+    pub fn linear(&self) -> Linear<'_> {
+        let shape = [self.suh.len() / 16, self.svh.len() / 16, 16 * self.k as usize];
+        Linear::new(&self.bytes, shape, &self.suh, &self.svh).expect("the sizes of a layer")
+    }
+
+    /// `rows` rows of activations, each input between -1 and 1.
+    pub fn activations(&self, rows: usize) -> Vec<f32> {
+        let mut random = Random(rows as u64 + 1);
+        (0..rows * self.suh.len()).map(|_| random.signed()).collect()
+    }
+}
+
+/// The largest difference of one value between two vectors, relative to the root mean square of `expected`.
+pub fn largest(found: &[f64], expected: &[f64]) -> f64 {
+    assert_eq!(found.len(), expected.len());
+    let mean = expected.iter().map(|value| value * value).sum::<f64>() / expected.len() as f64;
+    let differences = found
+        .iter()
+        .zip(expected)
+        .map(|(found, expected)| (found - expected).abs());
+    // `max` would drop a NaN.
+    differences.fold(
+        0.0,
+        |max: f64, value| if value.is_nan() { f64::INFINITY } else { max.max(value) },
+    ) / mean.sqrt()
+}
+
+/// The distance between two vectors, relative to the length of `expected`.
+pub fn distance(found: &[f64], expected: &[f64]) -> f64 {
+    assert_eq!(found.len(), expected.len());
+    let error: f64 = found
+        .iter()
+        .zip(expected)
+        .map(|(found, expected)| (found - expected).powi(2))
+        .sum();
+    (error / expected.iter().map(|value| value * value).sum::<f64>()).sqrt()
+}
+
+/// SplitMix64, so that every run has the same layers.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.0;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+
+    fn signed(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1 << 23) as f32 - 1.0
+    }
+
+    /// A scale between 0.5 and 1.5, of either sign.
+    fn scale(&mut self) -> f32 {
+        let value = self.signed();
+        value + 0.5_f32.copysign(value)
+    }
+}

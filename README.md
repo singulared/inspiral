@@ -51,6 +51,7 @@ current refactoring is complete. Qwen4's Gated DeltaNet and MoE on the GPU wait 
 | `crates/tokenizer` | `inspiral-tokenizer`: the tokenizer of Qwen4                                      |
 | `kernels-rs/gpu`   | `inspiral-kernels`: the runtime's GPU kernels for gfx1151, in Rust                |
 | `kernels-rs/abi`   | `inspiral-kernel-abi`: the launch geometry that the kernels and launchers share   |
+| `kernels-rs/check` | `inspiral-kernel-check`: runs EXL3 kernels and compares them with the CPU         |
 | `oracle`           | Python scripts that write the test fixtures                                       |
 
 ## Building
@@ -104,6 +105,16 @@ The last command writes the code object for gfx1151, `inspiral_kernels.elf`, int
 `kernels-rs/gpu/target/amdgcn-amd-amdhsa/release`. The runtime's build script, which comes with the runtime crate,
 builds it the same way, holds it to the rules the kernels keep (no static LDS, no scratch, no spills) and checks the
 arguments of each kernel on the kernel list (`kernels-rs/abi`): their number, offsets, sizes and kinds.
+
+`kernels-rs/check` launches the kernels that decode EXL3 linear layers and compares the results with a model of them on
+the CPU, which decodes with `crates/exl3`. The folded weights must be equal bit for bit. It needs a gfx1151 GPU and the
+HIP runtime of ROCm; its own tests need neither:
+
+```sh
+cargo test --manifest-path kernels-rs/check/Cargo.toml
+cargo run --release --manifest-path kernels-rs/check/Cargo.toml -- \
+    kernels-rs/gpu/target/amdgcn-amd-amdhsa/release/inspiral_kernels.elf
+```
 
 ## License
 

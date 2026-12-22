@@ -1,0 +1,24 @@
+[package]
+name = "inspiral-kernel-check"
+version = "0.0.0"
+description = "Launches inspiral's GPU kernels one at a time and holds their results to the CPU reference"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Outside the repository's workspace, like the kernels: a run needs the code object and a GPU.
+[workspace]
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[dependencies]
+half = "2"
+inspiral-exl3 = { path = "../../crates/exl3" }
+inspiral-kernel-abi = { path = "../abi" }
+inspiral-loader = { path = "../../crates/loader" }
+libloading = "0.9"

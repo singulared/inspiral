@@ -74,6 +74,24 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  kernel-check:
+    # The program that runs the kernels, without a GPU: its lints and the tests of its model.
+    name: Kernel check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt --no-self-update
+          rustup default "$RUST_VERSION"
+          rustc --version
+      - run: cargo fmt --manifest-path kernels-rs/check/Cargo.toml --check
+      - run: cargo clippy --manifest-path kernels-rs/check/Cargo.toml --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path kernels-rs/check/Cargo.toml --locked
+
   gpu-kernels:
     # The code object for gfx1151. No GPU is needed.
     name: GPU kernels (pinned nightly, amdgcn)
