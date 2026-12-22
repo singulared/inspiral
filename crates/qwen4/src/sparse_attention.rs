@@ -34,6 +34,7 @@
 //! The reference computes one whole sequence of text tokens with no tokens before it. It has no cache for a
 //! sequence that is given in parts and no attention mask. All arithmetic is in `f32`.
 
+use std::array;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
@@ -251,7 +252,18 @@ impl Indexer {
     ///
     /// Panics if the second dimension of `x` is not the hidden size.
     pub fn select(&self, x: ArrayView2<'_, f32>) -> Selection {
-        assert_eq!(x.ncols(), self.hidden(), "the hidden size of `x`");
+        let [selection] = self.run([x]);
+        selection
+    }
+
+    /// The choice for the vectors `xs[0]`, and for each other array the choices of its rows as retry rows: a token has
+    /// its vector from that array, and the tokens before it have theirs from `xs[0]` (see [`crate::model`]).
+    pub(crate) fn run<const N: usize>(&self, xs: [ArrayView2<'_, f32>; N]) -> [Selection; N] {
+        let tokens = xs[0].nrows();
+        for x in &xs {
+            assert_eq!(x.ncols(), self.hidden(), "the hidden size of `x`");
+            assert_eq!(x.nrows(), tokens, "the tokens of the retry rows");
+        }
         let IndexerConfig {
             block,
             budget,
@@ -259,41 +271,58 @@ impl Indexer {
         } = self.config;
         let weights = &self.weights;
         let head_dim = weights.q_norm.len();
-        let tokens = x.nrows();
+        let split = self.heads * head_dim;
 
-        let projected = product(x, weights.qk.view());
-        let (queries, keys) = projected.view().split_at(Axis(1), self.heads * head_dim);
-        let queries = prepared(queries, self.heads, &weights.q_norm, norm_eps, &self.rope, |token| {
-            token
-        });
+        let projected = xs.map(|x| product(x, weights.qk.view()));
+        // The key of a block: the mean of its tokens' keys, with the key of its last token from `own`.
+        let keys = projected[0].slice_axis(Axis(1), Slice::from(split..));
+        let mean = |number: usize, own: ArrayView1<'_, f32>, index: usize| {
+            let before = number * block..(number + 1) * block - 1;
+            let of_block = before.map(|token| keys[[token, index]]).chain([own[index]]);
+            of_block.fold(0.0, |sum, key| sum + key) / block as f32
+        };
         let block_keys = Array2::from_shape_fn((tokens / block, head_dim), |(number, index)| {
-            let of_block = keys.slice_axis(Axis(0), Slice::from(number * block..(number + 1) * block));
-            of_block.column(index).sum() / block as f32
+            mean(number, keys.row((number + 1) * block - 1), index)
         });
         let block_keys = prepared(block_keys.view(), 1, &weights.k_norm, norm_eps, &self.rope, |number| {
             number * block
         });
 
-        let mut chosen: Vec<Vec<usize>> = vec![Vec::new(); tokens];
-        in_parallel(chosen.iter_mut().enumerate().collect(), |(token, chosen)| {
-            let candidates = (token + 1) / block;
-            let scores: Vec<f32> = (0..candidates)
-                .map(|number| {
-                    let key = block_keys.index_axis(Axis(0), number);
-                    let key = key.index_axis(Axis(0), 0);
-                    let of_heads = queries.index_axis(Axis(0), token).dot(&key);
-                    of_heads.iter().map(|score| score.max(0.0)).sum()
-                })
-                .collect();
-            let mut order: Vec<usize> = (0..candidates).collect();
-            order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
-            order.truncate(budget / block);
-            let of_blocks = order
-                .into_iter()
-                .flat_map(|number| number * block..(number + 1) * block);
-            *chosen = of_blocks.chain(candidates * block..=token).collect();
-        });
-        Selection { tokens: chosen }
+        array::from_fn(|which| {
+            let (queries, own_keys) = projected[which].view().split_at(Axis(1), split);
+            let queries = prepared(queries, self.heads, &weights.q_norm, norm_eps, &self.rope, |token| {
+                token
+            });
+            let mut chosen: Vec<Vec<usize>> = vec![Vec::new(); tokens];
+            in_parallel(chosen.iter_mut().enumerate().collect(), |(token, chosen)| {
+                let candidates = (token + 1) / block;
+                // The last token of a block is in the block's key, so a retry row has a key of its own for that block.
+                let own_block = (which > 0 && (token + 1).is_multiple_of(block)).then(|| {
+                    let number = candidates - 1;
+                    let key =
+                        Array2::from_shape_fn((1, head_dim), |(_, index)| mean(number, own_keys.row(token), index));
+                    prepared(key.view(), 1, &weights.k_norm, norm_eps, &self.rope, |_| number * block)
+                });
+                let scores: Vec<f32> = (0..candidates)
+                    .map(|number| {
+                        let key = match &own_block {
+                            Some(key) if number + 1 == candidates => key.index_axis(Axis(0), 0),
+                            _ => block_keys.index_axis(Axis(0), number),
+                        };
+                        let of_heads = queries.index_axis(Axis(0), token).dot(&key.index_axis(Axis(0), 0));
+                        of_heads.iter().map(|score| score.max(0.0)).sum()
+                    })
+                    .collect();
+                let mut order: Vec<usize> = (0..candidates).collect();
+                order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+                order.truncate(budget / block);
+                let of_blocks = order
+                    .into_iter()
+                    .flat_map(|number| number * block..(number + 1) * block);
+                *chosen = of_blocks.chain(candidates * block..=token).collect();
+            });
+            Selection { tokens: chosen }
+        })
     }
 }
 
@@ -370,71 +399,96 @@ impl SparseAttention {
     /// Panics if the second dimension of `x` is not the hidden size, if `selection` does not have one entry for
     /// each token, or if it names a token that the sequence does not have.
     pub fn forward(&self, x: ArrayView2<'_, f32>, selection: &Selection) -> Array2<f32> {
-        assert_eq!(x.ncols(), self.hidden(), "the hidden size of `x`");
-        let tokens = x.nrows();
-        assert_eq!(
-            selection.tokens.len(),
-            tokens,
-            "the selection's entries and the tokens of `x`"
-        );
-        if let Some(token) = selection.tokens.iter().flatten().find(|&&token| token >= tokens) {
-            panic!("the selection names token {token}, but the sequence has {tokens} tokens");
+        let [output] = self.run([x], [selection]);
+        output
+    }
+
+    /// The output for the vectors `xs[0]`, and for each other array the outputs of its rows as retry rows: a token has
+    /// its vector from that array, and the other tokens have theirs from `xs[0]` (see [`crate::model`]). Each array
+    /// has its own selection.
+    pub(crate) fn run<const N: usize>(
+        &self,
+        xs: [ArrayView2<'_, f32>; N],
+        selections: [&Selection; N],
+    ) -> [Array2<f32>; N] {
+        let tokens = xs[0].nrows();
+        for (x, selection) in xs.iter().zip(selections) {
+            assert_eq!(x.ncols(), self.hidden(), "the hidden size of `x`");
+            assert_eq!(x.nrows(), tokens, "the tokens of the retry rows");
+            assert_eq!(
+                selection.tokens.len(),
+                tokens,
+                "the selection's entries and the tokens of `x`"
+            );
+            if let Some(token) = selection.tokens.iter().flatten().find(|&&token| token >= tokens) {
+                panic!("the selection names token {token}, but the sequence has {tokens} tokens");
+            }
         }
         let weights = &self.weights;
         let head_dim = weights.q_norm.len();
         let heads_per_key_head = self.heads / self.key_heads;
 
-        let queries_and_gates = product(x, weights.q.view());
-        let keys = product(x, weights.k.view());
-        let keys = prepared(
-            keys.view(),
-            self.key_heads,
-            &weights.k_norm,
-            self.norm_eps,
-            &self.rope,
-            |token| token,
-        );
-        let values = product(x, weights.v.view());
-
-        let mut gated = Array2::<f32>::zeros((tokens, self.heads * head_dim));
-        let rows = gated.outer_iter_mut().zip(&selection.tokens).enumerate();
-        in_parallel(rows.collect(), |(token, (mut gated, attended))| {
-            if attended.is_empty() {
-                return;
-            }
-            for head in 0..self.heads {
-                let key_head = head / heads_per_key_head;
-                let row = queries_and_gates.row(token);
-                let query_and_gate =
-                    row.slice_axis(Axis(0), Slice::from(head * 2 * head_dim..(head + 1) * 2 * head_dim));
-                let (query, gate) = query_and_gate.split_at(Axis(0), head_dim);
-                let mut query = normalised(query, &weights.q_norm, self.norm_eps);
-                self.rope
-                    .rotate(query.as_slice_mut().expect("a new array is contiguous"), token);
-
-                let scores: Vec<f32> = attended
-                    .iter()
-                    .map(|&other| query.dot(&keys.index_axis(Axis(0), other).index_axis(Axis(0), key_head)))
-                    .map(|score| score / (head_dim as f32).sqrt())
-                    .collect();
-                // The softmax of the scores. No exponent is above 0.
-                let largest = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let exps: Vec<f32> = scores.iter().map(|score| (score - largest).exp()).collect();
-                let sum: f32 = exps.iter().sum();
-
-                let mut result = Array1::<f32>::zeros(head_dim);
-                for (&other, exp) in attended.iter().zip(exps) {
-                    let value = values.row(other);
-                    let value = value.slice_axis(Axis(0), Slice::from(key_head * head_dim..(key_head + 1) * head_dim));
-                    result.scaled_add(exp / sum, &value);
-                }
-                let start = head * head_dim;
-                for (index, (&result, &gate)) in result.iter().zip(&gate).enumerate() {
-                    gated[start + index] = result * sigmoid(gate);
-                }
-            }
+        let keys = xs.map(|x| {
+            let keys = product(x, weights.k.view());
+            prepared(
+                keys.view(),
+                self.key_heads,
+                &weights.k_norm,
+                self.norm_eps,
+                &self.rope,
+                |token| token,
+            )
         });
-        product(gated.view(), weights.o.view())
+        let values = xs.map(|x| product(x, weights.v.view()));
+
+        array::from_fn(|which| {
+            let queries_and_gates = product(xs[which], weights.q.view());
+            let mut gated = Array2::<f32>::zeros((tokens, self.heads * head_dim));
+            let rows = gated.outer_iter_mut().zip(&selections[which].tokens).enumerate();
+            in_parallel(rows.collect(), |(token, (mut gated, attended))| {
+                if attended.is_empty() {
+                    return;
+                }
+                // The array that has the key and the value of a token.
+                let source = |other: usize| if other == token { which } else { 0 };
+                for head in 0..self.heads {
+                    let key_head = head / heads_per_key_head;
+                    let row = queries_and_gates.row(token);
+                    let query_and_gate =
+                        row.slice_axis(Axis(0), Slice::from(head * 2 * head_dim..(head + 1) * 2 * head_dim));
+                    let (query, gate) = query_and_gate.split_at(Axis(0), head_dim);
+                    let mut query = normalised(query, &weights.q_norm, self.norm_eps);
+                    self.rope
+                        .rotate(query.as_slice_mut().expect("a new array is contiguous"), token);
+
+                    let scores: Vec<f32> = attended
+                        .iter()
+                        .map(|&other| {
+                            let keys = keys[source(other)].index_axis(Axis(0), other);
+                            query.dot(&keys.index_axis(Axis(0), key_head))
+                        })
+                        .map(|score| score / (head_dim as f32).sqrt())
+                        .collect();
+                    // The softmax of the scores. No exponent is above 0.
+                    let largest = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let exps: Vec<f32> = scores.iter().map(|score| (score - largest).exp()).collect();
+                    let sum: f32 = exps.iter().sum();
+
+                    let mut result = Array1::<f32>::zeros(head_dim);
+                    for (&other, exp) in attended.iter().zip(exps) {
+                        let value = values[source(other)].row(other);
+                        let value =
+                            value.slice_axis(Axis(0), Slice::from(key_head * head_dim..(key_head + 1) * head_dim));
+                        result.scaled_add(exp / sum, &value);
+                    }
+                    let start = head * head_dim;
+                    for (index, (&result, &gate)) in result.iter().zip(&gate).enumerate() {
+                        gated[start + index] = result * sigmoid(gate);
+                    }
+                }
+            });
+            product(gated.view(), weights.o.view())
+        })
     }
 }
 

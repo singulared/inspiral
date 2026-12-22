@@ -382,16 +382,36 @@ impl<T: Rows> NgramEmbedding<T> {
     /// Panics if the second dimension of `stream` is not `branches * hidden`, or if `stream` and `tokens` do not
     /// have the same number of tokens.
     pub fn forward(&self, stream: ArrayView2<'_, f32>, tokens: &[i64]) -> Result<Array2<f32>, T::Error> {
-        let weights = &self.weights;
-        let hidden = self.hidden();
-        assert_eq!(stream.ncols(), weights.query_norm.len(), "the width of `stream`");
-        assert_eq!(stream.nrows(), tokens.len(), "the tokens of `stream` and of `tokens`");
+        let [output] = self.run([stream], tokens)?;
+        Ok(output)
+    }
 
+    /// The output for the stream `streams[0]`, and for each other stream the outputs of its rows as retry rows: a token
+    /// has its row from that stream, and the tokens before it have theirs from `streams[0]` (see [`crate::model`]).
+    pub(crate) fn run<const N: usize>(
+        &self,
+        streams: [ArrayView2<'_, f32>; N],
+        tokens: &[i64],
+    ) -> Result<[Array2<f32>; N], T::Error> {
+        let weights = &self.weights;
+        for stream in &streams {
+            assert_eq!(stream.ncols(), weights.query_norm.len(), "the width of `stream`");
+            assert_eq!(stream.nrows(), tokens.len(), "the tokens of `stream` and of `tokens`");
+        }
         let embedding = self.hash.embed(tokens)?;
-        // Steps 1 to 3: `x` holds the token's value in each branch, multiplied by the gate of the branch. Then the
-        // normalisation of step 4.
         let keys = product(embedding.view(), weights.key.view());
         let values = product(embedding.view(), weights.value.view());
+        let gated = streams.map(|stream| self.gated(stream, &keys, &values));
+        // The convolution reads the tokens before a token from the main stream.
+        let past = gated[0][1].clone();
+        Ok(gated.map(|[x, n]| self.convolved(x, &past, &n)))
+    }
+
+    /// Steps 1 to 3, and the normalisation of step 4: the value of each token in each branch, multiplied by the gate of
+    /// the branch, and the same normalised.
+    fn gated(&self, stream: ArrayView2<'_, f32>, keys: &Array2<f32>, values: &Array2<f32>) -> [Array2<f32>; 2] {
+        let weights = &self.weights;
+        let hidden = self.hidden();
         let mut x = Array2::<f32>::zeros(stream.dim());
         let mut n = Array2::<f32>::zeros(stream.dim());
         let blocks = stream
@@ -421,8 +441,12 @@ impl<T: Rows> NgramEmbedding<T> {
             }
             n.assign(&normalised(x.to_owned(), &weights.conv_norm));
         });
+        [x, n]
+    }
 
-        // The rest of step 4, and step 5.
+    /// The rest of step 4, and step 5. A token has its own row from `n`, and those of the tokens before it from `past`.
+    fn convolved(&self, x: Array2<f32>, past: &Array2<f32>, n: &Array2<f32>) -> Array2<f32> {
+        let weights = &self.weights;
         let kernel = weights.conv.ncols();
         let step = self.hash.ngram_size();
         let mut output = x;
@@ -431,12 +455,13 @@ impl<T: Rows> NgramEmbedding<T> {
             for (token, mut output) in (block * ROWS..).zip(rows.rows_mut()) {
                 let mut c = Array1::<f32>::zeros(n.ncols());
                 for j in (0..kernel).take_while(|j| j * step <= token) {
-                    c += &(&weights.conv.column(kernel - 1 - j) * &n.row(token - j * step));
+                    let rows = if j == 0 { n } else { past };
+                    c += &(&weights.conv.column(kernel - 1 - j) * &rows.row(token - j * step));
                 }
                 output += &c.mapv(silu);
             }
         });
-        Ok(output)
+        output
     }
 }
 

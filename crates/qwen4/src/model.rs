@@ -32,7 +32,21 @@
 //! turn on, ndarray multiplies `f32` matrices with matrixmultiply, which adds the products of each value in the same
 //! order for any number of rows, block of columns and layout. For the same reason the parts can compute blocks of
 //! tokens on all cores and give the same bits. With a BLAS the last bits can differ.
+//!
+//! # Retry rows
+//!
+//! A model can have two sets of experts, one of them with fewer bits. [`vectors_with_retry`] answers a question about
+//! every token of a sequence in one pass: what does the model compute for token `t` if this token uses the second set
+//! of experts, and the tokens before it used the first set?
+//!
+//! Each layer computes two rows for each token. The main row is the row of a usual pass, with the first set. The retry
+//! row has the vector of the token in its own stream, and it reads the state that the main rows of the tokens before it
+//! left: the state and the convolution of Gated DeltaNet, the keys and values of the sparse attention, the keys of the
+//! indexer's blocks, and the convolution of the n-gram embedding. No other row reads a retry row. So retry row `t` has
+//! the bits that row `t` has in a pass in which only token `t` uses the second set.
 
+use std::array;
+use std::convert::Infallible;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
@@ -132,25 +146,42 @@ impl<T: Rows> Layer<T> {
         check_hidden(layer, "mixture of experts", hidden, self.moe.hidden())
     }
 
-    /// Adds what the layer computes to `stream`, the stream of the tokens of one sequence.
-    fn forward(&self, stream: &mut Array2<f32>, tokens: &[i64]) -> Result<(), T::Error> {
+    /// Adds what the layer computes to the streams of one sequence. `streams[0]` has the main rows, and each other stream
+    /// has retry rows. `experts` computes the output of the mixture of experts for each stream, from the number of the
+    /// stream and the input.
+    fn forward<const N: usize, E: From<T::Error>>(
+        &self,
+        streams: &mut [Array2<f32>; N],
+        tokens: &[i64],
+        mut experts: impl FnMut(usize, ArrayView2<'_, f32>) -> Result<Array2<f32>, E>,
+    ) -> Result<(), E> {
         if let Some(ngram) = &self.ngram {
-            *stream += &ngram.forward(stream.view(), tokens)?;
+            let outputs = ngram.run(streams.each_ref().map(|stream| stream.view()), tokens)?;
+            for (stream, output) in streams.iter_mut().zip(&outputs) {
+                *stream += output;
+            }
         }
 
-        let read = self.attention_residual.read(stream.view());
-        let output = match &self.attention {
-            Attention::GatedDeltaNet(attention) => attention.forward(read.input.view()),
+        let reads = streams
+            .each_ref()
+            .map(|stream| self.attention_residual.read(stream.view()));
+        let inputs = reads.each_ref().map(|read| read.input.view());
+        let outputs = match &self.attention {
+            Attention::GatedDeltaNet(attention) => attention.run(inputs),
             Attention::Sparse { indexer, attention } => {
-                let selection = indexer.select(read.input.view());
-                attention.forward(read.input.view(), &selection)
+                let selections = indexer.run(inputs);
+                attention.run(inputs, selections.each_ref())
             }
         };
-        read.add_output(stream, output.view());
+        for ((stream, read), output) in streams.iter_mut().zip(&reads).zip(&outputs) {
+            read.add_output(stream, output.view());
+        }
 
-        let read = self.moe_residual.read(stream.view());
-        let output = self.moe.forward(read.input.view());
-        read.add_output(stream, output.view());
+        for (number, stream) in streams.iter_mut().enumerate() {
+            let read = self.moe_residual.read(stream.view());
+            let output = experts(number, read.input.view())?;
+            read.add_output(stream, output.view());
+        }
         Ok(())
     }
 }
@@ -346,17 +377,18 @@ impl Model {
     fn run(&self, tokens: &[i64], mut each: impl FnMut(&Array2<f32>)) -> Array2<f32> {
         let rows = token_rows(tokens, self.vocabulary());
         let embedding = self.parts.embedding.select(Axis(0), &rows);
-        let mut stream = spread(embedding.view(), self.branches());
-        each(&stream);
+        let mut streams = [spread(embedding.view(), self.branches())];
+        each(&streams[0]);
         for layer in &self.parts.layers {
-            let Ok(()) = layer.forward(&mut stream, tokens);
-            each(&stream);
+            let Ok(()) = layer.forward(&mut streams, tokens, |_, x| Ok::<_, Infallible>(layer.moe.forward(x)));
+            each(&streams[0]);
         }
+        let [stream] = streams;
         stream
     }
 }
 
-/// The parts of a model for [`logits_at`], which takes the layers one at a time.
+/// The parts of a model for [`logits_at`] and [`vectors`], which take the layers one at a time.
 pub trait LayerSource {
     /// The matrices of which a pass reads some rows: the embedding, the output head and the n-gram tables.
     type Rows: Rows;
@@ -369,7 +401,7 @@ pub trait LayerSource {
     /// The number of layers.
     fn layers(&self) -> usize;
 
-    /// Layer `index`, which is below [`LayerSource::layers`]. [`logits_at`] asks for the layers in their order,
+    /// Layer `index`, which is below [`LayerSource::layers`]. A pass asks for the layers in their order,
     /// each once, and drops a layer before it asks for the next one. So a source can start to read layer
     /// `index + 1` before it returns layer `index`.
     ///
@@ -405,13 +437,6 @@ const HEAD_BLOCK: usize = 8192;
 /// Panics if `tokens` is empty, if a token is not in the vocabulary, or if a position is not below the number of
 /// tokens.
 pub fn logits_at<S: LayerSource>(source: &mut S, tokens: &[i64], positions: &[usize]) -> Result<Array2<f32>, S::Error> {
-    let (vocabulary, hidden) = source.embedding().size();
-    if vocabulary == 0 || hidden == 0 {
-        return Err(ModelError::NoEmbedding.into());
-    }
-    check_hidden(None, "mixer", hidden, source.mixer().hidden())?;
-    check_hidden(None, "output head", hidden, source.head().size().1)?;
-    let rows = token_rows(tokens, vocabulary);
     if let Some(&position) = positions.iter().find(|&&position| position >= tokens.len()) {
         panic!(
             "the position {position} is not below the number of tokens, {}",
@@ -419,18 +444,116 @@ pub fn logits_at<S: LayerSource>(source: &mut S, tokens: &[i64], positions: &[us
         );
     }
 
-    let branches = source.mixer().branches();
-    let embedding = source.embedding().gather(&rows)?;
-    let mut stream = spread(embedding.view(), branches);
-    for index in 0..source.layers() {
-        let layer = source.layer(index)?;
-        layer.check(index, hidden, branches)?;
-        layer.forward(&mut stream, tokens)?;
-    }
+    let mut streams = streams(source, &[tokens], |_, layer, x| Ok(layer.moe.forward(x)))?;
+    let [stream] = streams.remove(0);
     // The mixer mixes the branches of each token apart from the others, so it needs only the chosen tokens.
     let stream = stream.select(Axis(0), positions);
     let mixed = source.mixer().forward(stream.view());
     Ok(head_logits(mixed.view(), source.head(), HEAD_BLOCK)?)
+}
+
+/// The place of a mixture of experts in a pass of [`vectors`] or [`vectors_with_retry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    /// The layer.
+    pub layer: usize,
+    /// The sequence, as its place in the list of sequences.
+    pub sequence: usize,
+    /// Whether the rows are retry rows.
+    pub retry: bool,
+}
+
+/// For each of `sequences`, the vectors that the output head reads: one row of the hidden size for each token. The
+/// logits of a token are the output head times its vector.
+///
+/// All the sequences go through a layer before `source` gives the next one, so a layer is read once for all of them.
+/// The streams of all of them are in memory. `experts` computes the output of each mixture of experts, of shape
+/// `[tokens, hidden]`, from the layer and the input. With `|_, layer, x| Ok(layer.moe.forward(x))` the vectors are
+/// those of the model, and a caller can also compute with other experts, or keep what the router chose.
+///
+/// # Errors
+///
+/// Returns the first error of `source` or of `experts`, or a [`ModelError`] as [`logits_at`] does.
+///
+/// # Panics
+///
+/// Panics if a sequence is empty, if a token is not in the vocabulary, or if `experts` gives another shape.
+pub fn vectors<S: LayerSource>(
+    source: &mut S,
+    sequences: &[&[i64]],
+    experts: impl FnMut(Place, &Layer<S::Rows>, ArrayView2<'_, f32>) -> Result<Array2<f32>, S::Error>,
+) -> Result<Vec<Array2<f32>>, S::Error> {
+    let vectors = run(source, sequences, experts)?;
+    Ok(vectors.into_iter().map(|[vectors]| vectors).collect())
+}
+
+/// As [`vectors`], with a second array for each sequence: the vectors of its retry rows. Retry row `t` is the vector
+/// that token `t` has if `experts` computes the retry rows for that token only, and the main rows for the tokens before
+/// it (see [the module](self)). `experts` is called for the main rows of a sequence, and then for its retry rows.
+///
+/// # Errors
+///
+/// Returns the errors of [`vectors`].
+///
+/// # Panics
+///
+/// Panics as [`vectors`] does.
+pub fn vectors_with_retry<S: LayerSource>(
+    source: &mut S,
+    sequences: &[&[i64]],
+    experts: impl FnMut(Place, &Layer<S::Rows>, ArrayView2<'_, f32>) -> Result<Array2<f32>, S::Error>,
+) -> Result<Vec<[Array2<f32>; 2]>, S::Error> {
+    run(source, sequences, experts)
+}
+
+/// The vectors of the main rows of each of `sequences`, and `N - 1` times those of its retry rows.
+fn run<S: LayerSource, const N: usize>(
+    source: &mut S,
+    sequences: &[&[i64]],
+    experts: impl FnMut(Place, &Layer<S::Rows>, ArrayView2<'_, f32>) -> Result<Array2<f32>, S::Error>,
+) -> Result<Vec<[Array2<f32>; N]>, S::Error> {
+    let streams = streams(source, sequences, experts)?;
+    let mixer = source.mixer();
+    Ok(streams
+        .into_iter()
+        .map(|streams: [_; N]| streams.map(|stream| mixer.forward(stream.view())))
+        .collect())
+}
+
+/// The streams of each of `sequences` after the last layer: the main rows, and `N - 1` times the retry rows.
+fn streams<S: LayerSource, const N: usize>(
+    source: &mut S,
+    sequences: &[&[i64]],
+    mut experts: impl FnMut(Place, &Layer<S::Rows>, ArrayView2<'_, f32>) -> Result<Array2<f32>, S::Error>,
+) -> Result<Vec<[Array2<f32>; N]>, S::Error> {
+    let (vocabulary, hidden) = source.embedding().size();
+    if vocabulary == 0 || hidden == 0 {
+        return Err(ModelError::NoEmbedding.into());
+    }
+    let branches = source.mixer().branches();
+    check_hidden(None, "mixer", hidden, source.mixer().hidden())?;
+    check_hidden(None, "output head", hidden, source.head().size().1)?;
+    let mut all = Vec::with_capacity(sequences.len());
+    for tokens in sequences {
+        let embedding = source.embedding().gather(&token_rows(tokens, vocabulary))?;
+        let stream = spread(embedding.view(), branches);
+        all.push(array::from_fn(|_| stream.clone()));
+    }
+    for index in 0..source.layers() {
+        let layer = source.layer(index)?;
+        layer.check(index, hidden, branches)?;
+        for (sequence, (streams, tokens)) in all.iter_mut().zip(sequences).enumerate() {
+            layer.forward(streams, tokens, |number, x| {
+                let place = Place {
+                    layer: index,
+                    sequence,
+                    retry: number > 0,
+                };
+                experts(place, &layer, x)
+            })?;
+        }
+    }
+    Ok(all)
 }
 
 /// `mixed` times the transpose of `head`, which [`Rows`] gives `block` rows at a time.

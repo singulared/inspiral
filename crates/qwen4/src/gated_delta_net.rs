@@ -30,10 +30,11 @@
 //! Its input is the layer's input as given; the normalisation before the layer and the residual around it are not
 //! part of it. All arithmetic is in `f32`.
 
+use std::array;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut1, Axis};
 
 use crate::parallel::{ROWS, in_parallel, product};
 use crate::shape::{Expected, fits};
@@ -228,64 +229,112 @@ impl GatedDeltaNet {
     ///
     /// Panics if the second dimension of `x` is not the hidden size.
     pub fn forward(&self, x: ArrayView2<'_, f32>) -> Array2<f32> {
-        assert_eq!(x.ncols(), self.hidden(), "the hidden size of `x`");
-        let weights = &self.weights;
-        let tokens = x.nrows();
-        let value_heads = weights.a.nrows();
-        let value_head_dim = weights.norm.len();
-        let key_head_dim = self.key / self.config.key_heads;
-        let value_heads_per_key_head = value_heads / self.config.key_heads;
+        let [output] = self.run([x]);
+        output
+    }
 
-        let qkv = self.convolved(&product(x, weights.qkv.view()));
-        let z = product(x, weights.z.view());
-        let beta = x.dot(&weights.b.t()).mapv(sigmoid);
+    /// The output for the vectors `xs[0]`, and for each other array the outputs of its rows as retry rows: row `t` is
+    /// the output of token `t` with its vector from that array, after the tokens before it with their vectors from
+    /// `xs[0]` (see [`crate::model`]).
+    pub(crate) fn run<const N: usize>(&self, xs: [ArrayView2<'_, f32>; N]) -> [Array2<f32>; N] {
+        let tokens = xs[0].nrows();
+        for x in &xs {
+            assert_eq!(x.ncols(), self.hidden(), "the hidden size of `x`");
+            assert_eq!(x.nrows(), tokens, "the tokens of the retry rows");
+        }
+        let weights = &self.weights;
+        let value_head_dim = weights.norm.len();
+        let projected = xs.map(|x| product(x, weights.qkv.view()));
+        let inputs: [Inputs; N] = array::from_fn(|index| self.inputs(xs[index], &projected[0], &projected[index]));
+
+        let mut gated = xs.map(|_| Array2::<f32>::zeros((tokens, weights.z.nrows())));
+        // A head needs the tokens in their order, and nothing of the other heads.
+        let mut heads: Vec<_> = (0..weights.a.nrows()).map(|head| (head, Vec::new())).collect();
+        for gated in &mut gated {
+            for ((_, parts), part) in heads
+                .iter_mut()
+                .zip(gated.axis_chunks_iter_mut(Axis(1), value_head_dim))
+            {
+                parts.push(part);
+            }
+        }
+        in_parallel(heads, |(head, mut gated)| {
+            let mut state = Array2::<f32>::zeros((self.key / self.config.key_heads, value_head_dim));
+            for token in 0..tokens {
+                let mut rows = inputs.iter().zip(&mut gated);
+                let (main, main_gated) = rows.next().expect("the main rows are the first");
+                // A retry row starts from the state that the tokens before it left, and leaves none itself.
+                for (inputs, gated) in rows {
+                    self.step(&mut state.clone(), inputs, token, head, gated.row_mut(token));
+                }
+                self.step(&mut state, main, token, head, main_gated.row_mut(token));
+            }
+        });
+        gated.map(|gated| product(gated.view(), weights.out.view()))
+    }
+
+    /// What the heads read of the tokens `x`, whose projection is `projected`. The convolution reads the tokens before
+    /// a token from `past`.
+    fn inputs(&self, x: ArrayView2<'_, f32>, past: &Array2<f32>, projected: &Array2<f32>) -> Inputs {
+        let weights = &self.weights;
         let rate = weights.a_log.mapv(f32::exp);
         let alpha = (x.dot(&weights.a.t()) + &weights.dt_bias).mapv(softplus) * &rate;
-        let alpha = alpha.mapv(|decay| (-decay).exp());
+        Inputs {
+            qkv: self.convolved(past, projected),
+            z: product(x, weights.z.view()),
+            alpha: alpha.mapv(|decay| (-decay).exp()),
+            beta: x.dot(&weights.b.t()).mapv(sigmoid),
+        }
+    }
+
+    /// Changes the state of `head` with one token, and writes what the head then reads to `gated`.
+    fn step(
+        &self,
+        state: &mut Array2<f32>,
+        inputs: &Inputs,
+        token: usize,
+        head: usize,
+        mut gated: ArrayViewMut1<'_, f32>,
+    ) {
+        let weights = &self.weights;
+        let (key_head_dim, value_head_dim) = state.dim();
+        let value_heads_per_key_head = weights.a.nrows() / self.config.key_heads;
         let gate = match self.config.output_gate {
             OutputGate::Silu => silu,
             OutputGate::Sigmoid => sigmoid,
         };
 
-        let mut gated = Array2::<f32>::zeros((tokens, value_heads * value_head_dim));
-        // A head needs the tokens in their order, and nothing of the other heads.
-        let heads = gated.axis_chunks_iter_mut(Axis(1), value_head_dim).enumerate();
-        in_parallel(heads.collect(), |(head, mut gated)| {
-            let key_head = head / value_heads_per_key_head;
-            let mut state = Array2::<f32>::zeros((key_head_dim, value_head_dim));
-            for token in 0..tokens {
-                let row = qkv.row(token);
-                let (queries, rest) = row.split_at(Axis(0), self.key);
-                let (keys, values) = rest.split_at(Axis(0), self.key);
-                let (_, query) = queries.split_at(Axis(0), key_head * key_head_dim);
-                let (query, _) = query.split_at(Axis(0), key_head_dim);
-                let (_, key) = keys.split_at(Axis(0), key_head * key_head_dim);
-                let (key, _) = key.split_at(Axis(0), key_head_dim);
-                let (_, value) = values.split_at(Axis(0), head * value_head_dim);
-                let (value, _) = value.split_at(Axis(0), value_head_dim);
-                let query = unit(query) / (key_head_dim as f32).sqrt();
-                let key = unit(key);
+        let key_head = head / value_heads_per_key_head;
+        let row = inputs.qkv.row(token);
+        let (queries, rest) = row.split_at(Axis(0), self.key);
+        let (keys, values) = rest.split_at(Axis(0), self.key);
+        let (_, query) = queries.split_at(Axis(0), key_head * key_head_dim);
+        let (query, _) = query.split_at(Axis(0), key_head_dim);
+        let (_, key) = keys.split_at(Axis(0), key_head * key_head_dim);
+        let (key, _) = key.split_at(Axis(0), key_head_dim);
+        let (_, value) = values.split_at(Axis(0), head * value_head_dim);
+        let (value, _) = value.split_at(Axis(0), value_head_dim);
+        let query = unit(query) / (key_head_dim as f32).sqrt();
+        let key = unit(key);
 
-                state *= alpha[[token, head]];
-                let unpredicted = (&value - &key.dot(&state)) * beta[[token, head]];
-                for (mut state_row, &key_value) in state.rows_mut().into_iter().zip(&key) {
-                    state_row.scaled_add(key_value, &unpredicted);
-                }
-                let read = query.dot(&state);
+        *state *= inputs.alpha[[token, head]];
+        let unpredicted = (&value - &key.dot(state)) * inputs.beta[[token, head]];
+        for (mut state_row, &key_value) in state.rows_mut().into_iter().zip(&key) {
+            state_row.scaled_add(key_value, &unpredicted);
+        }
+        let read = query.dot(state);
 
-                let mean_square = read.dot(&read) / value_head_dim as f32;
-                let scale = 1.0 / (mean_square + self.config.norm_eps).sqrt();
-                let start = head * value_head_dim;
-                for (index, (&read, &norm)) in read.iter().zip(&weights.norm).enumerate() {
-                    gated[[token, index]] = read * scale * norm * gate(z[[token, start + index]]);
-                }
-            }
-        });
-        product(gated.view(), weights.out.view())
+        let mean_square = read.dot(&read) / value_head_dim as f32;
+        let scale = 1.0 / (mean_square + self.config.norm_eps).sqrt();
+        let start = head * value_head_dim;
+        for (index, (&read, &norm)) in read.iter().zip(&weights.norm).enumerate() {
+            gated[index] = read * scale * norm * gate(inputs.z[[token, start + index]]);
+        }
     }
 
-    /// The causal depthwise convolution along the tokens, and `silu`. `projected` has shape `[tokens, channels]`.
-    fn convolved(&self, projected: &Array2<f32>) -> Array2<f32> {
+    /// The causal depthwise convolution along the tokens, and `silu`. `past` and `projected` have shape
+    /// `[tokens, channels]`. A token has its own row from `projected`, and those of the tokens before it from `past`.
+    fn convolved(&self, past: &Array2<f32>, projected: &Array2<f32>) -> Array2<f32> {
         let conv = &self.weights.conv;
         let kernel = conv.ncols();
         let mut out = Array2::zeros(projected.raw_dim());
@@ -297,7 +346,8 @@ impl GatedDeltaNet {
                     let Some(source) = (token + tap + 1).checked_sub(kernel) else {
                         continue;
                     };
-                    let product = &projected.row(source) * &conv.column(tap);
+                    let rows = if source == token { projected } else { past };
+                    let product = &rows.row(source) * &conv.column(tap);
                     out.scaled_add(1.0, &product);
                 }
                 out.mapv_inplace(silu);
@@ -305,6 +355,18 @@ impl GatedDeltaNet {
         });
         out
     }
+}
+
+/// What the heads read of the tokens of one array.
+struct Inputs {
+    /// The queries, keys and values after the convolution, of shape `[tokens, channels]`.
+    qkv: Array2<f32>,
+    /// The output gates before their function, of shape `[tokens, value heads * value head size]`.
+    z: Array2<f32>,
+    /// The part of the state that is left, of shape `[tokens, value heads]`.
+    alpha: Array2<f32>,
+    /// The part of the difference that goes into the state, of shape `[tokens, value heads]`.
+    beta: Array2<f32>,
 }
 
 /// `v` divided by `sqrt(sum of squares + UNIT_EPS)`.
@@ -369,7 +431,7 @@ mod tests {
         let layer = GatedDeltaNet::new(GatedDeltaNetWeights { conv, ..weights() }, config()).unwrap();
         let tokens = 2 * ROWS + 3;
         let projected = Array2::from_shape_fn((tokens, 3), |(token, channel)| (token * 3 + channel) as f32 * 1e-3);
-        let convolved = layer.convolved(&projected);
+        let convolved = layer.convolved(&projected, &projected);
         for ((token, channel), &found) in convolved.indexed_iter() {
             let mut sum = 0.0;
             for (tap, back) in (0..4).zip([3, 2, 1, 0]) {

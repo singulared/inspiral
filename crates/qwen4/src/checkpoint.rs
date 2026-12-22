@@ -397,24 +397,9 @@ impl Tensors {
 
     fn moe(&mut self, config: &Config, prefix: &str) {
         let (hidden, experts) = (config.hidden, config.experts);
-        let (intermediate, shared) = (config.expert_intermediate, config.shared_intermediate);
+        let shared = config.shared_intermediate;
         self.matrix(config, format!("{prefix}gate.weight"), &[experts, hidden]);
-        match config.layout {
-            Layout::Published => {
-                self.float(
-                    format!("{prefix}experts.gate_up_proj"),
-                    &[experts, intermediate.saturating_mul(2), hidden],
-                );
-                self.float(format!("{prefix}experts.down_proj"), &[experts, hidden, intermediate]);
-            }
-            Layout::Exl3 => {
-                for expert in 0..experts.min(self.most_experts) {
-                    self.matrix(config, expert_name(prefix, expert, "gate"), &[intermediate, hidden]);
-                    self.matrix(config, expert_name(prefix, expert, "up"), &[intermediate, hidden]);
-                    self.matrix(config, expert_name(prefix, expert, "down"), &[hidden, intermediate]);
-                }
-            }
-        }
+        self.experts(config, prefix);
         self.matrix(
             config,
             format!("{prefix}shared_expert.gate_proj.weight"),
@@ -431,6 +416,27 @@ impl Tensors {
             &[hidden, shared],
         );
         self.matrix(config, format!("{prefix}shared_expert_gate.weight"), &[1, hidden]);
+    }
+
+    /// The matrices of the experts of a block.
+    fn experts(&mut self, config: &Config, prefix: &str) {
+        let (hidden, experts, intermediate) = (config.hidden, config.experts, config.expert_intermediate);
+        match config.layout {
+            Layout::Published => {
+                self.float(
+                    format!("{prefix}experts.gate_up_proj"),
+                    &[experts, intermediate.saturating_mul(2), hidden],
+                );
+                self.float(format!("{prefix}experts.down_proj"), &[experts, hidden, intermediate]);
+            }
+            Layout::Exl3 => {
+                for expert in 0..experts.min(self.most_experts) {
+                    self.matrix(config, expert_name(prefix, expert, "gate"), &[intermediate, hidden]);
+                    self.matrix(config, expert_name(prefix, expert, "up"), &[intermediate, hidden]);
+                    self.matrix(config, expert_name(prefix, expert, "down"), &[hidden, intermediate]);
+                }
+            }
+        }
     }
 
     /// The n-gram embedding of the layer whose names start with `layer`.
@@ -849,7 +855,7 @@ const TABLES: &str = "ngram_embedding.safetensors";
 
 /// A model in a directory, as the published model is: `config.json`, and the checkpoint in shards with
 /// `model.safetensors.index.json` or in one file `model.safetensors`. A pack of ExLlamaV3 can have its n-gram tables in
-/// `ngram_embedding.safetensors` too. It gives the parts to [`crate::model::logits_at`] one layer at a time.
+/// `ngram_embedding.safetensors` too. It gives the parts to the passes of [`crate::model`] one layer at a time.
 ///
 /// A layer is read whole but for its n-gram table, from which a pass reads only the rows that its tokens name.
 /// When [`LayerSource::layer`] gives layer `i`, the read of layer `i + 1` has started, so it goes on while the
@@ -1084,6 +1090,64 @@ impl LayerSource for CheckpointSource {
 
     fn head(&self) -> &CheckpointRows {
         &self.head
+    }
+}
+
+/// The matrices of the experts of every layer, from a file apart from the rest of the model: the experts of another
+/// pack of the same model, for example, which have another number of bits.
+#[derive(Debug)]
+pub struct ExpertSource {
+    checkpoint: Checkpoint,
+    config: Config,
+}
+
+impl ExpertSource {
+    /// Opens the safetensors file or index `path`, and checks that it has the experts of each layer of `config`, in the
+    /// layout of `config`. Its other tensors are not looked at.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SourceError`] if the file cannot be opened, or if a matrix is missing or has another type or shape.
+    pub fn open(path: impl AsRef<Path>, config: &Config) -> Result<Self, SourceError> {
+        let checkpoint = Checkpoint::open(path)?;
+        let tensors = checkpoint
+            .tensors()
+            .map(|(name, tensor)| (name, (tensor.dtype(), tensor.shape())));
+        let mut left = Left(tensors.collect());
+        let mut expected = Tensors::empty();
+        expected.most_experts = left.0.len().saturating_add(1);
+        for index in 0..config.layers.len() {
+            expected.experts(config, &format!("{}mlp.", layer_prefix(index)));
+        }
+        for tensor in &expected.list {
+            left.take_entry(tensor)?;
+        }
+        Ok(Self {
+            checkpoint,
+            config: config.clone(),
+        })
+    }
+
+    /// The experts of layer `index`, as [`Moe::with_experts`] takes them: `gate_up` and `down`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the read.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` is not below the number of layers.
+    pub fn layer(&self, index: usize) -> Result<[Array3<f32>; 2], SourceError> {
+        let layers = self.config.layers.len();
+        assert!(
+            index < layers,
+            "the layer {index} is not below the number of layers, {layers}"
+        );
+        let prefix = format!("{}mlp.", layer_prefix(index));
+        let mut tensors = Tensors::empty();
+        tensors.experts(&self.config, &prefix);
+        let bytes = read(&self.checkpoint, &tensors.list)?.wait()?;
+        Ok(Values::new(&self.checkpoint, &tensors.list, &bytes).experts(&self.config, &prefix))
     }
 }
 

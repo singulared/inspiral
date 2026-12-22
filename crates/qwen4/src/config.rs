@@ -501,6 +501,11 @@ impl Config {
         self.end_of_sequence
     }
 
+    /// The number of experts of a layer (`num_experts`).
+    pub fn experts(&self) -> usize {
+        self.experts
+    }
+
     /// The number of experts that each token chooses (`num_experts_per_tok`).
     pub fn top_k(&self) -> usize {
         self.top_k

@@ -11,9 +11,9 @@ use common::{assert_close, f32s, i64s, read};
 use half::f16;
 use inspiral_exl3::Exl3Error;
 use inspiral_loader::Dtype;
-use inspiral_qwen4::checkpoint::{CheckpointError, CheckpointSource, SourceError};
+use inspiral_qwen4::checkpoint::{CheckpointError, CheckpointSource, ExpertSource, SourceError};
 use inspiral_qwen4::config::Layout;
-use inspiral_qwen4::model::{LayerSource, logits_at};
+use inspiral_qwen4::model::{LayerSource, Place, logits_at, vectors};
 use inspiral_qwen4::rows::Rows;
 use ndarray::{Array1, Array2, Axis};
 use safetensors::tensor::TensorView;
@@ -115,6 +115,117 @@ fn a_pack_in_one_file_gives_the_same_logits() {
         logits(&mut CheckpointSource::open(directory).unwrap(), &tokens),
         logits(&mut CheckpointSource::open(fixture()).unwrap(), &tokens)
     );
+}
+
+#[test]
+fn many_sequences_give_the_vectors_that_each_gives_alone() {
+    let mut source = CheckpointSource::open(fixture()).unwrap();
+    let [long, short] = ["long", "short"].map(|name| sequence(name).0);
+    let mut places = Vec::new();
+    let found = vectors(&mut source, &[&long, &short, &long[..7]], |place, layer, x| {
+        places.push(place);
+        // The steps of `Moe::forward`, one by one.
+        let routing = layer.moe.route(x);
+        let outputs = layer.moe.expert_outputs(x, &routing);
+        Ok(layer.moe.combine(x, &routing, outputs.view()))
+    })
+    .unwrap();
+    let expected: Vec<Place> = (0..source.layers())
+        .flat_map(|layer| {
+            (0..3).map(move |sequence| Place {
+                layer,
+                sequence,
+                retry: false,
+            })
+        })
+        .collect();
+    assert_eq!(places, expected);
+
+    let head = source.head().gather(&(0..256).collect::<Vec<_>>()).unwrap();
+    for (tokens, vectors) in [&long[..], &short, &long[..7]].into_iter().zip(&found) {
+        assert_eq!(vectors.dot(&head.t()), logits(&mut source, tokens));
+    }
+}
+
+#[test]
+fn an_error_of_the_experts_ends_the_pass() {
+    let mut source = CheckpointSource::open(fixture()).unwrap();
+    let mut calls = 0;
+    let result = vectors(&mut source, &[&[1, 2], &[3]], |_, layer, x| {
+        calls += 1;
+        if calls == 2 {
+            return Err(CheckpointError::Missing { name: "it".to_owned() }.into());
+        }
+        Ok(layer.moe.forward(x))
+    });
+    assert!(matches!(
+        result,
+        Err(SourceError::Check(CheckpointError::Missing { .. }))
+    ));
+    assert_eq!(calls, 2);
+}
+
+/// The names of the tensors of the experts have this part, and no others have it.
+const EXPERTS: &str = ".mlp.experts.";
+
+#[test]
+fn experts_from_another_file_replace_those_of_the_model() {
+    let (tokens, _) = sequence("long");
+    let with = |experts: &Path| {
+        let mut source = CheckpointSource::open(fixture()).unwrap();
+        let experts = ExpertSource::open(experts, source.config()).unwrap();
+        let vectors = vectors(&mut source, &[&tokens], |place, layer, x| {
+            let [gate_up, down] = experts.layer(place.layer)?;
+            Ok(layer.moe.with_experts(gate_up, down).unwrap().forward(x))
+        });
+        vectors.unwrap().remove(0)
+    };
+    let expected = |directory: PathBuf| {
+        let mut source = CheckpointSource::open(directory).unwrap();
+        let vectors = vectors(&mut source, &[&tokens], |_, layer, x| Ok(layer.moe.forward(x)));
+        vectors.unwrap().remove(0)
+    };
+
+    // A file with the experts only, as they are.
+    let only = |test: &str, change: fn(&mut Tensors)| {
+        let directory = copy(test, |model, table| {
+            model.retain(|name, _| name.contains(EXPERTS));
+            table.clear();
+            change(model);
+        });
+        directory.join("model.safetensors")
+    };
+    let same = expected(fixture());
+    assert_eq!(with(&only("experts_same", |_| ())), same);
+
+    // Other experts: the whole model with them, and the model with them from their own file.
+    let negate = |tensors: &mut Tensors| {
+        let scales = tensors.iter_mut();
+        for (_, (dtype, _, bytes)) in
+            scales.filter(|(name, _)| name.contains(EXPERTS) && name.ends_with("down_proj.svh"))
+        {
+            assert_eq!(*dtype, Dtype::F16);
+            // The sign of a little-endian f16.
+            bytes.iter_mut().skip(1).step_by(2).for_each(|byte| *byte ^= 0x80);
+        }
+    };
+    let other = expected(copy("experts_other_model", |model, _| negate(model)));
+    assert_ne!(other, same);
+    assert_eq!(with(&only("experts_other", negate)), other);
+}
+
+#[test]
+fn a_file_without_an_expert_is_refused() {
+    let source = CheckpointSource::open(fixture()).unwrap();
+    let name = format!("{ROOT}.layers.1.mlp.experts.0.up_proj.trellis");
+    let directory = copy("experts_missing", |model, _| {
+        model.remove(&name).unwrap();
+    });
+    let result = ExpertSource::open(directory.join("model.safetensors"), source.config());
+    let Err(SourceError::Check(CheckpointError::Missing { name: missing })) = result else {
+        panic!("expected a missing tensor, got {result:?}");
+    };
+    assert_eq!(missing, format!("{ROOT}.layers.1.mlp.experts.0.up_proj.weight"));
 }
 
 #[test]

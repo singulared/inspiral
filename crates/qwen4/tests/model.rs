@@ -7,9 +7,11 @@ use std::convert::Infallible;
 use common::parts::{self, BRANCHES, NORM_EPS, TOP_K};
 use common::{assert_close, f32s, i64s, read};
 use inspiral_qwen4::gated_residual::{GatedResidual, GatedResidualConfig, Mixer, MixerWeights};
-use inspiral_qwen4::model::{Attention, Layer, LayerSource, Model, ModelError, ModelParts, logits_at};
+use inspiral_qwen4::model::{
+    Attention, Layer, LayerSource, Model, ModelError, ModelParts, Place, logits_at, vectors, vectors_with_retry,
+};
 use inspiral_qwen4::moe::{Moe, MoeWeights};
-use ndarray::{Array1, Array2, Array3, Axis};
+use ndarray::{Array1, Array2, Array3, ArrayView2, Axis, Ix1};
 use safetensors::SafeTensors;
 
 fn parts(file: &SafeTensors<'_>) -> ModelParts {
@@ -297,6 +299,76 @@ fn logits_at_takes_each_layer_once_in_order_and_gives_the_logits_of_the_model() 
         Ok(whole.select(Axis(0), &places))
     );
     assert_eq!(source.asked, [0, 1, 2, 3, 4]);
+}
+
+/// The output of other experts, for the tests of the retry rows: far from that of the block, so that every state that a
+/// retry row reads has other values in the retry rows.
+fn others(layer: &Layer, x: ArrayView2<'_, f32>) -> Array2<f32> {
+    layer.moe.forward(x) * -2.0 + 0.5
+}
+
+#[test]
+fn a_retry_row_is_the_row_of_a_pass_in_which_only_that_token_uses_the_other_experts() {
+    let bytes = read("model.safetensors");
+    let file = SafeTensors::deserialize(&bytes).unwrap();
+    let mut source = InMemory::new(parts(&file));
+    let [long, short] = ["long.tokens", "short.tokens"].map(|name| i64s::<Ix1>(&file, name).to_vec());
+    let sequences = [&long[..], &short];
+
+    let mut places = Vec::new();
+    let found = vectors_with_retry(&mut source, &sequences, |place, layer, x| {
+        places.push(place);
+        Ok(if place.retry {
+            others(layer, x)
+        } else {
+            layer.moe.forward(x)
+        })
+    })
+    .unwrap();
+    assert_eq!(source.asked, [0, 1, 2, 3, 4]);
+    let place = |layer, sequence, retry| Place { layer, sequence, retry };
+    assert_eq!(
+        places[..5],
+        [
+            place(0, 0, false),
+            place(0, 0, true),
+            place(0, 1, false),
+            place(0, 1, true),
+            place(1, 0, false),
+        ]
+    );
+
+    let usual = vectors(&mut source, &sequences, |_, layer, x| Ok(layer.moe.forward(x))).unwrap();
+    for ((tokens, [main, retry]), usual) in sequences.iter().zip(&found).zip(&usual) {
+        assert_eq!(main, usual);
+        for token in 0..tokens.len() {
+            let alone = vectors(&mut source, &[tokens], |_, layer, x| {
+                let mut output = layer.moe.forward(x);
+                output.row_mut(token).assign(&others(layer, x).row(token));
+                Ok(output)
+            })
+            .unwrap();
+            assert_eq!(
+                retry.row(token),
+                alone[0].row(token),
+                "token {token} of {}",
+                tokens.len()
+            );
+            assert_ne!(retry.row(token), main.row(token), "token {token} of {}", tokens.len());
+        }
+    }
+}
+
+#[test]
+fn retry_rows_with_the_same_experts_are_the_main_rows() {
+    let bytes = read("model.safetensors");
+    let file = SafeTensors::deserialize(&bytes).unwrap();
+    let mut source = InMemory::new(parts(&file));
+    // Longer than a block of rows that a core computes.
+    let tokens: Vec<i64> = (0..300).map(|token| token * 7 % 64).collect();
+    let found = vectors_with_retry(&mut source, &[&tokens], |_, layer, x| Ok(layer.moe.forward(x))).unwrap();
+    let [main, retry] = &found[0];
+    assert_eq!(main, retry);
 }
 
 #[test]
