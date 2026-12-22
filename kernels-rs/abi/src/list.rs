@@ -41,6 +41,13 @@ macro_rules! for_each_kernel {
     exl3_moe_act [exl3_moe_act] {
         gu: $crate::In<f32>, ids: $crate::In<i32>, meta: $crate::In<i32>, suh: $crate::In<f32>,
         a: $crate::Out<$crate::F16>, experts: u32, inter: u32, slots: u32, limit: f32 }
+    // exl3_linear and exl3_fold at K = 8 (exl3.rs): the same fields without k
+    exl3_linear8 [exl3_linear8_r1, exl3_linear8_r2, exl3_linear8_r3, exl3_linear8_r4] {
+        x: $crate::In<f32>, trellis: $crate::In<u16>, suh: $crate::In<f32>, svh: $crate::In<f32>, y: $crate::Out<f32>,
+        part: $crate::InOut<f32>, counters: $crate::InOut<u32>, kts: u32, nts: u32, rows: u32 }
+    exl3_fold8 [exl3_fold8, exl3_fold8t] {
+        trellis: $crate::In<u16>, suh: $crate::In<f32>, svh: $crate::In<f32>, w: $crate::Out<$crate::F16>, kts: u32,
+        nts: u32 }
 
     // ---- norms ----
     rms_norm [rms_norm_256, rms_norm_1024] {

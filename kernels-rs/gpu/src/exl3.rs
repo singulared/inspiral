@@ -1,6 +1,6 @@
 // Portions derived from ExLlamaV3 and Kyojin (MIT); see kernels-rs/ORIGINS.md and kernels-rs/licenses/.
-//! EXL3 trellis decode on the device. The same function, bit for bit, as this project's CPU decode of the format (not
-//! yet in this repository): the window, the `mul1` codebook in two exact f32 steps and one rounding to f16, the
+//! EXL3 trellis decode on the device. The same function, bit for bit, as this project's CPU decode of the format
+//! (`crates/exl3`): the window, the `mul1` codebook in two exact f32 steps and one rounding to f16, the
 //! fragment-order place.
 
 const MUL1: u32 = 0x83DC_D12D;
@@ -227,7 +227,7 @@ unsafe extern "llvm-intrinsic" {
 /// The state of ring position `p` from the tile's words in registers in the low 16 bits, the high 16 bits garbage (`p`
 /// and `K` constants after the unroll, so this is one `v_bfe` or `v_alignbit`; the product reads only the low half).
 #[inline(always)]
-fn window<const K: u32>(w: &[u32; 40], p: u32) -> u32 {
+fn window<const K: u32>(w: &[u32; 64], p: u32) -> u32 {
     let nbits = 256 * K;
     let b0 = ((p + 1) * K + nbits - 16) % nbits;
     let w0 = (b0 / 32) as usize;
@@ -275,7 +275,7 @@ fn codes(a: u32, b: u32) -> u32 {
 /// Weights `p` and `p + 1` as a half2: the codebook values, then one packed fp16 FMA for both — the same single
 /// rounding as `mul1`.
 #[inline(always)]
-fn pair<const K: u32>(w: &[u32; 40], p: u32) -> H2 {
+fn pair<const K: u32>(w: &[u32; 64], p: u32) -> H2 {
     let h = codes(window::<K>(w, p), window::<K>(w, p + 1));
     unsafe { fma_h2(transmute::<u32, H2>(h), H2([K_INV as f16; 2]), H2([K_BIAS as f16; 2])) }
 }
@@ -283,7 +283,7 @@ fn pair<const K: u32>(w: &[u32; 40], p: u32) -> H2 {
 /// Ring positions 8T..8T+8 into the tile's columns T/4 and T/4 + 8, against the activation pairs of rows 2(T%4) (+1)
 /// and 8 + 2(T%4) (+1).
 #[inline(always)]
-fn step<const K: u32, const T: u32>(w: &[u32; 40], xp: &[H2; 8], acc: &mut [f32; 16]) {
+fn step<const K: u32, const T: u32>(w: &[u32; 64], xp: &[H2; 8], acc: &mut [f32; 16]) {
     let (p, m, c) = (8 * T, (T % 4) as usize, (T / 4) as usize);
     unsafe {
         acc[c] = fdot2(pair::<K>(w, p), xp[m], acc[c], false);
@@ -299,7 +299,7 @@ macro_rules! steps {
 
 /// One tile against its 16 activations, into the lane's 16 column sums.
 #[inline(always)]
-fn tile<const K: u32>(w: &[u32; 40], xp: &[H2; 8], acc: &mut [f32; 16]) {
+fn tile<const K: u32>(w: &[u32; 64], xp: &[H2; 8], acc: &mut [f32; 16]) {
     steps!(K, w, xp, acc; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
 }
 
@@ -321,7 +321,7 @@ pub unsafe fn gemv_spike<const K: u32>(trellis: *const u16, x: *const f16, part:
         let mut kt = ks * per + wave;
         while kt < (ks + 1) * per {
             let t = unsafe { trellis.add(((z * kts + kt) * nts + nt) * tw) } as *const u32;
-            let mut w = [0u32; 40];
+            let mut w = [0u32; 64];
             for i in 0..(8 * K) as usize { w[i] = unsafe { *t.add(i) }; }
             let xv = unsafe { x.add((z * kts + kt) * 16) } as *const H2;
             let mut xp = [H2([0.0; 2]); 8];
@@ -379,7 +379,7 @@ unsafe fn hadamard_lds(v: *mut f32, n: usize, tid: usize, threads: usize) {
 
 /// The step of `step` with R rows: each decoded pair meets every row's activation pair.
 #[inline(always)]
-fn step_r<const K: u32, const T: u32, const R: usize>(w: &[u32; 40], xp: &[[H2; 8]; R], acc: &mut [[f32; 16]; R]) {
+fn step_r<const K: u32, const T: u32, const R: usize>(w: &[u32; 64], xp: &[[H2; 8]; R], acc: &mut [[f32; 16]; R]) {
     let (p, m, c) = (8 * T, (T % 4) as usize, (T / 4) as usize);
     let (a, b, d, e) = (pair::<K>(w, p), pair::<K>(w, p + 2), pair::<K>(w, p + 4), pair::<K>(w, p + 6));
     for r in 0..R {
@@ -397,7 +397,7 @@ macro_rules! steps_r {
 }
 
 #[inline(always)]
-fn tile_r<const K: u32, const R: usize>(w: &[u32; 40], xp: &[[H2; 8]; R], acc: &mut [[f32; 16]; R]) {
+fn tile_r<const K: u32, const R: usize>(w: &[u32; 64], xp: &[[H2; 8]; R], acc: &mut [[f32; 16]; R]) {
     steps_r!(K, R, w, xp, acc; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
 }
 
@@ -453,7 +453,7 @@ pub unsafe fn linear<const K: u32, const R: usize>(x: *const f32, trellis: *cons
             let t = unsafe { trellis.add(((ks * per + kt % 8) * nts + nt) * tw) } as *const u32;
             #[cfg(not(exl3_nodram))]
             let t = unsafe { trellis.add(((ks * per + kt) * nts + nt) * tw) } as *const u32;
-            let mut w = [0u32; 40];
+            let mut w = [0u32; 64];
             for i in 0..(8 * K) as usize { w[i] = unsafe { *t.add(i) }; }
             let mut xp = [[H2([0.0; 2]); 8]; R];
             for r in 0..R {

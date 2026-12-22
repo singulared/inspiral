@@ -19,6 +19,12 @@ pub mod exl3_dequant_t {
 /// ksplit divides kts into whole 128-blocks (kts/ksplit a multiple of 8) and nts is a multiple of 8. `part` holds
 /// ceil(nts/COLS)·chunks·ksplit·R·COLS·16 floats; `counters` one u32 per column group and chunk, zero before the first
 /// launch, and every launch leaves them zero (the last block of a group resets its counter).
+///
+/// `exl3_linear8_r{1,2,3,4}` are the same at K = 8, with this geometry and the same arguments but `k`. They are kernels
+/// of their own because a kernel's registers are fixed for all its rates, and K = 8 needs more of them.
+///
+/// `exl3_linear_r*` do not check `k`: any value but 2, 3 and 4 runs as 5. So a launcher must refuse a `k` that is not
+/// in 2..=5.
 pub mod exl3_linear {
     pub const NAMES: [&[u8]; 4] = [b"exl3_linear_r1\0", b"exl3_linear_r2\0", b"exl3_linear_r3\0", b"exl3_linear_r4\0"];
     pub const WAVES: u32 = 4;
@@ -61,7 +67,9 @@ pub mod exl3_rot {
 /// folded in: w = diag(suh) · H Ŵ H · diag(svh) / 128 (H per 128-block, both sides), fp16 in ggml's [16·kts, 16·nts]
 /// (the input fastest), so the GEMM takes x as it is. The kernel is `exl3_fold2` (the first fold kernel was removed),
 /// after Kyojin's reconstruct_had: the block in fp16 in LDS, the Hadamards in registers and lane exchanges. Launched
-/// inputs first, as (kts / 8, nts / 8) blocks of BLOCK, one per 128 × 128 block of the weight, with LDS_BYTES.
+/// inputs first, as (kts / 8, nts / 8) blocks of BLOCK, one per 128 × 128 block of the weight, with LDS_BYTES. K is in
+/// 2..=5 here, and the launcher must check it: any value but 2, 3 and 4 runs as 5. `exl3_fold8(trellis, suh, svh, w,
+/// kts, nts)` is the same at K = 8.
 pub mod exl3_fold {
     pub const NAME: &[u8] = b"exl3_fold2\0";
     pub const BLOCK: u32 = 256;
@@ -70,7 +78,8 @@ pub mod exl3_fold {
 
 /// `exl3_fold2t(trellis, suh, svh, w, kts, nts, k)`: `exl3_fold`'s weight stored transposed, w `[in][out]` fp16 with
 /// the outputs contiguous (an NN GEMM's layout), the same values bit for bit. Launched outputs first, as
-/// (nts / 8, kts / 8) blocks of BLOCK with LDS_BYTES.
+/// (nts / 8, kts / 8) blocks of BLOCK with LDS_BYTES. The rule for `k` is
+/// that of `exl3_fold`. `exl3_fold8t` is the same at K = 8, without `k`.
 pub mod exl3_fold_t {
     pub const NAME: &[u8] = b"exl3_fold2t\0";
     pub const BLOCK: u32 = 256;

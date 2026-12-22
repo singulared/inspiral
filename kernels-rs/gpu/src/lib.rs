@@ -1315,3 +1315,55 @@ topk_radix! {
     let mut j = tid;
     while j < k { unsafe { *sel.add(t * k as usize + j as usize) = topk::rank_index(*ranks.add(j as usize)) as i32 }; j += BLOCK; }
 } }
+
+/// `abi::exl3_linear` at K = 8, a kernel of its own per row count. A kernel's registers are fixed for all its rates, so
+/// as an arm of `exl3_linear_k` this one would raise them for the lower rates too.
+#[inline(always)]
+fn exl3_linear8<const R: usize>(x: *const f32, trellis: *const u16, suh: *const f32, svh: *const f32, y: *mut f32,
+                                part: *mut f32, counters: *mut u32, kts: u32, nts: u32, rows: u32) {
+    use abi::exl3_linear::{lds_bytes, BLOCK};
+    gpu::guard(BLOCK, lds_bytes(kts / gpu::dispatch().grid_size_y, R as u32));
+    unsafe { exl3::linear::<8, R>(x, trellis, suh, svh, y, part, counters, kts, nts, rows) }
+}
+
+exl3_linear8_r1! {
+    (Args { x: In(x), trellis: In(trellis), suh: In(suh), svh: In(svh), y: Out(y), part: InOut(part),
+            counters: InOut(counters), kts, nts, rows }) => {
+    exl3_linear8::<1>(x, trellis, suh, svh, y, part, counters, kts, nts, rows)
+} }
+
+exl3_linear8_r2! {
+    (Args { x: In(x), trellis: In(trellis), suh: In(suh), svh: In(svh), y: Out(y), part: InOut(part),
+            counters: InOut(counters), kts, nts, rows }) => {
+    exl3_linear8::<2>(x, trellis, suh, svh, y, part, counters, kts, nts, rows)
+} }
+
+exl3_linear8_r3! {
+    (Args { x: In(x), trellis: In(trellis), suh: In(suh), svh: In(svh), y: Out(y), part: InOut(part),
+            counters: InOut(counters), kts, nts, rows }) => {
+    exl3_linear8::<3>(x, trellis, suh, svh, y, part, counters, kts, nts, rows)
+} }
+
+exl3_linear8_r4! {
+    (Args { x: In(x), trellis: In(trellis), suh: In(suh), svh: In(svh), y: Out(y), part: InOut(part),
+            counters: InOut(counters), kts, nts, rows }) => {
+    exl3_linear8::<4>(x, trellis, suh, svh, y, part, counters, kts, nts, rows)
+} }
+
+exl3_fold8! {
+    /// `abi::exl3_fold` at K = 8. A kernel of its own, so that no rate can be passed that it does not have.
+    (Args { trellis: In(trellis), suh: In(suh), svh: In(svh), w: Out::<F16>(w), kts, nts }) => {
+    use abi::exl3_fold::{BLOCK, LDS_BYTES};
+    gpu::guard(BLOCK, LDS_BYTES);
+    if kts % 8 != 0 || nts % 8 != 0 { core::intrinsics::abort(); }
+    unsafe { exl3::fold2::<8, false>(trellis, suh, svh, w.cast::<f16>(), kts, nts) }
+} }
+
+exl3_fold8t! {
+    /// `abi::exl3_fold_t` at K = 8, as `exl3_fold8`.
+    (Args { trellis: In(trellis), suh: In(suh), svh: In(svh), w: Out::<F16>(w), kts, nts }) => {
+    use abi::exl3_fold_t::{BLOCK, LDS_BYTES};
+    gpu::guard(BLOCK, LDS_BYTES);
+    if kts % 8 != 0 || nts % 8 != 0 { core::intrinsics::abort(); }
+    unsafe { exl3::fold2::<8, true>(trellis, suh, svh, w.cast::<f16>(), kts, nts) }
+} }
