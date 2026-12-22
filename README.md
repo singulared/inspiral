@@ -11,10 +11,16 @@ gated residual, the n-gram embedding and the mixture-of-experts block. Together 
 random model. The tokenizer gives the ids of the model's reference tokenizer on every text tested. The loader
 reads the headers and tensors of safetensors checkpoints. The reference reads a model in the published layout from
 its directory, one layer at a time, and gives the logits of the chosen tokens; on a small random model in that
-layout, they differ from those of transformers by at most 1e-5 of the largest logit. It has not run the published
-model yet. The EXL3 decoder, for the codebook `mul1`, agrees with two decoders in PyTorch on tensors of random bits.
-The reference also reads the model from an EXL3 pack of ExLlamaV3; on a small pack of random bits, the same bound
-holds. The GPU kernels of the runtime are here (`kernels-rs`); the runtime itself follows (see the plan).
+layout, they differ from those of transformers by at most 1e-5 of the largest logit. The EXL3 decoder, for the
+codebook `mul1`, agrees with two decoders in PyTorch on tensors of random bits. The reference also reads the model
+from an EXL3 pack of ExLlamaV3; on a small pack of random bits, the same bound holds.
+
+The reference has run the text model of Qwen4-35B-A3B, without the MTP layer, from one such pack
+(`turboderp/Qwen4-35B-A3B-exl3`, branch `4.17bpw_h5_ng8`). On the first 4,096 tokens of the WikiText-2 raw test set its
+perplexity is 6.233; ExLlamaV3 1.7.4 gives 6.225 to 6.248 on the same tokens, in four runs with different precision and
+kernel settings. These were runs by hand, not a test in this repository. The published BF16 weights have not been run.
+
+The GPU kernels of the runtime are here (`kernels-rs`); the runtime itself follows (see the plan).
 
 ## Plan
 
