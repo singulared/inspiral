@@ -53,6 +53,7 @@ functions! {
     error_string = hipGetErrorString(Status) -> *const c_char;
     device_name = hipDeviceGetName(*mut c_char, c_int, c_int) -> Status;
     load_data = hipModuleLoadData(*mut Handle, *const c_void) -> Status;
+    unload = hipModuleUnload(Handle) -> Status;
     get_function = hipModuleGetFunction(*mut Handle, Handle, *const c_char) -> Status;
     malloc = hipMalloc(*mut *mut c_void, usize) -> Status;
     free = hipFree(*mut c_void) -> Status;
@@ -67,7 +68,7 @@ functions! {
 pub struct Device {
     functions: Functions,
     module: Handle,
-    /// The code object. The runtime can keep a pointer to it.
+    /// The code object. The runtime can keep a pointer to it until the module is unloaded.
     _object: Box<[u8]>,
     /// The functions above point into it. Never unloaded: the runtime has threads and exit handlers of its own.
     _library: ManuallyDrop<Library>,
@@ -211,6 +212,18 @@ impl Device {
             status,
             text: text.to_string_lossy().into_owned(),
         })
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        // `open` failed before it loaded the module.
+        if self.module.is_null() {
+            return;
+        }
+        // SAFETY: loaded by `open`, and no launch is running: `run` waits for its end. The code object is dropped after
+        // this. A failure is not reported: there is nothing left to do with the module.
+        unsafe { (self.functions.unload)(self.module) };
     }
 }
 
