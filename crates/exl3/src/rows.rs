@@ -44,7 +44,8 @@ impl Rings {
 
     /// The number of bytes of a ring.
     pub fn bytes(&self) -> usize {
-        2 + self.width * self.bits / 8
+        // `new` checked that the width is a multiple of 16. The width times the bits can be too large for a `usize`.
+        2 + self.width / 8 * self.bits
     }
 
     /// The values of the rings in `bytes`, of shape `[rings, width]`.
@@ -200,6 +201,15 @@ mod tests {
             (usize::MAX, usize::MAX),
         ] {
             assert_eq!(Rings::new(width, words), Err(Exl3Error::Ring { width, words }));
+        }
+    }
+
+    #[test]
+    fn the_size_of_a_very_wide_ring_does_not_overflow() {
+        let width = 1 << 62;
+        for bits in [4, 7] {
+            let rings = Rings::new(width, 1 + width / 16 * bits).unwrap();
+            assert_eq!((rings.bits(), rings.bytes()), (bits, 2 + (bits << 59)));
         }
     }
 
