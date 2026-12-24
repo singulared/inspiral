@@ -59,7 +59,9 @@ def decoders():
             with urlopen(url, timeout=60) as response:
                 source = response.read()
             found = hashlib.sha256(source).hexdigest()
-            assert found == digest, f"{url} has the hash {found}"
+            # Not an `assert`, which `python -O` leaves out: this code runs next.
+            if found != digest:
+                raise RuntimeError(f"{url} has the hash {found}, expected {digest}")
             (Path(directory) / f"{name}.py").write_bytes(source)
         sys.path.insert(0, directory)
         try:
