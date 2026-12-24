@@ -5,10 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use inspiral_qwen4::checkpoint::CheckpointSource;
+use inspiral_qwen4::checkpoint::{CheckpointSource, ExpertSource};
 use inspiral_qwen4::model::{LayerSource, logits_at, vectors};
 use inspiral_qwen4::rows::Rows;
-use ndarray::{Array, Array1, Array2, Array3, ArrayD, Axis, Dimension, Ix2, IxDyn};
+use ndarray::{Array, Array1, Array2, Array3, ArrayD, Axis, Dimension, Ix2, IxDyn, s};
 use safetensors::tensor::TensorView;
 use safetensors::{Dtype, SafeTensors, serialize};
 use serde_json::{Value, json};
@@ -199,6 +199,50 @@ fn the_table_chooses_the_experts_of_the_main_rows() {
                     .iter()
                     .all(|&change| change > 0.0)
             );
+        }
+    }
+}
+
+/// Retry row `t` is the row of a pass over the tokens up to `t` in which only token `t` has all its experts from the
+/// pack. The tokens before it have the low ones, but for those that the table names.
+#[test]
+fn a_retry_row_is_that_of_a_pass_in_which_only_its_token_has_the_experts_of_the_pack() {
+    let directory = directory("retry");
+    let low = negated_experts(&directory);
+    let table: [&[usize]; 3] = [&[1], &[], &[0, 3]];
+    let keep = directory.join("keep.json");
+    fs::write(&keep, json!(table).to_string()).unwrap();
+    let options: [&Path; 5] = ["--low".as_ref(), &low, "--keep".as_ref(), &keep, "--retry".as_ref()];
+    let results = replayed(&directory, &options);
+
+    let mut source = CheckpointSource::open(pack()).unwrap();
+    let low = ExpertSource::open(&low, source.config()).unwrap();
+    let low: Vec<_> = (0..source.layers()).map(|layer| low.layer(layer).unwrap()).collect();
+    // The short sequence, and the long one past the budget of the indexer and at its end.
+    let places = [(0..24).chain([149]).collect(), vec![0, 1, 2]];
+    for ((result, tokens), places) in results.iter().zip([&long()[..], &SHORT]).zip(places) {
+        let [main, retry]: [Array2<f32>; 2] = ["vectors", "retry_vectors"].map(|name| result.f32s(name));
+        // One sequence for each retried token, which is its last.
+        let sequences: Vec<&[i64]> = places.iter().map(|&retried| &tokens[..=retried]).collect();
+        let passes = vectors(&mut source, &sequences, |place, layer, x| {
+            let [gate_up, down] = low[place.layer].clone();
+            let other = layer.moe.with_experts(gate_up, down).unwrap();
+            let routing = layer.moe.route(x);
+            let of_pack = layer.moe.expert_outputs(x, &routing);
+            let mut outputs = other.expert_outputs(x, &routing);
+            for ((token, slot), expert) in routing.indices.indexed_iter() {
+                if token == places[place.sequence] || table[place.layer].contains(expert) {
+                    let output = s![token, slot, ..];
+                    outputs.slice_mut(output).assign(&of_pack.slice(output));
+                }
+            }
+            Ok(layer.moe.combine(x, &routing, outputs.view()))
+        });
+        for (pass, retried) in passes.unwrap().iter().zip(places) {
+            assert_eq!(pass.row(retried), retry.row(retried), "token {retried}");
+            assert_ne!(pass.row(retried), main.row(retried), "token {retried}");
+            let before = s![..retried, ..];
+            assert_eq!(pass.slice(before), main.slice(before), "the tokens before {retried}");
         }
     }
 }
