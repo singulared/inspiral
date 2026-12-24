@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use common::parts::{Tensors, parts};
 use common::{assert_close, f32s, i64s, read};
 use inspiral_loader::LoaderError;
-use inspiral_qwen4::checkpoint::{CheckpointError, CheckpointSource, SourceError};
+use inspiral_qwen4::checkpoint::{CheckpointError, CheckpointSource, ExpertSource, SourceError};
 use inspiral_qwen4::config::ConfigError;
 use inspiral_qwen4::model::{LayerSource, Model, logits_at};
 use inspiral_qwen4::ngram_embedding::NgramEmbeddingError;
@@ -348,4 +348,19 @@ fn a_hash_outside_its_table_is_refused_when_its_layer_is_read() {
         )),
         "{error}"
     );
+}
+
+#[test]
+fn the_experts_alone_are_those_of_the_model() {
+    let mut source = CheckpointSource::open(fixture()).unwrap();
+    let experts = ExpertSource::open(fixture().join("model.safetensors.index.json"), source.config()).unwrap();
+    for index in 0..source.layers() {
+        let moe = source.layer(index).unwrap().moe;
+        let [gate_up, down] = experts.layer(index).unwrap();
+        let other = moe.with_experts(gate_up, down).unwrap();
+        let x = Array2::from_shape_fn((40, moe.hidden()), |(row, column)| {
+            ((row * 31 + column) as f32 * 0.37).sin()
+        });
+        assert_eq!(other.forward(x.view()), moe.forward(x.view()), "layer {index}");
+    }
 }
