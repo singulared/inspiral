@@ -277,21 +277,13 @@ impl Tensors {
         }
     }
 
-    /// The tensors that a checkpoint of `count` tensors must have. If `config` has more experts than that, one of the
-    /// first `count + 1` is missing, so the list ends with them: a wrong number does not make a list without end.
-    fn new(config: &Config, count: usize) -> Self {
-        let mut tensors = Self::empty();
-        tensors.most_experts = count.saturating_add(1);
-        let hidden = config.hidden;
-        tensors.pack(config, embedding_name(), Kind::Embedding, &[config.vocabulary, hidden]);
-        for index in 0..config.layers.len() {
-            tensors.layer(config, index);
+    /// No tensors yet, to check a checkpoint of `count` tensors. If a layer has more experts than that, one of the
+    /// first `count + 1` is missing, so its list ends with them: a wrong number does not make a list without end.
+    fn to_check(count: usize) -> Self {
+        Self {
+            most_experts: count.saturating_add(1),
+            ..Self::empty()
         }
-        tensors.gated_residual(config, &mixer_prefix(), false);
-        if !config.tied_head {
-            tensors.matrix(config, HEAD.to_owned(), &[config.vocabulary, hidden]);
-        }
-        tensors
     }
 
     /// The tensors of layer `index`.
@@ -507,6 +499,11 @@ impl<'a> Left<'a> {
         self.take(&entry.name, entry.kind, &entry.shape).map(|_| ())
     }
 
+    /// Takes each tensor of the list of `expected`, in its order, and leaves the list empty.
+    fn take_list(&mut self, expected: &mut Tensors) -> Result<(), CheckpointError> {
+        expected.list.drain(..).try_for_each(|entry| self.take_entry(&entry))
+    }
+
     /// Takes the tensors of a quantized linear layer in the place of the matrix `name`.
     fn take_linear(
         &mut self,
@@ -583,10 +580,20 @@ pub fn check<'a>(
             .map(|(name, dtype, shape)| (name, (dtype, shape)))
             .collect(),
     );
-    let expected = Tensors::new(config, left.0.len());
-    for tensor in &expected.list {
-        left.take_entry(tensor)?;
+    // One layer at a time: with a wrong number of experts, the lists of all the layers would take gigabytes.
+    let mut expected = Tensors::to_check(left.0.len());
+    let words = [config.vocabulary, config.hidden];
+    expected.pack(config, embedding_name(), Kind::Embedding, &words);
+    left.take_list(&mut expected)?;
+    for index in 0..config.layers.len() {
+        expected.layer(config, index);
+        left.take_list(&mut expected)?;
     }
+    expected.gated_residual(config, &mixer_prefix(), false);
+    if !config.tied_head {
+        expected.matrix(config, HEAD.to_owned(), &words);
+    }
+    left.take_list(&mut expected)?;
     for (table, row) in &expected.tables {
         // The first part gives the number of rows of each part but the last, which has 1 to that number. In a pack it
         // also gives the size of a quantized row, which is the same in each part.
@@ -1114,13 +1121,10 @@ impl ExpertSource {
             .tensors()
             .map(|(name, tensor)| (name, (tensor.dtype(), tensor.shape())));
         let mut left = Left(tensors.collect());
-        let mut expected = Tensors::empty();
-        expected.most_experts = left.0.len().saturating_add(1);
+        let mut expected = Tensors::to_check(left.0.len());
         for index in 0..config.layers.len() {
             expected.experts(config, &format!("{}mlp.", layer_prefix(index)));
-        }
-        for tensor in &expected.list {
-            left.take_entry(tensor)?;
+            left.take_list(&mut expected)?;
         }
         Ok(Self {
             checkpoint,
