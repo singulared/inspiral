@@ -23,7 +23,7 @@ pub fn transform_columns<const N: usize>(rows: &mut [[f32; N]]) {
     while half < rows.len() {
         for pair in rows.chunks_exact_mut(2 * half) {
             let (low, high) = pair.split_at_mut(half);
-            for (low, high) in low.iter_mut().flatten().zip(high.iter_mut().flatten()) {
+            for (low, high) in low.as_flattened_mut().iter_mut().zip(high.as_flattened_mut()) {
                 (*low, *high) = (*low + *high, *low - *high);
             }
         }

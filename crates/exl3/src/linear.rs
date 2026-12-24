@@ -132,10 +132,13 @@ impl<'a> Linear<'a> {
             let mut block = self.block(input, output);
             block.iter_mut().for_each(|row| transform(row));
             transform_columns(block.as_mut_slice());
-            for ((column, row), target) in target.indexed_iter_mut() {
-                // Each of the two transforms is normalised by the root of `BLOCK`.
-                let value = block[row][column] / BLOCK as f32;
-                *target = value * self.suh[input + row] * self.svh[output + column];
+            let suh = &self.suh[input..input + BLOCK];
+            for (column, mut target) in target.rows_mut().into_iter().enumerate() {
+                let svh = self.svh[output + column];
+                for ((target, row), suh) in target.iter_mut().zip(block.iter()).zip(suh) {
+                    // Each of the two transforms is normalised by the root of `BLOCK`.
+                    *target = row[column] / BLOCK as f32 * suh * svh;
+                }
             }
         }
         weight
