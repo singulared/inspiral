@@ -390,11 +390,13 @@ impl Ring {
 
 impl Drop for Ring {
     /// Waits for every read in flight (rule 3), also during a panic. If the ring cannot wait, leaks the buffers and
-    /// the files.
+    /// the files, and only those: the channels of the replies close, so no caller waits without end.
     fn drop(&mut self) {
         while !self.reads.is_empty() {
             if self.wait().is_err() {
-                mem::forget(mem::take(&mut self.jobs));
+                for job in self.jobs.values_mut() {
+                    mem::forget(mem::take(&mut job.data));
+                }
                 mem::forget(mem::take(&mut self.files));
                 return;
             }
@@ -407,6 +409,9 @@ impl Drop for Ring {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+    use std::sync::{Arc, mpsc};
+
     use super::*;
 
     #[test]
@@ -416,5 +421,53 @@ mod tests {
         assert_eq!(pick([(1, 4), (2, 3)].into_iter()), Some(2));
         assert_eq!(pick([(9, 1)].into_iter()), Some(9));
         assert_eq!(pick([].into_iter()), None);
+    }
+
+    #[test]
+    fn a_ring_that_cannot_wait_closes_the_replies() {
+        let ring = match ring() {
+            Ok(ring) => ring,
+            Err(error) => {
+                assert!(env::var_os("INSPIRAL_LOADER_REQUIRE_IO_URING").is_none(), "{error}");
+                return;
+            }
+        };
+        let null = File::open("/dev/null").unwrap();
+        // SAFETY: both descriptors are open. After this, the ring's descriptor is `/dev/null`, so each wait fails. The
+        // ring closes it as its own.
+        assert_ne!(unsafe { libc::dup2(null.as_raw_fd(), ring.as_raw_fd()) }, -1);
+        let (reply, received) = mpsc::sync_channel(1);
+        let wanted = Arc::new(());
+        let piece = Piece {
+            file: 0,
+            offset: 0,
+            start: 0,
+            len: 8,
+        };
+        let started = Started {
+            job: Job {
+                requests: Vec::new(),
+                reply,
+                wanted: Arc::downgrade(&wanted),
+            },
+            data: vec![0; piece.len],
+            ends: vec![piece.len],
+            pieces: VecDeque::new(),
+            in_flight: 1,
+            error: None,
+        };
+        // As after a panic of the thread: a read is in flight, and no reply was sent.
+        drop(Ring {
+            ring,
+            tick: None,
+            files: vec![null],
+            paths: Vec::new(),
+            jobs: BTreeMap::from([(0, started)]),
+            reads: HashMap::from([(0, InFlight { job: 0, piece })]),
+            bytes_in_flight: piece.len,
+            next_job: 1,
+            next_read: 1,
+        });
+        assert!(matches!(received.try_recv(), Err(TryRecvError::Disconnected)));
     }
 }
