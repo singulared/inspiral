@@ -566,6 +566,37 @@ fn the_parts_of_the_ngram_table_have_every_number_and_the_rows_of_the_first() {
     );
 }
 
+#[test]
+fn an_ngram_table_without_rows_is_refused() {
+    let part = |number: usize| format!("{NGRAM}ngram_embedding.shard_{number}.weight");
+    // Every part is empty, so the parts agree with one another.
+    let mut tensors = tensors();
+    for number in 0..128 {
+        find(&mut tensors, &part(number)).2 = vec![0, 128];
+    }
+    let error = check(&published(), &tensors).unwrap_err();
+    assert_eq!(error, CheckpointError::NoRows { name: part(0) });
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "the tensor `{}`, the first part of an n-gram table, has no rows",
+            part(0)
+        )
+    );
+
+    // A table in one part.
+    let config = changed(|value| value["text_config"]["split_ngram_parts"] = json!(1)).unwrap();
+    for number in 1..128 {
+        remove(&mut tensors, &part(number));
+    }
+    assert_eq!(
+        check(&config, &tensors).unwrap_err(),
+        CheckpointError::NoRows { name: part(0) }
+    );
+    find(&mut tensors, &part(0)).2 = vec![1, 128];
+    assert_eq!(check(&config, &tensors), Ok(()));
+}
+
 /// The shape of the named tensor in the error that the published checkpoint gives for the changed configuration.
 fn expected_shape(change: impl FnOnce(&mut Value)) -> (String, Vec<Option<usize>>) {
     match check(&changed(change).unwrap(), &tensors()) {

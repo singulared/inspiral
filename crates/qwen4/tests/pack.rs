@@ -315,6 +315,19 @@ fn another_codebook_is_refused() {
 }
 
 #[test]
+fn a_table_without_rows_is_refused() {
+    let name = |part: usize| format!("{TABLE}.shard_{part}.trellis");
+    let error = refused("no_rows", |_, table| {
+        for part in 0..3 {
+            let (_, shape, bytes) = table.get_mut(&name(part)).unwrap();
+            shape[0] = 0;
+            bytes.clear();
+        }
+    });
+    assert_eq!(error, CheckpointError::NoRows { name: name(0) });
+}
+
+#[test]
 fn sizes_that_are_not_of_the_format_are_refused() {
     // Cuts the last size of a tensor of 16-bit values to `size`.
     let cut = |(_, shape, bytes): &mut Stored, size: usize| {

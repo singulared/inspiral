@@ -111,6 +111,11 @@ pub enum CheckpointError {
         /// it may have.
         expected: Vec<Option<usize>>,
     },
+    /// The first part of an n-gram table has no rows, so the table has none.
+    NoRows {
+        /// The tensor.
+        name: String,
+    },
     /// A quantized matrix does not have the codebook `mul1`, the only one that the reference decodes: the tensor
     /// `mul1` is not beside its `trellis`.
     Codebook {
@@ -147,6 +152,7 @@ impl Display for CheckpointError {
                 "the tensor `{name}` has the shape {shape:?}, expected {}",
                 Expected(expected)
             ),
+            Self::NoRows { name } => write!(f, "the tensor `{name}`, the first part of an n-gram table, has no rows"),
             Self::Codebook { name } => write!(
                 f,
                 "the tensor `{name}` has no tensor `mul1` beside it, and the reference decodes only that codebook"
@@ -567,8 +573,9 @@ impl<'a> Left<'a> {
 ///
 /// # Errors
 ///
-/// Returns the first [`CheckpointError`]: a tensor of the text model that is missing or has another type or shape,
-/// or else a tensor that is not one of the text model and is not skipped.
+/// Returns the first [`CheckpointError`]: a tensor of the text model that is missing, has another type or shape, or is
+/// quantized in a way that the reference does not read, or an n-gram table without rows, or else a tensor that is not
+/// one of the text model and is not skipped.
 pub fn check<'a>(
     config: &Config,
     tensors: impl IntoIterator<Item = (&'a str, Dtype, &'a [usize])>,
@@ -603,6 +610,9 @@ pub fn check<'a>(
         };
         let name = part_name(config.layout, table, 0);
         let first = left.take(&name, kind, &[None, size])?;
+        if first[0] == 0 {
+            return Err(CheckpointError::NoRows { name });
+        }
         if config.layout == Layout::Exl3 {
             Rings::new(*row, first[1]).map_err(|source| CheckpointError::Exl3 { name, source })?;
         }
