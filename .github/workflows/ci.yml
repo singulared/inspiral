@@ -110,5 +110,16 @@ jobs:
           rustup toolchain install --no-self-update
           rustc --version
       - run: cargo build --release --locked
+      - name: Check that no kernel has a flat memory instruction
+        # `sync_threads` waits only for `lgkmcnt`, which is enough for LDS instructions (`ds_*`). The compiler can also
+        # make flat instructions of LDS atomics, which need more waits. If it does, look at the waits of that kernel.
+        run: |
+          objdump="$(rustc --print target-libdir)/../bin/llvm-objdump"
+          "$objdump" -d --mcpu=gfx1151 target/amdgcn-amd-amdhsa/release/inspiral_kernels.elf > "$RUNNER_TEMP/kernels.s"
+          grep -cw ds_add_u32 "$RUNNER_TEMP/kernels.s"
+          if grep -nw 'flat_[a-z0-9_]*' "$RUNNER_TEMP/kernels.s"; then
+            echo "::error::a kernel has a flat memory instruction"
+            exit 1
+          fi
       - name: Show the code object's hash
         run: sha256sum target/amdgcn-amd-amdhsa/release/inspiral_kernels.elf | tee -a "$GITHUB_STEP_SUMMARY"
