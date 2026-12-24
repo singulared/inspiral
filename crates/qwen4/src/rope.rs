@@ -21,8 +21,16 @@ impl Rope {
     /// Makes the rotation of `pairs` pairs with the base `base` (`rope_theta` in the configuration).
     ///
     /// In the model, `2 * pairs` is the size of an attention head times `partial_rotary_factor`. The reference
-    /// does not have the case where this product is odd. `base` must be finite and above 0.
+    /// does not have the case where this product is odd.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `base` is not finite and above 0.
     pub fn new(pairs: usize, base: f32) -> Self {
+        assert!(
+            base.is_finite() && base > 0.0,
+            "the base {base} is not finite and above 0"
+        );
         let rates = (0..pairs)
             .map(|pair| 1.0 / base.powf(pair as f32 / pairs as f32))
             .collect();
@@ -54,6 +62,8 @@ impl Rope {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::catch_unwind;
+
     use super::Rope;
 
     #[test]
@@ -83,6 +93,13 @@ mod tests {
     #[should_panic(expected = "fewer than those that rotate")]
     fn rotate_refuses_too_few_values() {
         Rope::new(2, 100.0).rotate(&mut [1.0, 2.0, 3.0], 1);
+    }
+
+    #[test]
+    fn a_base_that_is_not_finite_and_above_0_is_refused() {
+        for base in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(catch_unwind(|| Rope::new(2, base)).is_err(), "{base}");
+        }
     }
 
     #[test]
