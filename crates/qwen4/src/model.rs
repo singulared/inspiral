@@ -27,11 +27,12 @@
 //! dropped before the next one comes. The source can read the next layer while the sequence goes through this one.
 //! [`logits_at`] reads only the rows of the embedding that the tokens name, and the output head in blocks of rows.
 //! It gives the logits of the chosen places only, so that the head multiplies only their vectors. Its results are
-//! those of [`Model`] with the same parts, bit for bit. The same code computes each layer, the norms make a copy
-//! in standard layout of whatever they are given, and without ndarray's `blas` feature, which this crate does not
-//! turn on, ndarray multiplies `f32` matrices with matrixmultiply, which adds the products of each value in the same
-//! order for any number of rows, block of columns and layout. For the same reason the parts can compute blocks of
-//! tokens on all cores and give the same bits. With a BLAS the last bits can differ.
+//! those of [`Model`] with the same parts, bit for bit. The same code computes each layer, and what it computes with
+//! dot products, as the norms, it takes in standard layout, with a copy if it is given in another. Without ndarray's
+//! `blas` feature, which this crate does not turn on, ndarray multiplies `f32` matrices with matrixmultiply, which adds
+//! the products of each value in the same order for any number of rows, block of columns and layout. For the same
+//! reason the parts can compute blocks of tokens on all cores and give the same bits. With a BLAS the last bits can
+//! differ.
 //!
 //! # Retry rows
 //!

@@ -266,6 +266,9 @@ impl Moe {
             "the shape of the experts' outputs"
         );
         let weights = &self.weights;
+        // Both sides of this product are in standard layout, as in `Mixer::normalised`, so that the rounding does not
+        // depend on their layout.
+        let shared_scale = weights.shared_scale.as_standard_layout();
         let mut out = Array2::zeros((tokens, self.hidden()));
         let blocks = out
             .axis_chunks_iter_mut(Axis(0), ROWS)
@@ -284,7 +287,7 @@ impl Moe {
             }
             let gated = x.dot(&weights.shared_gate.t()).mapv(silu) * x.dot(&weights.shared_up.t());
             let shared = gated.dot(&weights.shared_down.t());
-            let scale = x.dot(&weights.shared_scale).mapv(sigmoid);
+            let scale = x.as_standard_layout().dot(&shared_scale).mapv(sigmoid);
             out += &(shared * scale.insert_axis(Axis(1)));
         });
         out
@@ -321,7 +324,7 @@ fn silu(v: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use ndarray::{Array1, Array2, Array3, Axis, Slice, array};
+    use ndarray::{Array1, Array2, Array3, Axis, ShapeBuilder, Slice, array};
 
     use super::{Moe, MoeError, MoeWeights, Routing, silu};
     use crate::parallel::ROWS;
@@ -385,6 +388,36 @@ mod tests {
             let alone = moe.forward(x.slice_axis(Axis(0), row));
             assert_eq!(alone, output.slice_axis(Axis(0), row), "token {token}");
         }
+    }
+
+    #[test]
+    fn the_layout_of_the_input_and_of_the_scale_does_not_change_the_bits() {
+        // 300 values a row, and more than one block of rows: a sum in another order rounds some of them differently.
+        let value =
+            |seed: usize| move |(row, column): (usize, usize)| ((row * 301 + column * 17 + seed) as f32 * 0.7).sin();
+        let experts = |rows, columns| {
+            Array3::from_shape_fn((2, rows, columns), |(expert, row, column)| value(expert)((row, column)))
+        };
+        let weights = MoeWeights {
+            router: Array2::from_shape_fn((2, 300), value(0)),
+            gate_up: experts(6, 300),
+            down: experts(300, 3),
+            shared_gate: Array2::from_shape_fn((3, 300), value(1)),
+            shared_up: Array2::from_shape_fn((3, 300), value(2)),
+            shared_down: Array2::from_shape_fn((300, 3), value(3)),
+            shared_scale: Array1::from_shape_fn(300, |index| value(4)((0, index))),
+        };
+        let mut reversed = weights.clone();
+        reversed.shared_scale = Array1::from_shape_fn(300, |index| value(4)((0, 299 - index)));
+        reversed.shared_scale.invert_axis(Axis(0));
+        assert_eq!(reversed.shared_scale, weights.shared_scale);
+        let moe = Moe::new(weights, 1).unwrap();
+        let by_rows = Array2::from_shape_fn((ROWS + 9, 300), value(5));
+        let by_columns = Array2::from_shape_fn((ROWS + 9, 300).f(), value(5));
+        assert_eq!(by_rows, by_columns);
+        let expected = moe.forward(by_rows.view());
+        assert_eq!(moe.forward(by_columns.view()), expected);
+        assert_eq!(Moe::new(reversed, 1).unwrap().forward(by_rows.view()), expected);
     }
 
     #[test]
