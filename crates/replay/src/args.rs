@@ -72,7 +72,7 @@ impl Args {
 }
 
 /// The JSON value in the file `path`.
-pub fn json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
+fn json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
     let text = fs::read(path).map_err(|error| format!("{} could not be read: {error}", path.display()))?;
     serde_json::from_slice(&text).map_err(|error| format!("{} is not what it must be: {error}", path.display()))
 }

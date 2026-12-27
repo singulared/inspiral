@@ -14,12 +14,13 @@
 //! it with every part in memory or one layer at a time. [`config`] reads the published model's configuration, and
 //! [`checkpoint`] checks the tensors of a checkpoint against it and gives its layers one at a time. [`rows`] is for
 //! the matrices of which a pass reads only some rows. A checkpoint is in the layout of the published one, or it is a
-//! pack of ExLlamaV3 in the EXL3 format.
+//! pack of ExLlamaV3 in the EXL3 format. An [`expert_table`] names some of the experts of each layer.
 
 #![forbid(unsafe_code)]
 
 pub mod checkpoint;
 pub mod config;
+pub mod expert_table;
 pub mod gated_delta_net;
 pub mod gated_residual;
 pub mod model;

@@ -42,11 +42,12 @@ use std::time::Instant;
 use std::{env, fs};
 
 use inspiral_qwen4::checkpoint::{CheckpointSource, ExpertSource};
+use inspiral_qwen4::expert_table::ExpertTable;
 use inspiral_qwen4::model::{Layer, Place, vectors, vectors_with_retry};
 use ndarray::ArrayView2;
 
 use crate::args::{Args, USAGE};
-use crate::experts::{Experts, Keep};
+use crate::experts::Experts;
 use crate::output::{OutputFile, Replayed};
 
 fn main() -> ExitCode {
@@ -76,8 +77,8 @@ fn replay(args: &Args) -> Result<(), Box<dyn Error>> {
         None => None,
     };
     let keep = match &args.keep {
-        Some(path) => Keep::read(path, &config)?,
-        None => Keep::none(&config),
+        Some(path) => ExpertTable::read(path, &config)?,
+        None => ExpertTable::empty(&config),
     };
     fs::create_dir_all(&args.out).map_err(|error| in_file(&args.out, &error))?;
     let files: Result<Vec<_>, _> = sequences

@@ -1,50 +1,16 @@
 //! The mixtures of experts of a pass, with experts of two precisions.
 
-use std::path::Path;
-
 use inspiral_qwen4::checkpoint::{CheckpointRows, ExpertSource, SourceError};
 use inspiral_qwen4::config::Config;
+use inspiral_qwen4::expert_table::ExpertTable;
 use inspiral_qwen4::model::{Layer, Place};
 use inspiral_qwen4::moe::{Moe, Routing};
 use ndarray::{Array2, Array3, ArrayView2, ArrayView3, ArrayViewMut2, Axis, Zip, s};
-
-use crate::args::json;
 
 /// The tokens that go through a mixture of experts at a time. The outputs of the chosen experts of these tokens are in
 /// memory, 64 KiB for each token and precision with the sizes of the published model. A token's result does not depend
 /// on the other tokens.
 const TOKENS: usize = 4096;
-
-/// The experts that stay those of the model: for each layer, whether each expert does.
-#[derive(Debug, PartialEq)]
-pub struct Keep(Vec<Vec<bool>>);
-
-impl Keep {
-    /// No expert stays.
-    pub fn none(config: &Config) -> Self {
-        Self(vec![vec![false; config.experts()]; config.layers().len()])
-    }
-
-    /// Reads a table: a JSON array that has, for each layer, an array of numbers of experts.
-    pub fn read(path: &Path, config: &Config) -> Result<Self, String> {
-        let wrong = |what: String| format!("{}: {what}", path.display());
-        let layers: Vec<Vec<usize>> = json(path)?;
-        if layers.len() != config.layers().len() {
-            let (found, expected) = (layers.len(), config.layers().len());
-            return Err(wrong(format!(
-                "the table has {found} layers, and the model has {expected}"
-            )));
-        }
-        let mut keep = Self::none(config);
-        for (index, (layer, keep)) in layers.iter().zip(&mut keep.0).enumerate() {
-            for &expert in layer {
-                let stays = keep.get_mut(expert);
-                *stays.ok_or_else(|| wrong(format!("{expert} is not an expert of layer {index}")))? = true;
-            }
-        }
-        Ok(keep)
-    }
-}
 
 /// What the routers of all layers did for the tokens of one sequence. The arrays have shape `[tokens, layers, top_k]`.
 pub struct Routed {
@@ -59,7 +25,8 @@ pub struct Routed {
 /// Computes the mixtures of experts of a pass, and keeps what the routers did.
 pub struct Experts {
     low: Option<ExpertSource>,
-    keep: Keep,
+    /// The experts that stay those of the model.
+    keep: ExpertTable,
     /// The block of the last layer asked for with the experts of the low precision, and the number of the layer.
     block: Option<(usize, Moe)>,
     routed: Vec<Routed>,
@@ -68,7 +35,7 @@ pub struct Experts {
 impl Experts {
     /// For a pass of `sequences` through the model of `config`. With `low`, the experts of the main rows come from it,
     /// but for those that `keep` names.
-    pub fn new(low: Option<ExpertSource>, keep: Keep, sequences: &[&[i64]], config: &Config) -> Self {
+    pub fn new(low: Option<ExpertSource>, keep: ExpertTable, sequences: &[&[i64]], config: &Config) -> Self {
         let routed = sequences.iter().map(|tokens| {
             let shape = (tokens.len(), config.layers().len(), config.top_k());
             Routed {
@@ -118,18 +85,18 @@ impl Experts {
             ));
         }
         let low = self.block.as_ref().map(|(_, block)| block);
-        let keep = &self.keep.0[place.layer];
         let routed = &mut self.routed[place.sequence];
         for (number, (output, x)) in blocks.enumerate() {
             let first = number * TOKENS;
-            let place = s![first..first + x.nrows(), place.layer, ..];
+            let rows = s![first..first + x.nrows(), place.layer, ..];
             let routing = layer.moe.route(x);
             let chosen = routing
                 .indices
                 .mapv(|expert| u16::try_from(expert).expect("a layer has fewer than 65,536 experts"));
-            routed.experts.slice_mut(place).assign(&chosen);
-            routed.weights.slice_mut(place).assign(&routing.weights);
-            let change = routed.change.as_mut().map(|change| change.slice_mut(place));
+            routed.experts.slice_mut(rows).assign(&chosen);
+            routed.weights.slice_mut(rows).assign(&routing.weights);
+            let change = routed.change.as_mut().map(|change| change.slice_mut(rows));
+            let keep = |expert| self.keep.has(place.layer, expert);
             mixed(&layer.moe, low.zip(change), keep, x, &routing, output);
         }
         Ok(output)
@@ -142,7 +109,7 @@ impl Experts {
 fn mixed(
     moe: &Moe,
     low: Option<(&Moe, ArrayViewMut2<'_, f32>)>,
-    keep: &[bool],
+    keep: impl Fn(usize) -> bool,
     x: ArrayView2<'_, f32>,
     routing: &Routing,
     mut output: ArrayViewMut2<'_, f32>,
@@ -152,7 +119,7 @@ fn mixed(
         let lows = low.expert_outputs(x, routing);
         change.assign(&norms(outputs.view(), lows.view()));
         for ((place, expert), low) in routing.indices.indexed_iter().zip(lows.lanes(Axis(2))) {
-            if !keep[*expert] {
+            if !keep(*expert) {
                 outputs.slice_mut(s![place.0, place.1, ..]).assign(&low);
             }
         }
