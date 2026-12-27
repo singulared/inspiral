@@ -1,8 +1,9 @@
-//! The tables of experts.
+//! The tables of experts, and the names of the tensors of an expert.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use inspiral_qwen4::checkpoint::expert_of;
 use inspiral_qwen4::config::Config;
 use inspiral_qwen4::expert_table::ExpertTable;
 
@@ -56,4 +57,20 @@ fn a_file_that_is_not_a_table_of_the_model_is_refused() {
         error.starts_with("not/there.json: the table could not be read: "),
         "{error}"
     );
+}
+
+#[test]
+fn the_name_of_a_tensor_gives_its_expert() {
+    let text = "model.language_model.layers";
+    for (name, expected) in [
+        (format!("{text}.0.mlp.experts.7.up_proj.weight"), Some((0, 7))),
+        (format!("{text}.39.mlp.experts.255.down_proj.trellis"), Some((39, 255))),
+        (format!("{text}.0.mlp.experts.gate_up_proj"), None),
+        (format!("{text}.0.mlp.shared_expert.up_proj.weight"), None),
+        (format!("{text}.0.mlp.gate.weight"), None),
+        ("mtp.layers.0.mlp.experts.7.up_proj.weight".to_owned(), None),
+        ("lm_head.weight".to_owned(), None),
+    ] {
+        assert_eq!(expert_of(&name), expected, "{name}");
+    }
 }

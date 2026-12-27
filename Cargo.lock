@@ -131,6 +131,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "inspiral-mix"
+version = "0.0.0"
+dependencies = [
+ "inspiral-exl3",
+ "inspiral-loader",
+ "inspiral-qwen4",
+ "ndarray",
+ "safetensors",
+ "serde_json",
+]
+
+[[package]]
 name = "inspiral-qwen4"
 version = "0.0.0"
 dependencies = [

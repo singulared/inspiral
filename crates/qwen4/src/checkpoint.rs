@@ -33,6 +33,8 @@
 //!   of a quantized matrix must be multiples of 128, as all of these are.
 //! - The embedding can be quantized too, as `embed_tokens.trellis` and `embed_tokens.signs`.
 //! - Each expert has its matrices apart: `mlp.experts.N.gate_proj`, `up_proj` and `down_proj`.
+//! - The shape of its `trellis` gives the number of bits of each quantized matrix. So the experts of one layer can have
+//!   different numbers of bits, and so can the matrices of one expert. `inspiral-mix` writes a pack of such experts.
 //! - The parts of an n-gram table are quantized, `ngram_embedding.shard_N.trellis`, and the bias of each head is in
 //!   `ngram_embedding.head_bias`. The tensors of the hash are beside them: `ngram_embedding.layer_multipliers`,
 //!   `head_vocab_sizes` and `head_offsets`.
@@ -262,6 +264,15 @@ fn hash_names(layout: Layout, layer: &str) -> [String; 3] {
 /// The name of a matrix of one expert in a pack. `projection` is `gate`, `up` or `down`.
 fn expert_name(moe: &str, expert: usize, projection: &str) -> String {
     format!("{moe}experts.{expert}.{projection}_proj.weight")
+}
+
+/// The layer and the number of the expert that the tensor `name` of a pack belongs to, or `None` if it is not a tensor of
+/// an expert of the text model. In the published layout the experts of a layer are together in one tensor, which is `None`
+/// too.
+pub fn expert_of(name: &str) -> Option<(usize, usize)> {
+    let (layer, rest) = name.strip_prefix(TEXT)?.strip_prefix("layers.")?.split_once('.')?;
+    let (expert, _) = rest.strip_prefix("mlp.experts.")?.split_once('.')?;
+    Some((layer.parse().ok()?, expert.parse().ok()?))
 }
 
 /// The tensors of the text model, in the order of the model, with their parts of the n-gram tables apart.
@@ -868,7 +879,7 @@ const INDEX: &str = "model.safetensors.index.json";
 const SINGLE: &str = "model.safetensors";
 
 /// The name of the file of a pack that has its n-gram tables, which the index does not name.
-const TABLES: &str = "ngram_embedding.safetensors";
+pub const TABLES: &str = "ngram_embedding.safetensors";
 
 /// A model in a directory, as the published model is: `config.json`, and the checkpoint in shards with
 /// `model.safetensors.index.json` or in one file `model.safetensors`. A pack of ExLlamaV3 can have its n-gram tables in
@@ -942,6 +953,11 @@ impl CheckpointSource {
     /// The configuration.
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The files of the model, with all their tensors as they are stored.
+    pub fn checkpoint(&self) -> &Checkpoint {
+        &self.checkpoint
     }
 
     /// The tensors of layer `index` but the parts of its n-gram table.
@@ -1140,6 +1156,11 @@ impl ExpertSource {
             checkpoint,
             config: config.clone(),
         })
+    }
+
+    /// The file or files of the experts, with all their tensors as they are stored.
+    pub fn checkpoint(&self) -> &Checkpoint {
+        &self.checkpoint
     }
 
     /// The experts of layer `index`, as [`Moe::with_experts`] takes them: `gate_up` and `down`.
