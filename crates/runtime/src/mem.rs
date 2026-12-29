@@ -251,10 +251,15 @@ pub fn fill(s: Option<Stream>, e: &Ext, off: usize, n: usize, byte: u8) -> Resul
 }
 
 /// `n` bytes of `src` from its offset into `dst` from its offset, each range held to its entry's bytes as ggml's view
-/// assert holds a view to its source (a prefix's rows, a snapshot's lanes)
+/// assert holds a view to its source (a prefix's rows, a snapshot's lanes). Err for ranges that share a byte, which
+/// hipMemcpy does not take; they may touch, and may lie in one entry.
 pub fn d2d(s: Option<Stream>, (src, so): (&Ext, usize), (dst, off): (&Ext, usize), n: usize) -> Result<(), String> {
     if n == 0 { return Ok(()); }
     let (from, at) = (bounded(src, so, n, "read"), bounded(dst, off, n, "write"));
+    if from.abs_diff(at) < n {
+        return Err(format!("d2d: {n} B at {so} of '{}' at {:#x} and at {off} of '{}' at {:#x} overlap", src.name,
+                           src.at.0.get(), dst.name, dst.at.0.get()));
+    }
     let Some(s) = stream(s, cfg!(any(test, feature = "test-support")), dst)? else {
         #[cfg(any(test, feature = "test-support"))]
         unsafe { (at as *mut u8).copy_from(from as *const u8, n) }
@@ -615,7 +620,7 @@ mod tests {
             ("pub fn fill(", 10, &["let hip = hip::get()?;",
                 "let set = unsafe { (hip.memset_async)(at as *mut c_void, byte.into(), n, s.as_ptr()) };",
                 "waited(hip, s, set, \"hipMemsetAsync (a persistent tensor's fill)\")"]),
-            ("pub fn d2d(", 11, &["let hip = hip::get()?;", "let kind = hip::MEMCPY_DEVICE_TO_DEVICE;",
+            ("pub fn d2d(", 15, &["let hip = hip::get()?;", "let kind = hip::MEMCPY_DEVICE_TO_DEVICE;",
                 concat!("let copied = unsafe { (hip.memcpy_async)(at as *mut c_void, from as *const c_void, n, kind, ",
                         "s.as_ptr()) };"),
                 "waited(hip, s, copied, \"hipMemcpyAsync (a persistent tensor's copy)\")"]),
@@ -624,6 +629,9 @@ mod tests {
             let b = body(&code, sig);
             assert_eq!((b.len(), &b[b.len().saturating_sub(arm.len())..]), (n, arm), "{sig}'s lines, its device arm");
         }
+        let line = |l: &str| body(&code, "pub fn d2d(").iter().position(|b| *b == l);
+        let (check, arms) = (line("if from.abs_diff(at) < n {"), line(pin));
+        assert!(check.is_some() && check < arms, "d2d's overlap refused before either arm");
         let none = concat!("None => Err(format!(\"'{}' at {:#x}: a copy with no stream, which only the tests' host ",
                            "memory takes\", e.name,");
         let arms = ["match s {", "Some(s) => Ok(Some(s)),", "None if host => Ok(None),", none, "e.at.0.get())),", "}"];
@@ -652,6 +660,34 @@ mod tests {
         assert_eq!(d2h(None, &eb, 98, &mut got), Ok(()));
         assert_eq!(got, [0, 0, 250, 251, 252, 253, 254, 255], "read back");
         assert_eq!(d2d(None, (&ea, 300), (&eb, 300), 0), Ok(()), "0 bytes past both ends");
+    }
+
+    /// d2d within one entry: ranges that touch are copied, 0 bytes are nothing, and one shared byte is an Err that
+    /// copies nothing
+    #[test]
+    fn a_copy_takes_no_overlapping_ranges() {
+        let mut a: [u8; 256] = from_fn(|i| i as u8);
+        let e = host(&mut a);
+        let base = e.at.0.get();
+        // `half`, a second entry over the last 128 B of `e`'s memory
+        let at = DevPtr(NonZeroU64::new(base + 128).expect("an address"));
+        let half = Ext { d: Desc::new(Ty::F32, &[32]), at, name: Name::new("half"), ..e };
+        for (from, to, n) in [(0, 127, 128), (127, 0, 128), (8, 8, 1), (0, 0, 256), (10, 20, 11), (20, 10, 100)] {
+            let err = format!("d2d: {n} B at {from} of 'w' at {base:#x} and at {to} of 'w' at {base:#x} overlap");
+            assert_eq!(d2d(None, (&e, from), (&e, to), n), Err(err));
+        }
+        let err = format!("d2d: 2 B at 127 of 'w' at {base:#x} and at 0 of 'half' at {:#x} overlap", base + 128);
+        assert_eq!(d2d(None, (&e, 127), (&half, 0), 2), Err(err), "two entries, one shared byte");
+        let mut got = [0u8; 256];
+        assert_eq!(d2h(None, &e, 0, &mut got), Ok(()));
+        assert!(got.iter().enumerate().all(|(i, &b)| b == i as u8), "a refused copy wrote");
+        assert_eq!(d2d(None, (&e, 8), (&e, 8), 0), Ok(()), "0 bytes onto themselves");
+        assert_eq!(d2d(None, (&e, 0), (&half, 0), 128), Ok(()), "up to where the source ends");
+        assert_eq!(d2d(None, (&e, 192), (&e, 128), 64), Ok(()), "down to where the source begins");
+        assert_eq!(d2h(None, &e, 0, &mut got), Ok(()));
+        assert_eq!([got[127], got[128], got[191], got[192], got[255]], [127, 64, 127, 64, 127], "the touching copies");
+        let mut other = [0u8; 256];
+        assert_eq!(d2d(None, (&e, 0), (&host(&mut other), 0), 256), Ok(()), "two entries at the same offsets");
     }
 
     /// d2d's source range past its entry, a panic
