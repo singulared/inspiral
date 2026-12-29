@@ -942,7 +942,7 @@ mod tests {
 
 
     use super::{effects, place, ranges, relinks, shifts, Arena, Fin, Laps, Plan, Scratch, Short, Stage, FIN, SHIFT};
-    use crate::backend::{audits, fold, Audit, Backend, ExecOpts, HELD, STAGE};
+    use crate::backend::{audits, fold, Audit, Backend, ExecOpts, HELD, NO_CHECKS, STAGE};
     use crate::corpus::tests::corpus_dir;
     use crate::{corpus, registry};
     use crate::exec::{Tape, NONE};
@@ -2142,9 +2142,9 @@ mod tests {
 
     /// Backend::new, on the CPU backend, makes the checks' memory where its ExecOpts has them on and the audit whole
     /// where it has the audit, with its plant where it says so, neither where neither is; and it keeps each switch as
-    /// given, set one by one. The switches are values here: that a caller who asks for the audit turns the checks on
-    /// too is that caller's to hold. The crate's code makes no Backend (`Backend::new(` with its blanks squeezed out
-    /// but between two words)
+    /// given, set one by one, the checks before the audit, which is refused without them
+    /// (`no_backend_audits_without_the_checks`). The crate's code makes no Backend (`Backend::new(` with its blanks
+    /// squeezed out but between two words)
     #[test]
     fn each_backend_takes_the_audit_and_the_checks_it_implies() {
         let made = |plant| format!("checks true audit Some(({plant}, {STAGE}, {HELD}, {HELD}, {HELD}))");
@@ -2181,6 +2181,17 @@ mod tests {
             code.match_indices("Backend::new(").any(|(at, _)| !code[..at].ends_with(word))
         }).map(|(f, _)| f).collect();
         assert!(makers.is_empty(), "the crate's code making a Backend: {makers:?}");
+    }
+
+    /// Backend::new refuses the audit without the checks it relies on, with its plant and without, whichever the
+    /// device: before any device work, so a GPU asked for is not looked for
+    #[test]
+    fn no_backend_audits_without_the_checks() {
+        for (gpu, plant) in [(false, false), (false, true), (true, false), (true, true)] {
+            let opts = ExecOpts { audit: Some(plant), ..ExecOpts::default() };
+            let refused = Backend::new(gpu, opts).err();
+            assert_eq!(refused.as_deref(), Some(NO_CHECKS), "gpu {gpu}, {opts:?}");
+        }
     }
 
     /// A plan with one of each kind of node, made by the Rec's public makers -- inputs x and y, a scratch leaf, the
@@ -2602,9 +2613,11 @@ mod tests {
         let counted = counted_by("tape");
         let issued = ["let ran = issue(i);", "ran.and(self.synced(\"hipStreamSynchronize (an audited launch)\"))?;",
                       &counted];
-        // Backend::new's first two statements: the checks' memory where its ExecOpts has them on, then the audit's,
-        // both before the kernels load; then the device, the HIP runtime's, then the executor's stream
-        let switched = ["let effects = opts.effects.then(RefCell::default);", "let audit = opts.audit.map(",
+        // Backend::new's first three statements: its refusal of the audit without the checks, the checks' memory where
+        // its ExecOpts has them on, then the audit's, all before the kernels load; then the device, the HIP runtime's,
+        // then the executor's stream
+        let switched = ["if opts.audit.is_some() && !opts.effects { return Err(NO_CHECKS.into()); }",
+                        "let effects = opts.effects.then(RefCell::default);", "let audit = opts.audit.map(",
                         "if !prefer_gpu && !cfg!(any(test, feature = \"test-support\")) { \
                          return Err(\"backend init failed\".into()); }",
                         "kernels::load()?;", "hip::device()?;",

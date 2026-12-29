@@ -39,7 +39,7 @@ pub struct ExecOpts {
     pub effects: bool,
     /// the effects audit, a test instrument (`audited`): Some(its plant), where true makes it hold kda_scan's state,
     /// which the launch writes, as if it were only read, so that the audit must refuse a run of that launch. The audit
-    /// relies on the checks: the caller turns `effects` on with it, and Backend::new takes the two as given
+    /// relies on the checks: the caller turns `effects` on with it, and Backend::new refuses the audit without them
     pub audit: Option<bool>,
 }
 
@@ -73,8 +73,8 @@ pub struct Backend {
     /// at startup, so that a request's chunk checked makes no host block of 64 KiB or more; None with the checks off
     pub(super) effects: Option<RefCell<Effects>>,
     /// the effects audit's working memory (`ExecOpts::audit`; a test instrument, not a service's), its staging among
-    /// it, made here whole: every run is audited (`audited`); the caller turns the checks on with it (`effects` Some),
-    /// and nothing here holds it to that; None with the audit off
+    /// it, made here whole: every run is audited (`audited`); None with the audit off. Backend::new makes it only with
+    /// the checks on (`effects` Some)
     pub(super) audit: Option<RefCell<Audit>>,
 }
 
@@ -82,11 +82,16 @@ pub struct Backend {
 /// ggml-cuda.cu's registry), kept byte for byte
 pub const DEVICE: &str = "ROCm0";
 
+/// Backend::new's refusal of the audit without the checks
+pub(super) const NO_CHECKS: &str = "backend init: the effects audit (`audit`) needs the effect checks (`effects`)";
+
 impl Backend {
-    /// The GPU, device 0 (`hip::device`), or none (the tests' alone), with `opts`, taken as given: the checks' memory,
-    /// then the audit's with its plant, before any device work. `Backend::new(false, ..)`, the tests' seam, makes
-    /// nothing: no stream, its memory host memory (`region`, `packed`); outside the tests it is an Err.
+    /// The GPU, device 0 (`hip::device`), or none (the tests' alone), with `opts`: the checks' memory, then the audit's
+    /// with its plant, before any device work. The audit without the checks is an Err (`NO_CHECKS`), before all of it.
+    /// `Backend::new(false, ..)`, the tests' seam, makes nothing: no stream, its memory host memory (`region`,
+    /// `packed`); outside the tests it is an Err.
     pub fn new(prefer_gpu: bool, opts: ExecOpts) -> Result<Backend, String> {
+        if opts.audit.is_some() && !opts.effects { return Err(NO_CHECKS.into()); }
         let effects = opts.effects.then(RefCell::default);
         let audit = opts.audit.map(|plant| RefCell::new(Audit::new(plant, STAGE, HELD)));
         if !prefer_gpu && !cfg!(any(test, feature = "test-support")) { return Err("backend init failed".into()); }
