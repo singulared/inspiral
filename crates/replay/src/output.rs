@@ -85,16 +85,16 @@ impl Replayed<'_> {
     fn bytes(&self) -> Result<Vec<u8>, SafeTensorError> {
         let tokens = ArrayView::from(self.tokens);
         let mut tensors = vec![
-            tensor("tokens", Dtype::I64, tokens, i64::to_le_bytes),
-            tensor("vectors", Dtype::F32, self.vectors.view(), f32::to_le_bytes),
-            tensor("experts", Dtype::U16, self.routed.experts.view(), u16::to_le_bytes),
-            tensor("weights", Dtype::F32, self.routed.weights.view(), f32::to_le_bytes),
+            tensor("tokens", tokens),
+            tensor("vectors", self.vectors.view()),
+            tensor("experts", self.routed.experts.view()),
+            tensor("weights", self.routed.weights.view()),
         ];
         if let Some(vectors) = &self.retry_vectors {
-            tensors.push(tensor("retry_vectors", Dtype::F32, vectors.view(), f32::to_le_bytes));
+            tensors.push(tensor("retry_vectors", vectors.view()));
         }
         if let Some(change) = &self.routed.change {
-            tensors.push(tensor("change", Dtype::F32, change.view(), f32::to_le_bytes));
+            tensors.push(tensor("change", change.view()));
         }
         let views: Result<Vec<_>, SafeTensorError> = tensors
             .iter()
@@ -104,17 +104,31 @@ impl Replayed<'_> {
     }
 }
 
-fn tensor<T: Copy, D: Dimension, const N: usize>(
-    name: &'static str,
-    dtype: Dtype,
-    values: ArrayView<'_, T, D>,
-    bytes: impl Fn(T) -> [u8; N],
-) -> Tensor {
-    let shape = values.shape().to_vec();
+/// A type of the values of a tensor in the output, with its name in the file and its bytes there.
+trait Element: Copy {
+    const DTYPE: Dtype;
+    fn le_bytes(self) -> impl IntoIterator<Item = u8>;
+}
+
+macro_rules! element {
+    ($ty:ty, $dtype:ident) => {
+        impl Element for $ty {
+            const DTYPE: Dtype = Dtype::$dtype;
+            fn le_bytes(self) -> impl IntoIterator<Item = u8> {
+                self.to_le_bytes()
+            }
+        }
+    };
+}
+element!(i64, I64);
+element!(f32, F32);
+element!(u16, U16);
+
+fn tensor<T: Element, D: Dimension>(name: &'static str, values: ArrayView<'_, T, D>) -> Tensor {
     (
         name,
-        dtype,
-        shape,
-        values.iter().flat_map(|&value| bytes(value)).collect(),
+        T::DTYPE,
+        values.shape().to_vec(),
+        values.iter().copied().flat_map(T::le_bytes).collect(),
     )
 }
