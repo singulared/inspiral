@@ -33,7 +33,7 @@
 //! once, over its block) and `contiguous` carries on times 1: no product overflows but where a later dim of more than
 //! 1 has that same stride, a negative one.
 //!
-//! Checks a caller turns on (`ExecOpts::effects`): the launches' declared effects against each other (`Rec::effects`),
+//! Checks a caller turns on (`ExecOpts::checks`): the launches' declared effects against each other (`Rec::effects`),
 //! each persistent tensor outside the plans' bytes (`Rec::clear_of`, `Planned::checked`), and each arena entry whole
 //! inside exactly one live persistent owner (`Rec::held_in`).
 //!
@@ -602,7 +602,7 @@ pub struct Planned {
     /// the plan's base and its producer's where `resolve` last linked the tape, which the slots and `Rec::place` are
     /// linked at: None before the first, after an Err and once renewed, so that no copy finds a stale address
     at: Option<(usize, Option<usize>)>,
-    /// the own-bytes rule of the effect checks (`ExecOpts::effects`), set where plan.rs's `ours` checked the plan (an
+    /// the own-bytes rule of the effect checks (`ExecOpts::checks`), set where plan.rs's `ours` checked the plan (an
     /// ordered plan owns no byte): `resolve` holds every tensor it links at a persistent address outside the plan's own
     /// bytes
     pub checked: bool,

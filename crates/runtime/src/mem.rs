@@ -1,7 +1,7 @@
 //! Device memory of the runtime's own: a plan's region (`Region`), made by the allocation funnel (`hip::alloc`); a
 //! persistent owner's memory (`Packed`), placed by `pack`, which re-implements ggml's placement of tensors in a buffer
 //! of ggml-cuda's type; the copies of a persistent tensor's bytes on the executor's stream (`h2d`, `d2h`, `fill`,
-//! `d2d`); and the region table, against which the effect checks (`ExecOpts::effects`) hold every persistent tensor
+//! `d2d`); and the region table, against which the effect checks (`ExecOpts::checks`) hold every persistent tensor
 //! outside the live regions and every arena entry, a weight's too, inside one live owner.
 
 use std::ffi::c_void;
@@ -300,7 +300,7 @@ const LIVE: usize = 64;
 const OWNERS: usize = 256;
 
 /// The region table, for the rule that no external write overlaps scratch, held against every region: each live region
-/// made under the effect checks (`ExecOpts::effects`), its base and size, in no order, and its counts -- regions
+/// made under the effect checks (`ExecOpts::checks`), its base and size, in no order, and its counts -- regions
 /// entered, the most live at once, and the finishes and moves that held a plan outside them (`outside`) where one or
 /// more was live, so that checks against an empty table count none. Fixed, so that a region made under the checks in a
 /// request (a one-off's) grows nothing. Each live persistent owner that plans read, made under the checks, is in it too

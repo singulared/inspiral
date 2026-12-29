@@ -14,33 +14,53 @@ use super::rec::{Desc, Effects, Id, Io, Mem, Op, PlanId, Planned, Rec, Tn};
 use super::tensor::MAX_SRC;
 use super::{hip, kernels, mem::Packed};
 
+/// Shift mode, a test instrument: every region one step along before each run that reads no plan's bytes (`toggle`), so
+/// that a link keyed by anything but where its bytes are now reads the wrong place. Not for use with the dumps or in a
+/// service, which is the caller's to refuse: nothing here does
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shift {
+    #[default]
+    Off,
+    On {
+        /// the planted fault: relink leaves a reader linked where its producer ran before, counted (`shifts`), so that
+        /// its reads find the NaN of the bytes left behind (`vacate`) or other tensors' bytes, which a test's digests
+        /// must show. It allocates nothing
+        fault: bool,
+    },
+}
+
+/// The checks of the plans' declared effects, test instruments, each with those before it
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Checks {
+    #[default]
+    Off,
+    /// the effect checks: each plan is held to its declared effects at its finish (`Rec::effects`), and to the region
+    /// table there and at each move (mem.rs's `outside`)
+    Effects,
+    /// the effect checks and the effects audit (`audited`), which relies on them
+    Audit {
+        /// the audit's own control: it holds kda_scan's state, which the launch writes, as if it were only read, so
+        /// that it must refuse a run of that launch
+        plant: bool,
+    },
+}
+
 /// The executor's switches, a value: the caller gives them to each Backend::new call and the Backend holds them;
 /// nothing here reads the environment. The tests' default: every switch off
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExecOpts {
     /// poison mode, a test's control: every byte a plan owns set to NaN before each of its runs
     pub poison: bool,
-    /// shift mode, a test instrument: every region one step along before each run that reads no plan's bytes
-    /// (`toggle`), so that a link keyed by anything but where its bytes are now reads the wrong place. Not for use with
-    /// the dumps or in a service, which is the caller's to refuse: nothing here does
-    pub shift: bool,
-    /// shift mode's planted fault: relink leaves a reader linked where its producer ran before, counted (`shifts`), so
-    /// that its reads find the NaN of the bytes left behind (`vacate`) or other tensors' bytes, which a test's digests
-    /// must show. It allocates nothing
-    pub relink_fault: bool,
+    /// shift mode, with its planted fault or without
+    pub shift: Shift,
     /// the executor's times on stderr: each run's (`run_tape`) and a prefill chunk's host time (`Laps`)
     pub exec_time: bool,
     /// the regions' and plans' lines on stderr
     pub alloc_log: bool,
     /// census's line for each plan finished (`census`)
     pub census: bool,
-    /// the effect checks, a test instrument: each plan is held to its declared effects at its finish (`Rec::effects`),
-    /// and to the region table there and at each move (mem.rs's `outside`)
-    pub effects: bool,
-    /// the effects audit, a test instrument (`audited`): Some(its plant), where true makes it hold kda_scan's state,
-    /// which the launch writes, as if it were only read, so that the audit must refuse a run of that launch. The audit
-    /// relies on the checks: the caller turns `effects` on with it, and Backend::new refuses the audit without them
-    pub audit: Option<bool>,
+    /// the effect checks, alone or with the effects audit
+    pub checks: Checks,
 }
 
 pub struct Backend {
@@ -67,14 +87,14 @@ pub struct Backend {
     /// shift mode's offset (`ExecOpts::shift`): 0 or SHIFT, how far past its region's base every plan, one-off and
     /// chunk links now (`toggle`); 0 with the mode off
     pub(super) shift: Cell<usize>,
-    /// the effect checks' working memory (`ExecOpts::effects`; a test instrument, not a service's): every plan `ours`
-    /// and `ordered` finish is checked (`Rec::effects`, counted by `effects`), and `ours`' resolved under the own-bytes
-    /// rule (`Planned::checked`; an ordered plan owns no byte) -- beside `held` and like it grown by the caller's sweep
-    /// at startup, so that a request's chunk checked makes no host block of 64 KiB or more; None with the checks off
+    /// the effect checks' working memory (`Checks::Effects` and `Checks::Audit`; a test instrument, not a service's):
+    /// every plan `ours` and `ordered` finish is checked (`Rec::effects`, counted by `effects`), and `ours`' resolved
+    /// under the own-bytes rule (`Planned::checked`; an ordered plan owns no byte) -- beside `held` and like it grown
+    /// by the caller's sweep at startup, so that a request's chunk checked makes no host block of 64 KiB or more; None
+    /// with the checks off
     pub(super) effects: Option<RefCell<Effects>>,
-    /// the effects audit's working memory (`ExecOpts::audit`; a test instrument, not a service's), its staging among
-    /// it, made here whole: every run is audited (`audited`); None with the audit off. Backend::new makes it only with
-    /// the checks on (`effects` Some)
+    /// the effects audit's working memory (`Checks::Audit`; a test instrument, not a service's), its staging among
+    /// it, made here whole: every run is audited (`audited`); None with the audit off. Some only where `effects` is
     pub(super) audit: Option<RefCell<Audit>>,
 }
 
@@ -82,18 +102,19 @@ pub struct Backend {
 /// ggml-cuda.cu's registry), kept byte for byte
 pub const DEVICE: &str = "ROCm0";
 
-/// Backend::new's refusal of the audit without the checks
-pub(super) const NO_CHECKS: &str = "backend init: the effects audit (`audit`) needs the effect checks (`effects`)";
-
 impl Backend {
     /// The GPU, device 0 (`hip::device`), or none (the tests' alone), with `opts`: the checks' memory, then the audit's
-    /// with its plant, before any device work. The audit without the checks is an Err (`NO_CHECKS`), before all of it.
+    /// with its plant, before any device work.
     /// `Backend::new(false, ..)`, the tests' seam, makes nothing: no stream, its memory host memory (`region`,
     /// `packed`); outside the tests it is an Err.
     pub fn new(prefer_gpu: bool, opts: ExecOpts) -> Result<Backend, String> {
-        if opts.audit.is_some() && !opts.effects { return Err(NO_CHECKS.into()); }
-        let effects = opts.effects.then(RefCell::default);
-        let audit = opts.audit.map(|plant| RefCell::new(Audit::new(plant, STAGE, HELD)));
+        let (effects, audit) = match opts.checks {
+            Checks::Off => (None, None),
+            Checks::Effects => (Some(RefCell::default()), None),
+            Checks::Audit { plant } => {
+                (Some(RefCell::default()), Some(RefCell::new(Audit::new(plant, STAGE, HELD))))
+            }
+        };
         if !prefer_gpu && !cfg!(any(test, feature = "test-support")) { return Err("backend init failed".into()); }
         // the executor runs the graphs on a stream of its own
         let mut stream = null_mut();
@@ -123,7 +144,7 @@ impl Backend {
     /// The tape of `p`, the plan `r` was finished into, its launches on the executor's stream, then a wait for them,
     /// after a launch's Err too, so that none is left in flight behind the next copies: the reads back, the next feeds
     /// and the persistent tensors', all on this stream. In the tests, with no stream, a tape with no launch runs, and
-    /// any other is an Err. With the audit on (`ExecOpts::audit`) the audit's run instead (`audited`), every plan's,
+    /// any other is an Err. With the audit on (`Checks::Audit`) the audit's run instead (`audited`), every plan's,
     /// which `r` and `label` are for, with no `exec:` line and no seam.
     pub(super) unsafe fn run_tape(&self, r: &Rec, p: &Planned, label: &str) -> Result<(), String> {
         if let Some(a) = &self.audit {
@@ -157,7 +178,7 @@ pub(super) const STAGE: usize = 16 << 20;
 /// `audited` returns an error if the plan needs more entries.
 pub(super) const HELD: usize = 1 << 14;
 
-/// The effects audit's working memory (`ExecOpts::audit`), made at Backend::new: the staging, and per run the
+/// The effects audit's working memory (`Checks::Audit`), made at Backend::new: the staging, and per run the
 /// persistent bytes its launches write, its weights -- the persistent bytes a launch reads and none writes, each with a
 /// root read there, in the order of their addresses -- and their hashes before it, refilled with their capacity kept;
 /// and the plant, the audit's own control

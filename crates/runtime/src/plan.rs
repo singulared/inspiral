@@ -22,7 +22,7 @@ use std::fmt::{self, Arguments, Display, Formatter};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use super::backend::{mem_available, Backend, ExecOpts};
+use super::backend::{mem_available, Backend, ExecOpts, Shift};
 use super::rec::{graph_name, Desc, ExtKey, Fit, Import, Io, Mem, PlanId, Planned, Rec, Tn, ALIGN};
 use super::{hip, mem::{self, Region}};
 use crate::{capture, corpus, registry};
@@ -31,7 +31,7 @@ impl ExecOpts {
     /// The bytes each compute region is made larger by (`alloc`, `share`, `reserve`): SHIFT in shift mode, else none.
     /// No fit reads them: Arena::bytes and Scratch::bytes leave them out, so that join, place_in, the chunk's Short,
     /// the batched plans' room and a caller's own placements decide as with the mode off
-    fn slack(&self) -> usize { if self.shift { SHIFT } else { 0 } }
+    fn slack(&self) -> usize { if self.shift == Shift::Off { 0 } else { SHIFT } }
 }
 
 impl Backend {
@@ -234,7 +234,7 @@ enum Fin { PlanWith, PlanWithin, ComputeFull, ComputeIn, Reserve, Measure }
 pub const FIN: [&str; 7] = ["plan_with", "plan_within", "compute_full_with", "compute_in_into", "reserve", "measure",
                             "plan_nodes"];
 
-/// The plans each finalizer's effect checks held (`ExecOpts::effects`), by Fin, then plan_nodes'
+/// The plans each finalizer's effect checks held (`ExecOpts::checks`), by Fin, then plan_nodes'
 static EFFECTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// The plans checked, by finalizer (FIN's names), for a caller's report
@@ -274,7 +274,7 @@ fn within(need: usize, shift: usize, size: usize, unit: impl Display) -> Result<
     Err(format!("{unit}: {need} B at {shift:#x} past its region's base would end past the region's {size} B"))
 }
 
-/// Shift mode's toggles, then the reader relinks that the planted fault skipped (`ExecOpts::relink_fault`)
+/// Shift mode's toggles, then the reader relinks that the planted fault skipped (`Shift::On`'s `fault`)
 static SHIFTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The toggles and the skipped reader relinks, for a caller's report in shift mode
@@ -323,7 +323,7 @@ impl Backend {
     /// at now, which relink adds to a plan's home and a one-off and a chunk to their buffer's base. A reader never
     /// toggles: its producer ran last, and it links where that ran. With the mode off nothing moves.
     fn toggle(&self) -> usize {
-        if self.opts.shift {
+        if self.opts.shift != Shift::Off {
             self.shift.set(self.shift.get() ^ SHIFT);
             SHIFTS[0].fetch_add(1, Ordering::Relaxed);
         }
@@ -855,7 +855,7 @@ impl Plan {
     /// In shift mode a plan is linked one step along from its home where the mode moved `be`'s regions, held within its
     /// region's slack (`shifted`). The place it leaves is poisoned before resolve (`vacate`, whose Err too links
     /// nothing again). Its poison's ranges move with it and are not made again, so that a due relink allocates nothing,
-    /// under the planted fault too. That fault (`ExecOpts::relink_fault`) leaves a due reader relink undone, counted.
+    /// under the planted fault too. That fault (`Shift::On`'s `fault`) leaves a due reader relink undone, counted.
     ///
     /// Err, nothing linked again: no base to link at (a reader whose producer ran with no base of its own), its Planned
     /// borrowed elsewhere (a Ref held across its run), and resolve's.
@@ -871,7 +871,7 @@ impl Plan {
         let unit = || format!("run_into '{}': relink", self.label);
         let Some((base, producer)) = want else { return Err(format!("{}: no base to link it at", unit())) };
         // the planted fault: the reader left where its producer ran before
-        if reader && be.opts.relink_fault {
+        if reader && be.opts.shift == (Shift::On { fault: true }) {
             SHIFTS[1].fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
@@ -881,7 +881,9 @@ impl Plan {
         let left = p.base();
         // shift mode: where it was, poisoned before resolve, so that the fill's Err too links nothing again; a reader
         // owns nothing (no base of its own) and leaves nothing
-        if let Some(left) = left.filter(|_| be.opts.shift) { unsafe { be.vacate(left, base, p.need()) }?; }
+        if let Some(left) = left.filter(|_| be.opts.shift != Shift::Off) {
+            unsafe { be.vacate(left, base, p.need()) }?;
+        }
         p.resolve(base, producer).map_err(|e| format!("{}: {e}", unit()))?;
         // its poison's ranges moved with it, in place: each its Planned's base plus an offset (`ranges`); none kept
         // where it was linked nowhere (a reader, or after resolve's Err)
@@ -942,7 +944,7 @@ mod tests {
 
 
     use super::{effects, place, ranges, relinks, shifts, Arena, Fin, Laps, Plan, Scratch, Short, Stage, FIN, SHIFT};
-    use crate::backend::{audits, fold, Audit, Backend, ExecOpts, HELD, NO_CHECKS, STAGE};
+    use crate::backend::{audits, fold, Audit, Backend, Checks, ExecOpts, Shift, HELD, STAGE};
     use crate::corpus::tests::corpus_dir;
     use crate::{corpus, registry};
     use crate::exec::{Tape, NONE};
@@ -2142,18 +2144,18 @@ mod tests {
 
     /// Backend::new, on the CPU backend, makes the checks' memory where its ExecOpts has them on and the audit whole
     /// where it has the audit, with its plant where it says so, neither where neither is; and it keeps each switch as
-    /// given, set one by one, the checks before the audit, which is refused without them
-    /// (`no_backend_audits_without_the_checks`). The crate's code makes no Backend (`Backend::new(` with its blanks
-    /// squeezed out but between two words)
+    /// given, set one by one. The crate's code makes no Backend (`Backend::new(` with its blanks squeezed out but
+    /// between two words)
     #[test]
     fn each_backend_takes_the_audit_and_the_checks_it_implies() {
         let made = |plant| format!("checks true audit Some(({plant}, {STAGE}, {HELD}, {HELD}, {HELD}))");
-        let checks = ExecOpts { effects: true, ..ExecOpts::default() };
-        let cases = [(ExecOpts::default(), "checks false audit None".to_string()),
-                     (checks, "checks true audit None".into()),
-                     (ExecOpts { audit: Some(false), ..checks }, made(false)),
-                     (ExecOpts { audit: Some(true), ..checks }, made(true))];
-        for (opts, want) in cases {
+        let cases = [(Checks::Off, "checks false audit None".to_string()),
+                     (Checks::Effects, "checks true audit None".into()),
+                     (Checks::Audit { plant: false }, made(false)),
+                     (Checks::Audit { plant: true }, made(true))];
+        assert_eq!(ExecOpts::default().checks, Checks::Off, "off unless asked for");
+        for (checks, want) in cases {
+            let opts = ExecOpts { checks, ..ExecOpts::default() };
             let be = Backend::new(false, opts).expect("a CPU backend");
             let audit = be.audit.as_ref().map(|a| {
                 let a = a.borrow();
@@ -2161,15 +2163,21 @@ mod tests {
             });
             assert_eq!(format!("checks {} audit {audit:?}", be.effects.is_some()), want, "{opts:?}");
         }
-        let steps: [fn(&mut ExecOpts); 9] = [|o| o.poison = true, |o| o.shift = true, |o| o.relink_fault = true,
-                                             |o| o.exec_time = true, |o| o.alloc_log = true, |o| o.census = true,
-                                             |o| o.effects = true, |o| o.audit = Some(false), |o| o.audit = Some(true)];
+        let steps: [fn(&mut ExecOpts); 9] = [
+            |o| o.poison = true, |o| o.shift = Shift::On { fault: false }, |o| o.shift = Shift::On { fault: true },
+            |o| o.exec_time = true, |o| o.alloc_log = true, |o| o.census = true, |o| o.checks = Checks::Effects,
+            |o| o.checks = Checks::Audit { plant: false }, |o| o.checks = Checks::Audit { plant: true }];
         let mut want = ExecOpts::default();
         for step in steps {
             step(&mut want);
             let be = Backend::new(false, want).expect("a CPU backend");
             let made = (be.opts, be.effects.is_some(), be.audit.as_ref().map(|a| a.borrow().plant));
-            assert_eq!(made, (want, want.effects, want.audit), "{want:?}: the Backend's");
+            let (checks, plant) = match want.checks {
+                Checks::Off => (false, None),
+                Checks::Effects => (true, None),
+                Checks::Audit { plant } => (true, Some(plant)),
+            };
+            assert_eq!(made, (want, checks, plant), "{want:?}: the Backend's");
         }
         let word = |ch: char| ch.is_alphanumeric() || ch == '_';
         let squeezed = |c: &str| c.split_whitespace().fold(String::new(), |mut s, w| {
@@ -2181,17 +2189,6 @@ mod tests {
             code.match_indices("Backend::new(").any(|(at, _)| !code[..at].ends_with(word))
         }).map(|(f, _)| f).collect();
         assert!(makers.is_empty(), "the crate's code making a Backend: {makers:?}");
-    }
-
-    /// Backend::new refuses the audit without the checks it relies on, with its plant and without, whichever the
-    /// device: before any device work, so a GPU asked for is not looked for
-    #[test]
-    fn no_backend_audits_without_the_checks() {
-        for (gpu, plant) in [(false, false), (false, true), (true, false), (true, true)] {
-            let opts = ExecOpts { audit: Some(plant), ..ExecOpts::default() };
-            let refused = Backend::new(gpu, opts).err();
-            assert_eq!(refused.as_deref(), Some(NO_CHECKS), "gpu {gpu}, {opts:?}");
-        }
     }
 
     /// A plan with one of each kind of node, made by the Rec's public makers -- inputs x and y, a scratch leaf, the
@@ -2556,10 +2553,10 @@ mod tests {
         // a plan's home one step along, the planted fault a due reader relink left undone, the bound held before the
         // borrow, its text formatted on an Err alone, the place it leaves poisoned before resolve, under shift mode
         // alone, so that the fill's Err links nothing again, then the poison's ranges moved with it in place
-        let faulted = "if reader && be.opts.relink_fault {\n            SHIFTS[1].fetch_add(1, Ordering::Relaxed);\n\
-                       \x20           return Ok(());\n        }";
-        let vacated = "if let Some(left) = left.filter(|_| be.opts.shift) { unsafe { be.vacate(left, base, \
-                       p.need()) }?; }";
+        let faulted = "if reader && be.opts.shift == (Shift::On { fault: true }) {\n            \
+                       SHIFTS[1].fetch_add(1, Ordering::Relaxed);\n            return Ok(());\n        }";
+        let vacated = "if let Some(left) = left.filter(|_| be.opts.shift != Shift::Off) {\n            \
+                       unsafe { be.vacate(left, base, p.need()) }?;\n        }";
         let relink = ["let (reader, step) = (self.reads.is_some(), be.shift.get());",
                       "let planned = self.planned.borrow();", "RELINKS[reader as usize][1].fetch_add(",
                       "self.home.map(|b| (b + step, None))",
@@ -2613,18 +2610,18 @@ mod tests {
         let counted = counted_by("tape");
         let issued = ["let ran = issue(i);", "ran.and(self.synced(\"hipStreamSynchronize (an audited launch)\"))?;",
                       &counted];
-        // Backend::new's first three statements: its refusal of the audit without the checks, the checks' memory where
-        // its ExecOpts has them on, then the audit's, all before the kernels load; then the device, the HIP runtime's,
-        // then the executor's stream
-        let switched = ["if opts.audit.is_some() && !opts.effects { return Err(NO_CHECKS.into()); }",
-                        "let effects = opts.effects.then(RefCell::default);", "let audit = opts.audit.map(",
+        // Backend::new's first statement: the memory of the checks and of the audit where its ExecOpts has them on,
+        // before the kernels load; then the device, the HIP runtime's, then the executor's stream
+        let switched = ["let (effects, audit) = match opts.checks {",
+                        "Checks::Effects => (Some(RefCell::default()), None),",
+                        "(Some(RefCell::default()), Some(RefCell::new(Audit::new(plant, STAGE, HELD))))",
                         "if !prefer_gpu && !cfg!(any(test, feature = \"test-support\")) { \
                          return Err(\"backend init failed\".into()); }",
                         "kernels::load()?;", "hip::device()?;",
                         "(hip.stream_create_with_flags)(&mut stream, hip::STREAM_NON_BLOCKING)"];
         // the toggle shift mode's alone, a reader's never; the vacated bytes' fill on the executor's stream
-        let toggle = ["if self.opts.shift {", "self.shift.set(self.shift.get() ^ SHIFT);", "SHIFTS[0].fetch_add(",
-                      "}\n        self.shift.get()"];
+        let toggle = ["if self.opts.shift != Shift::Off {", "self.shift.set(self.shift.get() ^ SHIFT);",
+                      "SHIFTS[0].fetch_add(", "}\n        self.shift.get()"];
         let memset = "(hip.memset_async)(at as *mut c_void, 0xFF, gap, self.stream)";
         let vacate = ["let gap = old.abs_diff(new).min(n);", "let at = if new > old { old } else { old + n - gap };",
                       "if gap == 0 { return Ok(()); }", seam, "(at as *mut u8).write_bytes(0xFF, gap);", "hip::get()?",
@@ -3589,7 +3586,7 @@ mod tests {
     }
 
     /// Shift mode (`ExecOpts::shift`), in a child of this test binary, then again with its planted fault
-    /// (`ExecOpts::relink_fault`), in another (the counts are the process's), on a CPU backend.
+    /// (`Shift::On`'s `fault`), in another (the counts are the process's), on a CPU backend.
     /// - The slack: a plan's own buffer, an arena and a scratch are each SHIFT more than its need, which their bytes()
     ///   leave out, so that join, place_in and a chunk's Short refuse at the need as with the mode off, and a Short
     ///   toggles nothing
@@ -3637,7 +3634,7 @@ mod tests {
         if !matches!((read_link("/proc/self/exe"), parent), (Ok(me), Ok(parent)) if me == parent) {
             return;
         }
-        let opts = ExecOpts { shift: true, relink_fault: fault, ..ExecOpts::default() };
+        let opts = ExecOpts { shift: Shift::On { fault }, ..ExecOpts::default() };
         let be = Backend::new(false, opts).expect("a CPU backend");
         // child_relinks' producer over n floats: x, h a copy of it, and conv and planes copies of h, its outputs
         let made = |n: i64| {
