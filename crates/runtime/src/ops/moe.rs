@@ -137,9 +137,11 @@ pub unsafe fn exl3_moe_down(ctx: &Rec, gu: Gu, ids: Tn, down: [Tn; 3], limit: f3
     let (dgu, dsuh, dsvh) = (ctx.d(gu), ctx.d(down[1]), ctx.d(down[2]));
     let (kts, nts, experts) = (t.ne[2], t.ne[1], t.ne[3]);
     let ok = gu_experts == experts && dgu.ne[0] == 16 * nts
-        && 2 * 16 * kts == dgu.ne[0] && dsuh.ne[0] == 16 * kts && dsvh.ne[0] == 16 * nts
+        && 2 * 16 * kts == dgu.ne[0]
+        && dsuh.ty == Ty::F32 && dsuh.ne[0] == 16 * kts && dsuh.ne[1] == experts
+        && dsvh.ty == Ty::F32 && dsvh.ne[0] == 16 * nts && dsvh.ne[1] == experts
         && down.iter().all(|&a| ctx.d(a).contiguous()) && t.ty == Ty::I16;
-    if !ok { return Err("moe::exl3_moe_down: gu from exl3_moe_gu, 2·inter = d_model, contiguous stacks".into()); }
+    if !ok { return Err(format!("moe::exl3_moe_down: gu from exl3_moe_gu, 2·inter = d_model, a contiguous stack of its {gu_experts} experts: I16 trellis, F32 scales")); }
     let src = [(gu, Eff::InOut), (ids, Eff::In), (down[0], Eff::In), (down[1], Eff::In), (down[2], Eff::In),
                (meta, Eff::In), (a16, Eff::Scratch)];
     ctx.node(Lk::Exl3MoeDown { limit }, Ty::F32, &[16 * nts, dgu.ne[1], dgu.ne[2]], &src, Out::Within(0),

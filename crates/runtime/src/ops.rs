@@ -2094,7 +2094,8 @@ mod lk {
     /// builds and one of 5 or of 7, every other dim the one the Gu wants, is refused
     #[test]
     fn down_refuses_other_experts() {
-        let refused = "moe::exl3_moe_down: gu from exl3_moe_gu, 2·inter = d_model, contiguous stacks";
+        let refused = "moe::exl3_moe_down: gu from exl3_moe_gu, 2·inter = d_model, a contiguous stack of its 6 \
+                       experts: I16 trellis, F32 scales";
         for experts in [6, 5, 7] {
             let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
             let made = unsafe {
@@ -2107,6 +2108,32 @@ mod lk {
             };
             let want = if experts == 6 { Ok(()) } else { Err(refused.to_string()) };
             assert_eq!(made.map(|_| ()), want, "a down stack of {experts} experts over a Gu of 6");
+        }
+    }
+
+    /// exl3_moe_down takes the scales of its stack alone: over the table's Gu of 6 experts and a trellis of 6, F32
+    /// scales of 6 experts build, and a scale of another type, of one expert less or more, or one element shorter in
+    /// dim 0, is refused, suh and svh each
+    #[test]
+    fn down_refuses_other_scales() {
+        let (suh, svh) = ((F32, [768, 6]), (F32, [1536, 6]));
+        let mut cases = vec![(suh, svh, true)];
+        for (ty, less, experts) in [(F16, 0, 6), (I32, 0, 6), (F32, 0, 5), (F32, 0, 7), (F32, 1, 6)] {
+            cases.push(((ty, [768 - less, experts]), svh, false));
+            cases.push((suh, (ty, [1536 - less, experts]), false));
+        }
+        for (suh, svh, builds) in cases {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let made = unsafe {
+                gu(&mut b).and_then(|g| {
+                    let down = [b.t("trellis", I16, &[32, 96, 48, 6]), b.t("suh", suh.0, &suh.1),
+                                b.t("svh", svh.0, &svh.1)];
+                    let ids = b.t("ids.down", I32, &[4, 7]);
+                    exl3_moe_down(&b.r, g, ids, down, 6.5)
+                })
+            };
+            let ok = match &made { Ok(_) => builds, Err(e) => !builds && e.starts_with("moe::exl3_moe_down:") };
+            assert!(ok, "suh {suh:?}, svh {svh:?}: {made:?}");
         }
     }
 
