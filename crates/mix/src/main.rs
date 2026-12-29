@@ -19,6 +19,9 @@
 //!   it lists the tensors of `PACK` with their sizes. The number of bits in `config.json` is that of `PACK` still, and
 //!   nothing here reads it.
 //!
+//! Before sharing a pack, check the copied files for local notes or logs. The n-gram link reveals the absolute
+//! path of its target. Share a standalone copy with the table included if the path should stay local.
+//!
 //! The reference reads such a pack as it reads any other ([`inspiral_qwen4::checkpoint`]). Do not expect it of other
 //! programs.
 //!

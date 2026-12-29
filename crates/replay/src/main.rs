@@ -15,9 +15,11 @@
 //! token with all its experts from `PACK`, on the state that the tokens before it left with the other experts
 //! ([`inspiral_qwen4::model`]).
 //!
-//! For each sequence it writes `OUT/NAME.safetensors`, with `n` tokens, `l` layers and `k` experts for a token. It does
-//! not write over a file, and it takes the names of the files before the run. The results are written after the last
-//! layer: a run that is stopped leaves none, only empty files with the end `.part`, which the next run asks to remove.
+//! For each sequence it writes `OUT/NAME.safetensors`, with `n` tokens, `l` layers and `k` experts for a token. The
+//! program reserves each name with an empty `.part` file before the run. After the last layer it writes each result
+//! to its part and renames the completed file. An interruption during writing can leave data in a part.
+//!
+//! Treat both completed files and parts like the input text. The token IDs can be decoded with the tokenizer.
 //!
 //! | Tensor          | Type and shape     | Contents                                                                 |
 //! | --------------- | ------------------ | ------------------------------------------------------------------------ |

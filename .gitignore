@@ -1,3 +1,10 @@
 target/
 .venv/
 __pycache__/
+
+# Local working notes and experiment output
+/docs/drafts/
+/docs/review.md
+/runs/
+*.safetensors.part
+*.part/
