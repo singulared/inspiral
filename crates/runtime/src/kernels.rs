@@ -463,10 +463,10 @@ pub fn exl3_moe_gu(x: *const f32, ids: *const i32, trellis: [*const u16; 2], suh
     Ok(ds)
 }
 
-/// The routed FFN's second half, after `exl3_moe_gu` with its `meta` and `a16`, two launches:
-/// `exl3_moe_act` takes gu `[2·slots][16·kts]` through the clamped SwiGLU (`limit`) and down's input transform into
-/// `a16`, then the down GEMM writes y `[slots][16·nts]` in slot order. y may be gu (the act reads it all before the
-/// GEMM writes).
+/// The routed FFN's second half, after `exl3_moe_gu` with its `meta` and `a16`, two launches: `exl3_moe_act` takes gu
+/// `[2·slots][16·kts]` through the clamped SwiGLU (`limit`) and down's input transform into `a16` (slots·16·kts halves,
+/// of its own kts), then the down GEMM writes y `[slots][16·nts]` in slot order. y may be gu (the act reads it all
+/// before the GEMM writes).
 pub fn exl3_moe_down(gu: *const f32, ids: *const i32, trellis: *const u16, suh: *const f32, svh: *const f32,
                      meta: *const i32, a16: *mut u16, y: *mut f32, slots: u32, experts: u32, kts: u32, nts: u32, k: u32,
                      limit: f32) -> Result<Dispatches<2>, String> {

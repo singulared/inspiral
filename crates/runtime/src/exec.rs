@@ -699,7 +699,7 @@ mod tests {
                            tensor(0x5000, Ty::F32, [8, 9, 3, 1]), tensor(0x6000, Ty::F32, [4, 9, 3, 1]),
                            tensor(0x7000, Ty::F32, [768, 5, 15, 1]), tensor(0x8000, Ty::F32, [192, 1, 15, 1]),
                            tensor(0x9000, Ty::I32, [5, 15, 1, 1]), g, u, gsuh, usuh, gsvh, usvh,
-                           tensor(0xc000, Ty::I32, [91, 1, 1, 1]), tensor(0xd000, Ty::F16, [14400, 1, 1, 1]),
+                           tensor(0xc000, Ty::I32, [91, 1, 1, 1]), tensor(0xd000, Ty::F16, [57600, 1, 1, 1]),
                            tensor(0xe000, Ty::F32, [192, 64, 0, 1]), tensor(0xf000, Ty::F32, [8, 5, 1, 1])];
         let mut t = Tape { tensors, ..Tape::default() };
         push(&mut t, Lk::ConcatRows, 2, &[0, 1], "rows");

@@ -540,7 +540,7 @@ mod lk {
     use super::hc::{hc_mean, hc_mix, hc_post};
     use super::kda::{gdn_scan, kda_conv, kda_conv_win, kda_gate, kda_keep, kda_put, kda_scan, kda_win};
     use super::lid::{indexer_pool, lid, lid_wmma};
-    use super::moe::{exl3_moe_down, exl3_moe_gemm, exl3_moe_gu, moe_combine, moe_router, Gu};
+    use super::moe::{exl3_moe_down, exl3_moe_ffn_fits, exl3_moe_gemm, exl3_moe_gu, moe_combine, moe_router, Gu};
     use super::norm::{l2_norm, layer_norm, rms_norm, rms_norm_gate, rms_norm_pair};
     use crate::SOURCES;
     use crate::exec::Step;
@@ -1509,7 +1509,7 @@ mod lk {
                    decl: Decl { eff: &[(8, Eff::Out), (9, Eff::Scratch)], ..NEW },
                    call: |b| unsafe { gu(b).map(|g| g.gu()) },
                    line: "exl3_moe_gu p=05 d=F32[1536,5,15,1][4,6144,30720,460800] s0=x s1=ids s2=gate s3=up \
-                          s4=gate.suh s5=up.suh s6=gate.svh s7=up.svh s8=leaf:I32[91,1,1,1] s9=leaf:F16[14400,1,1,1] \
+                          s4=gate.suh s5=up.suh s6=gate.svh s7=up.svh s8=leaf:I32[91,1,1,1] s9=leaf:F16[57600,1,1,1] \
                           v=- n=exl3_moe_gu" },
             Case { what: "exl3_moe_down within exl3_moe_gu's output", run: Run::Here,
                    lks: &[Lk::Exl3MoeDown { limit: 6.5 }],
@@ -2108,6 +2108,98 @@ mod lk {
             };
             let want = if experts == 6 { Ok(()) } else { Err(refused.to_string()) };
             assert_eq!(made.map(|_| ()), want, "a down stack of {experts} experts over a Gu of 6");
+        }
+    }
+
+    /// No builder that takes a trellis takes one whose tiles are not 16K words: 2.5 and 3.5 bits (40 and 56 words) and
+    /// the counts that packs have for other tensors are refused by name, and exl3_moe_ffn_fits says no to one in any of
+    /// the three stacks
+    #[test]
+    fn no_builder_takes_a_half_rate() {
+        type Call = unsafe fn(&mut Tensors, i64) -> Result<Tn, String>;
+        /// A stack of 6 experts (none: one trellis), `words` a tile, of `[16·kts]` inputs and `[16·nts]` outputs
+        fn stack(b: &mut Tensors, w: &str, words: i64, nts: i64, kts: i64, n: Option<i64>) -> [Tn; 3] {
+            let ne = |ne: &[i64]| ne.iter().copied().chain(n).collect::<Vec<_>>();
+            [b.t(w, I16, &ne(&[words, nts, kts])), b.t(&format!("{w}.suh"), F32, &ne(&[16 * kts])),
+             b.t(&format!("{w}.svh"), F32, &ne(&[16 * nts]))]
+        }
+        let calls: [(&str, Call); 8] = [
+            ("exl3::exl3_dequant", |b, words| unsafe {
+                let [t, ..] = stack(b, "w", words, 40, 24, None);
+                exl3_dequant(&b.r, t)
+            }),
+            ("exl3::exl3_linear", |b, words| unsafe {
+                let ([t, u, v], x) = (stack(b, "w", words, 40, 24, None), b.t("x", F32, &[384]));
+                let counters = b.t("counters", I32, &[12]);
+                exl3_linear(&b.r, x, t, u, v, counters)
+            }),
+            ("exl3::exl3_linear_ids", |b, words| unsafe {
+                let ([t, u, v], x) = (stack(b, "w", words, 40, 24, Some(6)), b.t("x", F32, &[384, 1, 3]));
+                let (ids, counters) = (b.t("ids", I32, &[5, 3]), b.t("counters", I32, &[30]));
+                exl3_linear_ids(&b.r, x, ids, t, u, v, counters)
+            }),
+            ("exl3::exl3_fold", |b, words| unsafe {
+                let [t, u, v] = stack(b, "w", words, 40, 24, None);
+                exl3_fold(&b.r, t, u, v)
+            }),
+            ("exl3::exl3_fold_t", |b, words| unsafe {
+                let [t, u, v] = stack(b, "w", words, 40, 24, None);
+                exl3_fold_t(&b.r, t, u, v)
+            }),
+            ("moe::exl3_moe_gemm", |b, words| unsafe {
+                let ([t, u, v], x) = (stack(b, "w", words, 40, 24, Some(6)), b.t("x", F32, &[384, 1, 3]));
+                let ids = b.t("ids", I32, &[5, 3]);
+                exl3_moe_gemm(&b.r, x, ids, t, u, v, true)
+            }),
+            ("moe::exl3_moe_gu", |b, words| unsafe {
+                let (x, ids) = (b.t("x", F32, &[192, 1, 15]), b.t("ids", I32, &[5, 15]));
+                let (gate, up) = (stack(b, "g", words, 48, 12, Some(6)), stack(b, "u", words, 48, 12, Some(6)));
+                exl3_moe_gu(&b.r, x, ids, gate, up).map(|g| g.gu())
+            }),
+            ("moe::exl3_moe_down", |b, words| unsafe {
+                let (g, down) = (gu(b)?, stack(b, "d", words, 96, 48, Some(6)));
+                let ids = b.t("ids.down", I32, &[5, 15]);
+                exl3_moe_down(&b.r, g, ids, down, 6.5)
+            }),
+        ];
+        for (what, call) in calls {
+            for words in [32, 48, 8, 40, 41, 56, 65, 776] {
+                let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+                let want = match words % 16 {
+                    0 => Ok(()),
+                    _ => Err(format!("{what}: a trellis of {words} words a tile, not a multiple of 16: the kernels \
+                                      take whole bit rates")),
+                };
+                assert_eq!(unsafe { call(&mut b, words) }.map(|_| ()), want, "{what}, {words} words a tile");
+            }
+        }
+        let fits = |[gate, up, down]: [i64; 3]| {
+            exl3_moe_ffn_fits(&Desc::new(I16, &[gate, 48, 12, 6]), &Desc::new(I16, &[up, 48, 12, 6]),
+                              &Desc::new(I16, &[down, 96, 48, 6]))
+        };
+        for (words, want) in [([32, 32, 32], true), ([48, 48, 32], true), ([32, 32, 48], true), ([32, 48, 32], false),
+                              ([64, 64, 32], false), ([32, 32, 64], false), ([16, 16, 32], false),
+                              ([40, 40, 32], false), ([32, 40, 32], false), ([40, 32, 32], false),
+                              ([32, 32, 40], false), ([32, 32, 56], false), ([56, 56, 56], false)] {
+            assert_eq!(fits(words), want, "gate, up and down of {words:?} words a tile");
+        }
+    }
+
+    /// The fp16 rows exl3_moe_gu makes hold what each half writes in them, a row a slot: the gather's, as wide as gate's
+    /// inputs, and exl3_moe_down's activation's, as wide as down's, which are gate's outputs. Either is the wider one
+    #[test]
+    fn gu_makes_rows_for_both_halves() {
+        for (nts, kts) in [(48, 12), (16, 48), (32, 32)] {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let (x, ids) = (b.t("x", F32, &[16 * kts, 1, 15]), b.t("ids", I32, &[5, 15]));
+            let mut stack = |w: &str, nts: i64, kts: i64| {
+                [b.t(w, I16, &[32, nts, kts, 6]), b.t(&format!("{w}.suh"), F32, &[16 * kts, 6]),
+                 b.t(&format!("{w}.svh"), F32, &[16 * nts, 6])]
+            };
+            let (gate, up, down) = (stack("gate", nts, kts), stack("up", nts, kts), stack("down", 2 * nts, nts));
+            let gu = unsafe { exl3_moe_gu(&b.r, x, ids, gate, up) }.expect("gate and up");
+            assert_eq!(b.r.d(gu.a16()).nelements(), 75 * 16 * nts.max(kts), "{kts} by {nts} tiles");
+            unsafe { exl3_moe_down(&b.r, gu, ids, down, 6.5) }.expect("down");
         }
     }
 

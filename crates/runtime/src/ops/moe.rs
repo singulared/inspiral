@@ -1,6 +1,7 @@
 //! The moe builders: the router, the EXL3 expert stacks at prefill (one stack at a time, or the routed FFN in two
 //! halves) and the combine. Their launches are ops.rs's.
 
+use super::exl3::whole_rate;
 use super::ins;
 use crate::lk::{DstEff, Eff, Lk};
 use crate::rec::{Desc, Out, Rec, Tn};
@@ -14,6 +15,7 @@ use crate::tensor::Ty;
 pub unsafe fn exl3_moe_gemm(ctx: &Rec, x: Tn, ids: Tn, trellis: Tn, suh: Tn, svh: Tn, v2: bool) -> Result<Tn, String> {
     use inspiral_kernel_abi::exl3_moe_gemm::{meta_ints, KS, MAX_EXPERTS, MAX_INF};
     let t = ctx.d(trellis);
+    whole_rate("moe::exl3_moe_gemm", &t)?;
     let (dx, dids, dsuh, dsvh) = (ctx.d(x), ctx.d(ids), ctx.d(suh), ctx.d(svh));
     let (kts, nts, experts) = (t.ne[2], t.ne[1], t.ne[3]);
     let (n_used, nt) = (dids.ne[0], dids.ne[1]);
@@ -67,11 +69,11 @@ pub unsafe fn moe_combine(ctx: &Rec, d: Tn, w: Tn, s: Tn) -> Result<Tn, String> 
 }
 
 /// Whether `exl3_moe_gu` and `exl3_moe_down` take this layer's routed experts: the stacks' K 2 or 3 (gate's and up's
-/// the same), and gate and up's outputs together exactly the down output's size (2·inter = d_model), so the down node
+/// the same, and none a half rate), and gate and up's outputs together exactly the down output's size (2·inter = d_model), so the down node
 /// can run in place on them.
 pub fn exl3_moe_ffn_fits(gate: &Desc, up: &Desc, down: &Desc) -> bool {
-    let k = |t: &Desc| t.ne[0] / 16;
-    (2..=3).contains(&k(gate)) && k(gate) == k(up) && (2..=3).contains(&k(down)) && gate.ne[1..] == up.ne[1..]
+    let whole = |t: &Desc| t.ne[0] % 16 == 0 && (2..=3).contains(&(t.ne[0] / 16));
+    whole(gate) && gate.ne[0] == up.ne[0] && whole(down) && gate.ne[1..] == up.ne[1..]
         && down.ne[2] == gate.ne[1] && 2 * gate.ne[1] == down.ne[1] && down.ne[3] == gate.ne[3]
 }
 
@@ -95,7 +97,7 @@ impl Gu {
     /// The route's metadata, which exl3_moe_gu writes and exl3_moe_down reads.
     pub fn meta(&self) -> Tn { self.meta }
 
-    /// The gathered fp16 rows, scratch to both.
+    /// The gathered fp16 rows, scratch to both, a slot's as wide as the wider of their inputs.
     pub fn a16(&self) -> Tn { self.a16 }
 }
 
@@ -105,6 +107,7 @@ impl Gu {
 pub unsafe fn exl3_moe_gu(ctx: &Rec, x: Tn, ids: Tn, gate: [Tn; 3], up: [Tn; 3]) -> Result<Gu, String> {
     use inspiral_kernel_abi::exl3_moe_gemm::{meta_ints, KS, MAX_EXPERTS, MAX_INF};
     let t = ctx.d(gate[0]);
+    whole_rate("moe::exl3_moe_gu", &t)?;
     let (dx, dids) = (ctx.d(x), ctx.d(ids));
     let (kts, nts, experts) = (t.ne[2], t.ne[1], t.ne[3]);
     let (n_used, nt) = (dids.ne[0], dids.ne[1]);
@@ -120,7 +123,8 @@ pub unsafe fn exl3_moe_gu(ctx: &Rec, x: Tn, ids: Tn, gate: [Tn; 3], up: [Tn; 3])
         && 16 * kts <= MAX_INF as i64 && (1..=MAX_EXPERTS as i64).contains(&experts) && slots < 1 << 16 && scales(gate) && scales(up);
     if !ok { return Err(format!("moe::exl3_moe_gu: x F32 [in, 1, nt], ids I32 [n_used, nt], gate and up stacks alike, contiguous; {slots} slots")); }
     let meta = ctx.leaf(Ty::I32, &[meta_ints(slots as u32, experts as u32) as i64])?;
-    let a16 = ctx.leaf(Ty::F16, &[slots * 16 * kts])?;
+    // rows of gate and up's inputs here and of down's in exl3_moe_down, which are as wide as their outputs
+    let a16 = ctx.leaf(Ty::F16, &[slots * 16 * kts.max(nts)])?;
     let src = [(x, Eff::In), (ids, Eff::In), (gate[0], Eff::In), (up[0], Eff::In), (gate[1], Eff::In), (up[1], Eff::In),
                (gate[2], Eff::In), (up[2], Eff::In), (meta, Eff::Out), (a16, Eff::Scratch)];
     let gu = ctx.node(Lk::Exl3MoeGu { n_used: n_used as u32 }, Ty::F32, &[2 * 16 * nts, n_used, nt], &src, Out::New,
@@ -134,6 +138,7 @@ pub unsafe fn exl3_moe_gu(ctx: &Rec, x: Tn, ids: Tn, gate: [Tn; 3], up: [Tn; 3])
 pub unsafe fn exl3_moe_down(ctx: &Rec, gu: Gu, ids: Tn, down: [Tn; 3], limit: f32) -> Result<Tn, String> {
     let (gu, meta, a16, gu_experts) = (gu.gu(), gu.meta(), gu.a16(), gu.experts);
     let t = ctx.d(down[0]);
+    whole_rate("moe::exl3_moe_down", &t)?;
     let (dgu, dsuh, dsvh) = (ctx.d(gu), ctx.d(down[1]), ctx.d(down[2]));
     let (kts, nts, experts) = (t.ne[2], t.ne[1], t.ne[3]);
     let ok = gu_experts == experts && dgu.ne[0] == 16 * nts

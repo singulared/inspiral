@@ -4,14 +4,24 @@
 use super::ins;
 use crate::kernels::{exl3_counters, exl3_part_floats, exl3_part_floats_ids};
 use crate::lk::{DstEff, Eff, Lk};
-use crate::rec::{Out, Rec, Tn};
+use crate::rec::{Desc, Out, Rec, Tn};
 use crate::tensor::Ty;
+
+/// Refuses a trellis of a half rate, or of any other number of words a tile that is not 16K: the kernels take K, a whole
+/// number of bits, and a launch has it from `ne[0] / 16`, where 40 words (2.5 bits) would be K 2 at the wrong stride.
+pub(super) fn whole_rate(what: &str, trellis: &Desc) -> Result<(), String> {
+    match trellis.ne[0] {
+        words if words % 16 == 0 => Ok(()),
+        words => Err(format!("{what}: a trellis of {words} words a tile, not a multiple of 16: the kernels take whole bit rates")),
+    }
+}
 
 /// An EXL3 linear's weight, decoded: `trellis` I16 [16k, nts, kts(, n)] to F16 [16·kts = in, 16·nts = out(, n)], the
 /// layout `mul_mat` takes. A node per use: the bandwidth spent to keep memory at one layer's weights.
 pub unsafe fn exl3_dequant(ctx: &Rec, trellis: Tn) -> Result<Tn, String> {
     let t = ctx.d(trellis);
-    if t.ty != Ty::I16 || t.ne[0] % 16 != 0 || !t.contiguous() {
+    whole_rate("exl3::exl3_dequant", &t)?;
+    if t.ty != Ty::I16 || !t.contiguous() {
         return Err("exl3::exl3_dequant: a contiguous I16 trellis [16k, out/16, in/16(, n)]".into());
     }
     let (i, o) = (t.ne[2] * 16, t.ne[1] * 16);
@@ -25,6 +35,7 @@ pub unsafe fn exl3_dequant(ctx: &Rec, trellis: Tn) -> Result<Tn, String> {
 /// scratch src its plan places.
 pub unsafe fn exl3_linear(ctx: &Rec, x: Tn, trellis: Tn, suh: Tn, svh: Tn, counters: Tn) -> Result<Tn, String> {
     let t = ctx.d(trellis);
+    whole_rate("exl3::exl3_linear", &t)?;
     let (dx, dsuh, dsvh, dcounters) = (ctx.d(x), ctx.d(suh), ctx.d(svh), ctx.d(counters));
     let (kts, nts) = (t.ne[2], t.ne[1]);
     let rows = dx.ne[1] * dx.ne[2] * dx.ne[3];
@@ -44,6 +55,7 @@ pub unsafe fn exl3_linear(ctx: &Rec, x: Tn, trellis: Tn, suh: Tn, svh: Tn, count
 pub unsafe fn exl3_linear_ids(ctx: &Rec, x: Tn, ids: Tn, trellis: Tn, suh: Tn, svh: Tn, counters: Tn)
                               -> Result<Tn, String> {
     let t = ctx.d(trellis);
+    whole_rate("exl3::exl3_linear_ids", &t)?;
     let (dx, dids, dcounters) = (ctx.d(x), ctx.d(ids), ctx.d(counters));
     let (kts, nts) = (t.ne[2], t.ne[1]);
     let (n_used, nt) = (dids.ne[0], dids.ne[1]);
@@ -86,6 +98,7 @@ pub unsafe fn exl3_rot(ctx: &Rec, x: Tn, pre: Option<Tn>, post: Option<Tn>, f16_
 /// x · w the linear's output with no rotation of x or y.
 pub unsafe fn exl3_fold(ctx: &Rec, trellis: Tn, suh: Tn, svh: Tn) -> Result<Tn, String> {
     let t = ctx.d(trellis);
+    whole_rate("exl3::exl3_fold", &t)?;
     let (dsuh, dsvh) = (ctx.d(suh), ctx.d(svh));
     let (kts, nts) = (t.ne[2], t.ne[1]);
     let ok = t.ty == Ty::I16 && t.ne[3] == 1 && kts % 8 == 0 && nts % 8 == 0 && t.contiguous()
@@ -100,6 +113,7 @@ pub unsafe fn exl3_fold(ctx: &Rec, trellis: Tn, suh: Tn, svh: Tn) -> Result<Tn, 
 /// `dense_gemm_rb`'s NN layout (Kyojin's); the same values bit for bit.
 pub unsafe fn exl3_fold_t(ctx: &Rec, trellis: Tn, suh: Tn, svh: Tn) -> Result<Tn, String> {
     let t = ctx.d(trellis);
+    whole_rate("exl3::exl3_fold_t", &t)?;
     let (dsuh, dsvh) = (ctx.d(suh), ctx.d(svh));
     let (kts, nts) = (t.ne[2], t.ne[1]);
     let ok = t.ty == Ty::I16 && t.ne[3] == 1 && kts % 8 == 0 && nts % 8 == 0 && t.contiguous()
