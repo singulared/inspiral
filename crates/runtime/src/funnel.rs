@@ -70,13 +70,55 @@ pub struct Geom {
 }
 
 /// An entry's `Args`, which name their entry: what `Dispatch::new` takes, so the entry it launches follows from them.
-pub trait EntryArgs: Copy {
+///
+/// # Safety
+///
+/// `Dispatch::new` reads the arguments' bytes by `K::ENTRY` and checks no more of it than its symbols. So for each
+/// symbol in `K::ENTRY.ids`, `K::ENTRY.fields` are the parameters of its kernel, as the list has them
+/// (`KernelId::entry`). Each field lies within `Self`, over bytes that every value of `Self` initializes, never
+/// padding, and within `ARGS_MAX`.
+///
+/// The entries of the list have theirs from the list's macro. Others say that they keep this:
+///
+/// ```
+/// # use inspiral_kernel_abi::{FieldInfo, Kernel, KernelId};
+/// # use inspiral_runtime::funnel::EntryArgs;
+/// # #[derive(Clone, Copy)]
+/// # struct Args;
+/// # struct K;
+/// # impl Kernel for K {
+/// #     type Args = Args;
+/// #     const NAME: &'static str = "none";
+/// #     const IDS: &'static [KernelId] = &[];
+/// #     const FIELDS: &'static [FieldInfo] = &[];
+/// # }
+/// unsafe impl EntryArgs for Args { type K = K; }
+/// ```
+///
+/// Safe code cannot:
+///
+/// ```compile_fail,E0200
+/// # use inspiral_kernel_abi::{FieldInfo, Kernel, KernelId};
+/// # use inspiral_runtime::funnel::EntryArgs;
+/// # #[derive(Clone, Copy)]
+/// # struct Args;
+/// # struct K;
+/// # impl Kernel for K {
+/// #     type Args = Args;
+/// #     const NAME: &'static str = "none";
+/// #     const IDS: &'static [KernelId] = &[];
+/// #     const FIELDS: &'static [FieldInfo] = &[];
+/// # }
+/// impl EntryArgs for Args { type K = K; }
+/// ```
+pub unsafe trait EntryArgs: Copy {
     type K: Kernel<Args = Self>;
 }
 
 macro_rules! entry_args {
     ($( $entry:ident [$($ids:tt)*] { $($fields:tt)* } )*) => {
-        $( impl EntryArgs for k::$entry::Args { type K = k::$entry::K; } )*
+        // the list's macro makes `Args` and `FIELDS` from the same fields (abi's layout test holds their offsets)
+        $( unsafe impl EntryArgs for k::$entry::Args { type K = k::$entry::K; } )*
     };
 }
 for_each_kernel!(entry_args);
