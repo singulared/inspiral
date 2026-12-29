@@ -25,9 +25,11 @@
 //! The reference reads such a pack as it reads any other ([`inspiral_qwen4::checkpoint`]). Do not expect it of other
 //! programs.
 //!
-//! The pack is checked before a byte of it is written. While the program writes, the directory has the name `OUT.part`.
-//! The program does not write over a directory, and it removes the part when it fails. A program that is stopped leaves the
-//! part, and no other one starts until the part is removed.
+//! The pack is checked before a byte of it is written, and opened as the reference opens it after that. While the program
+//! writes, the directory has the name `OUT.part`. The program does not write over a directory, and it removes the part
+//! when it fails. Only a whole pack that cannot get the name `OUT` stays there: something has the name by then, or the file
+//! system cannot rename without replacing. A program that is stopped leaves the part, and no other one starts until the
+//! part is removed.
 
 mod args;
 mod pack;
@@ -128,10 +130,8 @@ fn mix(args: &Args) -> Result<(), Box<dyn Error>> {
     // `linked` is false for the tensors of the other checkpoints: they have no path in this one.
     tensors.retain(|_, stored| !linked(stored.tensor));
     let shards = checkpoint.tensors().filter(|(_, tensor)| !linked(tensor));
-    out.take_others(&args.pack, shards.filter_map(|(_, tensor)| checkpoint.path(tensor)))?;
-    let bytes = out.write(&tensors)?;
-    CheckpointSource::open(out.part()).map_err(|error| in_file(out.part(), &error))?;
-    out.finish()?;
+    let out = out.take_others(&args.pack, shards.filter_map(|(_, tensor)| checkpoint.path(tensor)))?;
+    let bytes = out.write(&tensors)?.check()?.finish()?;
     eprintln!("{} has {:.3} GB of tensors", args.out.display(), bytes as f64 / 1e9);
     Ok(())
 }

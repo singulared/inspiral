@@ -137,6 +137,7 @@ dependencies = [
  "inspiral-exl3",
  "inspiral-loader",
  "inspiral-qwen4",
+ "libc",
  "ndarray",
  "safetensors",
  "serde_json",

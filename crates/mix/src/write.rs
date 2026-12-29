@@ -4,13 +4,14 @@ use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use inspiral_loader::{Checkpoint, Span, Tensor};
 use safetensors::tensor::{Metadata, TensorInfo};
 
 /// The bytes that [`write()`] reads ahead for a pack.
-pub const AHEAD: usize = 256 << 20;
+pub const AHEAD: NonZeroUsize = NonZeroUsize::new(256 << 20).unwrap();
 
 /// A tensor in a file of a checkpoint.
 #[derive(Debug, Clone, Copy)]
@@ -24,8 +25,9 @@ pub struct Stored<'a> {
 /// Writes a new file `path` with the bytes of `tensors`, in the order of their names. Gives the number of the bytes of the
 /// tensors. The file is on the disk when this returns.
 ///
-/// Reads start until they have `ahead` bytes together. The last tensor can go past that.
-pub fn write(path: &Path, tensors: &BTreeMap<&str, Stored<'_>>, ahead: usize) -> Result<usize, Box<dyn Error>> {
+/// Reads start until they have `ahead` bytes together. The last tensor can go past that. With no bytes ahead no read would
+/// start, and the file would have a header only.
+pub fn write(path: &Path, tensors: &BTreeMap<&str, Stored<'_>>, ahead: NonZeroUsize) -> Result<usize, Box<dyn Error>> {
     let mut end = 0;
     let infos = tensors.iter().map(|(&name, Stored { tensor, .. })| {
         let start = end;
@@ -48,7 +50,7 @@ pub fn write(path: &Path, tensors: &BTreeMap<&str, Stored<'_>>, ahead: usize) ->
     let (mut reads, mut reading) = (VecDeque::new(), 0);
     let mut rest = tensors.values();
     loop {
-        while reading < ahead
+        while reading < ahead.get()
             && let Some(Stored { checkpoint, tensor }) = rest.next()
         {
             reads.push_back(checkpoint.read(&[Span::whole(tensor)])?);
@@ -65,6 +67,7 @@ pub fn write(path: &Path, tensors: &BTreeMap<&str, Stored<'_>>, ahead: usize) ->
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::path::Path;
     use std::{env, fs, process};
 
@@ -89,7 +92,7 @@ mod tests {
             checkpoint.read(&spans).unwrap().wait().unwrap().into_vec()
         };
         let expected = bytes(&checkpoint);
-        for ahead in [1, 1000, 1 << 30] {
+        for ahead in [1, 1000, 1 << 30].map(|ahead| NonZeroUsize::new(ahead).unwrap()) {
             let path = env::temp_dir().join(format!("inspiral-mix-{}-{ahead}.safetensors", process::id()));
             assert_eq!(write(&path, &tensors, ahead).unwrap(), expected.len());
             let written = Checkpoint::open(&path).unwrap();
