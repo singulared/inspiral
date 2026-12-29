@@ -3,8 +3,8 @@
 //! launcher makes of them (`lower_into`), or the numbers and operands of one product for a BLAS library (`lower_blas`):
 //! the tensors' addresses are placeholders there, which it may offset within their tensor and pass on, and never reads,
 //! compares or tests. A node's note (the per-layer counts) goes on its first launch (`lower_noted`). The contract is
-//! below, before the builders (ops/); the shape checks are the builders'. One is made again here
-//! (`stride_of`): a launch at a wrong stride would run, and give wrong results without an error.
+//! below, before the builders (ops/); the shape checks are the builders'. Some are made again here
+//! (`stride_of`, `bits`): a launch at a wrong stride or rate would run, and give wrong results without an error.
 
 use std::ffi::c_void;
 
@@ -59,6 +59,15 @@ fn stride_of(t: &T) -> Result<u32, String> {
     stride.ok_or_else(|| format!("rows of {:?} {:?} at strides {:?}, not one stride of whole floats", t.ty, t.ne, t.nb))
 }
 
+/// K, the bits of a weight, from the 16K words of a trellis's tile. Err for a count that is not 16K: a kernel would
+/// read a half rate (40 words) at the stride of the K below it. The builders refuse one too (weights.rs), but not for
+/// the nodes of `Rec::node`.
+fn bits(trellis: &T) -> Result<u32, String> {
+    let words = trellis.ne[0];
+    let k = if words > 0 && words % 16 == 0 { u32::try_from(words / 16).ok() } else { None };
+    k.ok_or_else(|| format!("a trellis of {words} words a tile: the kernels take 16K, K a whole number of bits"))
+}
+
 /// Shape and element strides as the copy kernels take them (None if a stride is not a whole number of elements).
 pub fn shape(t: &T) -> Option<([u32; 4], [u32; 4])> {
     let e = match t.ty { Ty::F32 => 4, Ty::F16 => 2, _ => return None };
@@ -69,14 +78,14 @@ pub fn shape(t: &T) -> Option<([u32; 4], [u32; 4])> {
 pub fn exl3_dequant(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let t = &s[0];
     lower_into(sink, kernels::exl3_dequant_t(t.u16(), d.u16_mut(), t.ne[2] as u32, t.ne[1] as u32,
-                                             (t.ne[0] / 16) as u32, t.ne[3] as u32))
+                                             bits(t)?, t.ne[3] as u32))
 }
 
 pub fn exl3_linear(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let t = &s[1];
     lower_into(sink, kernels::exl3_linear(d.ne[1] as u32, s[0].f32(), t.u16(), s[2].f32(), s[3].f32(), d.f32_mut(),
                                           s[5].f32_mut(), s[4].u32_mut(), t.ne[2] as u32, t.ne[1] as u32,
-                                          (t.ne[0] / 16) as u32))
+                                          bits(t)?))
 }
 
 pub fn exl3_linear_ids(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
@@ -84,7 +93,7 @@ pub fn exl3_linear_ids(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), Strin
     let slots = (d.ne[1] * d.ne[2]) as u32;
     lower_into(sink, kernels::exl3_linear_ids(slots, s[0].f32(), t.u16(), s[2].f32(), s[3].f32(), d.f32_mut(),
                                               s[5].f32_mut(), s[4].u32_mut(), s[6].i32(), t.ne[2] as u32,
-                                              t.ne[1] as u32, (t.ne[0] / 16) as u32, word(p, 0)))
+                                              t.ne[1] as u32, bits(t)?, word(p, 0)))
 }
 
 pub fn exl3_rot(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
@@ -102,7 +111,7 @@ pub fn exl3_moe_gemm(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String>
     let slots = (d.ne[1] * d.ne[2]) as u32;
     lower_into(sink, kernels::exl3_moe_gemm(s[0].f32(), t.u16(), s[2].i32(), s[5].f32(), s[6].f32(), s[3].i32_mut(),
                                             s[4].u16_mut(), d.f32_mut(), slots, t.ne[3] as u32, t.ne[2] as u32,
-                                            t.ne[1] as u32, (t.ne[0] / 16) as u32, word(p, 0), word(p, 1) != 0))
+                                            t.ne[1] as u32, bits(t)?, word(p, 0), word(p, 1) != 0))
 }
 
 pub fn hc_mix_part(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
@@ -125,13 +134,13 @@ pub fn hc_mix(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
 pub fn exl3_fold(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let t = &s[0];
     lower_into(sink, kernels::exl3_fold2(t.u16(), s[1].f32(), s[2].f32(), d.u16_mut(), t.ne[2] as u32, t.ne[1] as u32,
-                                         (t.ne[0] / 16) as u32))
+                                         bits(t)?))
 }
 
 pub fn exl3_fold_t(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let t = &s[0];
     lower_into(sink, kernels::exl3_fold2t(t.u16(), s[1].f32(), s[2].f32(), d.u16_mut(), t.ne[2] as u32,
-                                          t.ne[1] as u32, (t.ne[0] / 16) as u32))
+                                          t.ne[1] as u32, bits(t)?))
 }
 
 pub fn rms_norm(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
@@ -370,10 +379,12 @@ pub fn dense_gemm_rb(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String>
 
 pub fn exl3_moe_gu(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let t = &s[2];
+    // the launches take gate's dims and K for up's trellis too
+    if s[3].ne != t.ne { return Err(format!("exl3_moe_gu: gate's trellis {:?} and up's {:?}", t.ne, s[3].ne)); }
     let slots = (d.ne[1] * d.ne[2]) as u32;
     lower_into(sink, kernels::exl3_moe_gu(s[0].f32(), s[1].i32(), [s[2].u16(), s[3].u16()], [s[4].f32(), s[5].f32()],
                                           [s[6].f32(), s[7].f32()], s[8].i32_mut(), s[9].u16_mut(), d.f32_mut(), slots,
-                                          t.ne[3] as u32, t.ne[2] as u32, t.ne[1] as u32, (t.ne[0] / 16) as u32,
+                                          t.ne[3] as u32, t.ne[2] as u32, t.ne[1] as u32, bits(t)?,
                                           word(p, 0)))
 }
 
@@ -382,7 +393,7 @@ pub fn exl3_moe_down(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String>
     let slots = (d.ne[1] * d.ne[2]) as u32;
     lower_into(sink, kernels::exl3_moe_down(s[0].f32(), s[1].i32(), t.u16(), s[3].f32(), s[4].f32(), s[5].i32(),
                                             s[6].u16_mut(), d.f32_mut(), slots, t.ne[3] as u32, t.ne[2] as u32,
-                                            t.ne[1] as u32, (t.ne[0] / 16) as u32, real(p, 0)))
+                                            t.ne[1] as u32, bits(t)?, real(p, 0)))
 }
 
 pub fn sparse_attn(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
@@ -2361,6 +2372,63 @@ mod lk {
         }
     }
 
+    /// No lowering takes a half rate, whatever made its node: each launch of the table's cases that reads EXL3
+    /// trellises is refused with them at 2.5 and 3.5 bits, at half a bit, at none, below none and at a K that is 2 only
+    /// in 32 bits, and each of those launches is lowered as it is in some case
+    #[test]
+    fn no_lowering_takes_a_half_rate() {
+        let mut reached = BTreeSet::new();
+        for case in cases() {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let t = (case.call)(&mut b).unwrap_or_else(|e| panic!("{}: {e}", case.what));
+            b.r.sink(t);
+            let mut p = Planned::default();
+            b.r.finish(None, &mut p).expect("a plan");
+            for op in &p.tape().ops {
+                let (d, srcs) = passed(&p, op);
+                let lower = |s: &[T]| op.lk.lower()(&mut |_| (), &d, s, &op.lk.params());
+                if srcs.iter().all(|s| s.ty != I16) { continue; }
+                // a case may be one that its launcher refuses, for its tiles
+                if lower(&srcs) == Ok(()) { reached.insert(op.lk.name()); }
+                for words in [40, 56, 8, 0, -32, 16 * ((1 << 32) + 2)] {
+                    // gate's and up's both, so that they are alike and the rate alone is wrong
+                    let at_rate = |s: T| T { ne: [words, s.ne[1], s.ne[2], s.ne[3]], ..s };
+                    let wrong = srcs.map(|s| if s.ty == I16 { at_rate(s) } else { s });
+                    let e = "words a tile: the kernels take 16K, K a whole number of bits";
+                    assert_eq!(lower(&wrong), Err(format!("a trellis of {words} {e}")), "{}", case.what);
+                }
+            }
+        }
+        let all = ["exl3_dequant", "exl3_fold", "exl3_fold_t", "exl3_linear", "exl3_linear_ids", "exl3_moe_down",
+                   "exl3_moe_gemm", "exl3_moe_gu"];
+        assert_eq!(reached.into_iter().collect::<Vec<_>>(), all, "the launches over a trellis");
+    }
+
+    /// exl3_moe_gu launches gate and up at gate's K and dims, so its lowering refuses an up trellis of others, which it
+    /// would read at gate's strides: past its end where gate's K is the higher one
+    #[test]
+    fn gate_and_up_are_lowered_alike() {
+        let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+        let made = unsafe { gu(&mut b) }.expect("the table's");
+        b.r.sink(made.gu());
+        let mut p = Planned::default();
+        b.r.finish(None, &mut p).expect("a plan");
+        let op = p.tape().ops[0];
+        let (d, srcs) = passed(&p, &op);
+        let lowered = |gate: [i64; 4], up: [i64; 4]| {
+            let (mut s, mut steps) = (srcs, Vec::new());
+            (s[2].ne, s[3].ne) = (gate, up);
+            op.lk.lower()(&mut |made| steps.push(Step::of(made)), &d, &s, &op.lk.params()).map(|()| steps)
+        };
+        let of = |words| [words, 48, 12, 6];
+        let [two, three] = [32, 48].map(|words| lowered(of(words), of(words)).expect("gate and up alike"));
+        assert!(two.len() == 5 && three.len() == 5 && two != three, "two rates, two sets of launches");
+        for (gate, up) in [(of(32), of(48)), (of(48), of(32)), (of(32), of(40)), (of(32), [32, 48, 12, 5]),
+                           (of(32), [32, 32, 12, 6]), (of(32), [32, 48, 8, 6])] {
+            assert_eq!(lowered(gate, up), Err(format!("exl3_moe_gu: gate's trellis {gate:?} and up's {up:?}")));
+        }
+    }
+
     /// hc_post's launch has d, hc and rows from the residual and strides from each source, so a source of any other
     /// shape is refused, one of as many elements too. One of the right shape is taken at any strides of whole elements,
     /// but for the rows of x and residual, which are contiguous
@@ -2553,7 +2621,7 @@ mod lk {
     /// wider one
     #[test]
     fn gu_makes_rows_for_both_halves() {
-        for (nts, kts) in [(48, 12), (16, 48), (32, 32)] {
+        for (nts, kts) in [(48, 16), (16, 48), (32, 32)] {
             let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
             let (x, ids) = (b.t("x", F32, &[16 * kts, 1, 15]), b.t("ids", I32, &[5, 15]));
             let [gate, up, down] = [("gate", nts, kts), ("up", nts, kts), ("down", 2 * nts, nts)]
