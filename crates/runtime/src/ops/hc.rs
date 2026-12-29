@@ -3,7 +3,7 @@
 
 use super::ins;
 use crate::lk::{DstEff, Lk};
-use crate::rec::{Out, Rec, Tn};
+use crate::rec::{Desc, Out, Rec, Tn};
 use crate::tensor::Ty;
 
 /// An mHC site's input side (`kernels::hc_mix`): x F32 [d, HC, nt] (the streams), fn F16 [HC·d, MIX], scale F32 `[3]`,
@@ -38,15 +38,23 @@ pub unsafe fn hc_mean(ctx: &Rec, x: Tn) -> Result<Tn, String> {
 }
 
 /// ggml's mHC post as a Rust kernel, bit for bit (`kernels::hc_post`): y = x · post + Σ res · comb per stream. x F32 or
-/// F16 [d, rows], each row contiguous (f16 read exactly as a cast to f32 would convert it), residual F32 [d, hc, rows],
-/// post [hc, rows] and comb [hc, hc, rows] F32 at any strides; y F32 [d, hc, rows] contiguous.
+/// F16 [d, rows] (f16 read exactly as a cast to f32 would convert it) and residual F32 [d, hc, rows], each row of d
+/// contiguous, post [hc, rows] and comb [hc, hc, rows] F32, all at strides of whole elements; y F32 [d, hc, rows]
+/// contiguous.
+/// The launch has d, hc and rows from the residual alone, so it would read a source of another shape at wrong places,
+/// or past its end.
 pub unsafe fn hc_post(ctx: &Rec, x: Tn, residual: Tn, post: Tn, comb: Tn) -> Result<Tn, String> {
-    let dx = ctx.d(x);
-    let (r, d) = (ctx.d(residual), dx.ne[0]);
-    let f32_ok = |t: Tn| { let t = ctx.d(t); t.ty == Ty::F32 && t.nb.iter().all(|&nb| nb % 4 == 0) };
-    let ok = (dx.ty == Ty::F32 || dx.ty == Ty::F16) && dx.nb[0] == dx.ty.size()
-        && f32_ok(residual) && r.nb[0] == 4 && r.ne[0] == d && r.ne[2] == dx.ne[1] && f32_ok(post) && f32_ok(comb);
-    if !ok { return Err(format!("hc::hc_post: x F32/F16 [{d}, rows], residual F32 [{d}, hc, rows], post and comb F32")); }
-    ctx.node(Lk::HcPost, Ty::F32, &[d, r.ne[1], r.ne[2], 1], &ins(&[x, residual, post, comb]), Out::New, DstEff::Full,
+    let [dx, r, p, c] = [x, residual, post, comb].map(|t| ctx.d(t));
+    let ([d, rows, ..], hc) = (dx.ne, r.ne[1]);
+    let of = |t: &Desc, ne: [i64; 4]| t.ne == ne && t.nb.iter().all(|&nb| nb % t.ty.size() == 0);
+    let ok = matches!(dx.ty, Ty::F32 | Ty::F16) && [r, p, c].iter().all(|t| t.ty == Ty::F32)
+        && of(&dx, [d, rows, 1, 1]) && dx.nb[0] == dx.ty.size() && of(&r, [d, hc, rows, 1]) && r.nb[0] == 4
+        && of(&p, [hc, rows, 1, 1]) && of(&c, [hc, hc, rows, 1]);
+    if !ok {
+        return Err(format!("hc::hc_post: x F32/F16 [d, rows], residual F32 [d, hc, rows], post F32 [hc, rows], comb \
+                            F32 [hc, hc, rows], rows of x and residual contiguous, strides of whole elements; got \
+                            {dx:?}, {r:?}, {p:?}, {c:?}"));
+    }
+    ctx.node(Lk::HcPost, Ty::F32, &[d, hc, rows, 1], &ins(&[x, residual, post, comb]), Out::New, DstEff::Full,
              "hc_post")
 }

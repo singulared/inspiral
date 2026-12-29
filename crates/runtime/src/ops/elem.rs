@@ -1,7 +1,7 @@
 //! The elem builders: the embedding, add, row gather, scale, the small matrix product, softmax and SwiGLU. Their
 //! launches are ops.rs's.
 
-use super::ins;
+use super::{ins, row_stride};
 use crate::lk::{DstEff, Lk};
 use crate::rec::{Out, Rec, Tn};
 use crate::tensor::Ty;
@@ -65,15 +65,20 @@ pub unsafe fn mmv(ctx: &Rec, w: Tn, x: Tn) -> Result<Tn, String> {
 }
 
 /// ggml's soft_max_ext(x, mask, scale) without ALiBi or sinks as a Rust kernel, bit for bit (`kernels::softmax_rows`):
-/// x F32 [ncols, rows...] contiguous, row r using mask row r / per_mask (mask F32 [≥ ncols, ...], rows at one stride);
-/// y the same shape. The decode attention's scores keep their [cells, heads, tokens] order (per_mask = heads).
+/// x F32 [ncols, rows...] contiguous, row r using mask row r / per_mask (mask F32 [≥ ncols, ...], all its rows at one
+/// stride); y the same shape. The decode attention's scores keep their [cells, heads, tokens] order (per_mask = heads).
 pub unsafe fn softmax_rows(ctx: &Rec, x: Tn, mask: Tn, scale: f32, per_mask: i64) -> Result<Tn, String> {
     use inspiral_kernel_abi::softmax_rows::MAX_COLS;
     let (t, m) = (ctx.d(x), ctx.d(mask));
     let rows = t.ne[1] * t.ne[2] * t.ne[3];
-    let ok = t.ty == Ty::F32 && t.contiguous() && t.ne[0] <= MAX_COLS as i64 && m.ty == Ty::F32
-        && m.nb[0] == 4 && m.ne[0] >= t.ne[0] && per_mask > 0 && rows % per_mask == 0 && m.ne[1] * m.ne[2] * m.ne[3] >= rows / per_mask;
-    if !ok { return Err(format!("elem::softmax_rows: x F32 [{}, {rows}] contiguous (at most {MAX_COLS} columns), mask F32 rows for every {per_mask}", t.ne[0])); }
+    let ok = t.ty == Ty::F32 && t.contiguous() && t.ne[0] <= MAX_COLS as i64
+        && row_stride(m.ty, &m.ne, &m.nb).is_some() && m.ne[0] >= t.ne[0] && per_mask > 0 && rows % per_mask == 0
+        && m.ne[1] * m.ne[2] * m.ne[3] >= rows / per_mask;
+    if !ok {
+        return Err(format!("elem::softmax_rows: x F32 [{}, {rows}] contiguous (at most {MAX_COLS} columns), mask F32, \
+                            all its rows at one stride of whole floats, one for every {per_mask} of x's; got {m:?}",
+                           t.ne[0]));
+    }
     ctx.node(Lk::SoftmaxRows { scale, per_mask: per_mask as u32 }, Ty::F32, &t.ne, &ins(&[x, mask]), Out::New,
              DstEff::Full, "softmax_rows")
 }

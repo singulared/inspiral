@@ -3,7 +3,8 @@
 //! launcher makes of them (`lower_into`), or the numbers and operands of one product for a BLAS library (`lower_blas`):
 //! the tensors' addresses are placeholders there, which it may offset within their tensor and pass on, and never reads,
 //! compares or tests. A node's note (the per-layer counts) goes on its first launch (`lower_noted`). The contract is
-//! below, before the builders (ops/); the shape checks are the builders'.
+//! below, before the builders (ops/); the shape checks are the builders'. One is made again here
+//! (`stride_of`): a launch at a wrong stride would run, and give wrong results without an error.
 
 use std::ffi::c_void;
 
@@ -37,11 +38,25 @@ pub(super) mod readers {
     }
 }
 
-/// Rows of `ne[0]` floats at one stride (`nb[1]`) through all of t's rows; the stride in floats.
-fn row_stride(t: &T) -> Option<u32> {
-    let ok = t.ty == Ty::F32 && t.nb[0] == 4 && (t.ne[2] == 1 || t.nb[2] == t.nb[1] * t.ne[1] as usize)
-        && (t.ne[3] == 1 || t.nb[3] == t.nb[2] * t.ne[2] as usize);
-    ok.then(|| if t.ne[1] * t.ne[2] * t.ne[3] == 1 { t.ne[0] as u32 } else { (t.nb[1] / 4) as u32 })
+/// The floats from one row of `ne[0]` floats to the next, where a launch takes one stride for the rows of dims 1 to 3:
+/// `ne[0]` for one row or none. None for another type, for rows at more than one stride and for a stride that is not
+/// whole floats or not a u32. A dim of 1 may have any stride, as no row is a step along it.
+fn row_stride(ty: Ty, ne: &[i64; 4], nb: &[usize; 4]) -> Option<u32> {
+    if ty != Ty::F32 || nb[0] != 4 { return None; }
+    let (mut stride, mut rows) = (None, 1usize);
+    for (&n, &b) in ne[1..].iter().zip(&nb[1..]).filter(|&(&n, _)| n != 1 && !ne[1..].contains(&0)) {
+        if b != stride.get_or_insert(b).wrapping_mul(rows) { return None; }
+        rows = rows.wrapping_mul(n as usize);
+    }
+    let bytes = stride.unwrap_or(4 * ne[0] as usize);
+    if bytes % 4 == 0 { u32::try_from(bytes / 4).ok() } else { None }
+}
+
+/// `row_stride` of a source where its launch is made, and Err where that is None: `Rec::node` makes nodes that no
+/// builder checked.
+fn stride_of(t: &T) -> Result<u32, String> {
+    let stride = row_stride(t.ty, &t.ne, &t.nb);
+    stride.ok_or_else(|| format!("rows of {:?} {:?} at strides {:?}, not one stride of whole floats", t.ty, t.ne, t.nb))
 }
 
 /// Shape and element strides as the copy kernels take them (None if a stride is not a whole number of elements).
@@ -122,9 +137,8 @@ pub fn exl3_fold_t(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
 pub fn rms_norm(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let x = &s[0];
     let rows = (x.ne[1] * x.ne[2] * x.ne[3]) as u32;
-    let stride = if rows == 1 { x.ne[0] as u32 } else { (x.nb[1] / 4) as u32 };
     lower_into(sink, kernels::rms_norm(x.f32(), s[1].f32(), s[2].f32_or_null(), d.f32_mut(), rows, x.ne[0] as u32,
-                                       stride, real(p, 0)))
+                                       stride_of(x)?, real(p, 0)))
 }
 
 pub fn kda_gate(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
@@ -152,7 +166,7 @@ pub fn layer_norm(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
 pub fn rms_norm_pair(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let (x0, x1) = (&s[0], &s[2]);
     lower_into(sink, kernels::rms_norm_pair(x0.f32(), s[1].f32(), x1.f32(), s[3].f32(), d.f32_mut(), d.ne[1] as u32,
-                                            x0.ne[0] as u32, row_stride(x0).unwrap_or(0), row_stride(x1).unwrap_or(0),
+                                            x0.ne[0] as u32, stride_of(x0)?, stride_of(x1)?,
                                             real(p, 0)))
 }
 
@@ -243,9 +257,8 @@ pub fn widen(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
 
 pub fn softmax_rows(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let (x, m) = (&s[0], &s[1]);
-    let mask_stride = if m.ne[1] == 1 { m.ne[0] as u32 } else { (m.nb[1] / 4) as u32 };
     lower_into(sink, kernels::softmax_rows(x.f32(), m.f32(), d.f32_mut(), (x.ne[1] * x.ne[2] * x.ne[3]) as u32,
-                                           x.ne[0] as u32, word(p, 1), mask_stride, real(p, 0)))
+                                           x.ne[0] as u32, word(p, 1), stride_of(m)?, real(p, 0)))
 }
 
 pub fn cont(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
@@ -528,11 +541,12 @@ mod lid_params_tests {
 /// the node with them.
 #[cfg(test)]
 mod lk {
+    use std::array::from_fn;
     use std::collections::{BTreeSet, HashMap};
     use std::fmt::{Display, Write};
     use std::hint::black_box;
     use std::num::NonZeroU64;
-    use std::ptr::null_mut;
+    use std::ptr::{null_mut, without_provenance_mut};
 
     use super::blas::{dense_gemm, dense_gemm_rb, hgemm, mm_f16, sgemm};
     use super::copy::{cast, concat_rows, cont, copy, set_rows, to_f16, widen};
@@ -546,7 +560,7 @@ mod lk {
     use super::norm::{l2_norm, layer_norm, rms_norm, rms_norm_gate, rms_norm_pair};
     use super::weights::{Exl3Dims, Exl3Matrix, Exl3Stack};
     use crate::SOURCES;
-    use crate::exec::Step;
+    use crate::exec::{Op as TapeOp, Step, NONE};
     use crate::funnel::tapped;
     use crate::lk::{DstEff, Eff, Lk};
     use crate::ops::LidParams;
@@ -554,7 +568,7 @@ mod lk {
     use crate::rec::{digests, golden, passed_as_declared, Desc, DevPtr, Ext, ExtKey, Import, Mem, Name, Op, Out, PlanId,
                      Planned, Rec, Tn};
     use crate::tests::{engine_thread, tally};
-    use crate::tensor::MAX_SRC;
+    use crate::tensor::{MAX_SRC, T};
     use crate::tensor::Ty::{self, F16, F32, I16, I32, I64, I8, Q8_0};
 
     /// The parts of goldens/steps.tsv, in their order, each a case's place there. A part's name selects its cases and
@@ -1356,7 +1370,7 @@ mod lk {
             Case { what: "hc_post of f16", run: Run::Here, lks: &[Lk::HcPost], decl: NEW,
                    call: |b| unsafe {
                        let (x, residual) = (b.t("x", F16, &[32, 3]), b.t("residual", F32, &[32, 5, 3]));
-                       let (post, comb) = (b.t("post", F32, &[15]), b.t("comb", F32, &[75]));
+                       let (post, comb) = (b.t("post", F32, &[5, 3]), b.t("comb", F32, &[5, 5, 3]));
                        hc_post(&b.r, x, residual, post, comb)
                    },
                    line: "hc_post p=- d=F32[32,5,3,1][4,128,640,1920] s0=x s1=residual s2=post s3=comb v=- n=hc_post" },
@@ -2347,6 +2361,193 @@ mod lk {
         }
     }
 
+    /// hc_post's launch has d, hc and rows from the residual and strides from each source, so a source of any other
+    /// shape is refused, one of as many elements too. One of the right shape is taken at any strides of whole elements,
+    /// but for the rows of x and residual, which are contiguous
+    #[test]
+    fn hc_post_takes_no_other_shape() {
+        // x, residual, post and comb of 5 streams and 3 rows of 32
+        type Shapes = [&'static [i64]; 4];
+        let good: Shapes = [&[32, 3], &[32, 5, 3], &[5, 3], &[5, 5, 3]];
+        let builds = |shapes: Shapes, tys: [Ty; 4]| {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let [x, residual, post, comb] = from_fn(|k| b.t(["x", "residual", "post", "comb"][k], tys[k], shapes[k]));
+            unsafe { hc_post(&b.r, x, residual, post, comb) }.map(|_| ())
+        };
+        let refused = |r: Result<(), String>| r.is_err_and(|e| e.starts_with("hc::hc_post: "));
+        for x in [F32, F16] { assert_eq!(builds(good, [x, F32, F32, F32]), Ok(()), "x {x:?}"); }
+        for k in 0..4 {
+            let mut tys = [F32; 4];
+            tys[k] = if k == 0 { I32 } else { F16 };
+            assert!(refused(builds(good, tys)), "source {k} of {:?}", tys[k]);
+        }
+        let others: [(usize, &[&'static [i64]]); 4] = [
+            (0, &[&[32, 4], &[32, 2], &[31, 3], &[96], &[32, 3, 2], &[32, 3, 1, 2]]),
+            (1, &[&[32, 5, 2], &[32, 4, 3], &[32, 6, 3], &[32, 15], &[32, 5, 3, 2]]),
+            (2, &[&[15], &[3, 5], &[5, 2], &[4, 3], &[5, 4], &[5], &[5, 3, 2]]),
+            (3, &[&[75], &[25, 3], &[5, 15], &[5, 5, 2], &[5, 4, 3], &[4, 5, 3], &[5, 5], &[5, 5, 3, 2]]),
+        ];
+        for (k, shapes) in others {
+            for &ne in shapes {
+                let mut all = good;
+                all[k] = ne;
+                assert!(refused(builds(all, [F32; 4])), "source {k} of {ne:?}");
+            }
+        }
+        // each source in turn a view at strides of its own: `gap` bytes more from one place in dim 1 to the next
+        let gaps = [(0, F32, 4, true), (0, F32, 2, false), (0, F16, 2, true), (0, F16, 1, false), (1, F32, 4, true),
+                    (1, F32, 2, false), (2, F32, 4, true), (2, F32, 2, false), (3, F32, 4, true), (3, F32, 2, false)];
+        for (k, ty, gap, takes) in gaps {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let mut src = from_fn(|k| b.t("source", F32, good[k]));
+            let (all, d) = (b.t("all", ty, &[4096]), Desc::new(ty, good[k]));
+            let nb1 = d.nb[1] + gap;
+            let nb2 = nb1 * d.ne[1] as usize;
+            src[k] = b.strided("view", all, d.ne, [nb1, nb2, nb2 * d.ne[2] as usize]);
+            let [x, residual, post, comb] = src;
+            let made = unsafe { hc_post(&b.r, x, residual, post, comb) }.map(|_| ());
+            assert!(if takes { made == Ok(()) } else { refused(made) }, "source {k}, {ty:?}, {gap} bytes more");
+        }
+        // residual and comb in turn with 2 bytes more from one place in dim 2 to the next, and nothing in dim 1
+        for k in [1, 3] {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let mut src = from_fn(|k| b.t("source", F32, good[k]));
+            let (all, d) = (b.t("all", F32, &[4096]), Desc::new(F32, good[k]));
+            src[k] = b.strided("view", all, d.ne, [d.nb[1], d.nb[2] + 2, d.nb[3]]);
+            let [x, residual, post, comb] = src;
+            assert!(refused(unsafe { hc_post(&b.r, x, residual, post, comb) }.map(|_| ())), "source {k}, dim 2");
+        }
+        // post and comb in turn with places in dim 0 that are whole floats apart, then not
+        for (k, apart, takes) in [(2, 16, true), (2, 14, false), (3, 24, true), (3, 22, false)] {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let mut src = from_fn(|k| b.t("source", F32, good[k]));
+            let (all, d) = (b.t("all", F32, &[4096]), Desc::new(F32, good[k]));
+            let of = b.strided("rows", all, [d.ne[1], d.ne[0], d.ne[2], 1], [apart, 400, 1200]);
+            src[k] = b.transposed("view", of);
+            let [x, residual, post, comb] = src;
+            let made = unsafe { hc_post(&b.r, x, residual, post, comb) }.map(|_| ());
+            assert!(if takes { made == Ok(()) } else { refused(made) }, "source {k}, {apart} bytes apart in dim 0");
+        }
+        // each in turn with its first two dims swapped: post and comb may be, the rows of x and residual are contiguous
+        for (k, takes) in [(0, false), (1, false), (2, true), (3, true)] {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let mut src = from_fn(|k| b.t("source", F32, good[k]));
+            let mut ne = good[k].to_vec();
+            ne.swap(0, 1);
+            let of = b.t("swapped", F32, &ne);
+            src[k] = b.transposed("view", of);
+            let [x, residual, post, comb] = src;
+            let made = unsafe { hc_post(&b.r, x, residual, post, comb) }.map(|_| ());
+            assert!(if takes { made == Ok(()) } else { refused(made) }, "source {k} transposed");
+        }
+    }
+
+    /// row_stride against the places of the rows, counted one by one: every shape of up to 3 by 3 by 3 rows, some of
+    /// none, at every mix of a few strides. It gives a stride where each row lies that far past the one before it, a
+    /// whole number of floats, and None elsewhere
+    #[test]
+    fn row_stride_is_where_the_rows_lie() {
+        let (dims, strides) = ([0, 1, 2, 3], [0, 80, 82, 96, 160, 192, 240, 288, 480, 576]);
+        let (mut given, mut none) = (0, 0);
+        for n in 0..64 {
+            let ne = [20, dims[n % 4], dims[n / 4 % 4], dims[n / 16]];
+            for b in 0..1000 {
+                let nb = [4, strides[b % 10], strides[b / 10 % 10], strides[b / 100]];
+                let mut places = Vec::new();
+                for i3 in 0..ne[3] as usize {
+                    for i2 in 0..ne[2] as usize {
+                        places.extend((0..ne[1] as usize).map(|i1| i1 * nb[1] + i2 * nb[2] + i3 * nb[3]));
+                    }
+                }
+                let step = places.get(1).copied().unwrap_or(80);
+                let even = places.iter().enumerate().all(|(r, &at)| at == r * step) && step % 4 == 0;
+                let want = even.then_some((step / 4) as u32);
+                assert_eq!(super::row_stride(F32, &ne, &nb), want, "{ne:?} at {nb:?}");
+                if want.is_some() { given += 1 } else { none += 1 }
+            }
+        }
+        assert!(given > 1000 && none > 10_000, "{given} at one stride, {none} not");
+        assert_eq!(super::row_stride(F16, &[20, 1, 1, 1], &[4, 80, 80, 80]), None, "another type");
+        assert_eq!(super::row_stride(F32, &[20, 1, 1, 1], &[8, 80, 80, 80]), None, "floats apart");
+        for (bytes, want) in [((1 << 34) - 4, Some(u32::MAX)), ((1 << 34) + 80, None)] {
+            assert_eq!(super::row_stride(F32, &[20, 2, 1, 1], &[4, bytes, 0, 0]), want, "rows {bytes} bytes apart");
+        }
+    }
+
+    /// The launches that take one stride for a source's rows get the one the rows lie at, whichever dims the rows are
+    /// over and at whatever stride a dim of 1 is; the builder refuses rows at more than one stride and rows that are
+    /// not whole floats apart, and so does the lowering, for a node that no builder made
+    #[test]
+    fn rows_are_launched_at_the_stride_they_lie_at() {
+        // a launch over 10 rows of 20 columns: its builder on them, the source they are and its stride's name
+        type Call = unsafe fn(&mut Tensors, Tn) -> Result<Tn, String>;
+        let calls: [(&str, usize, &str, Call); 5] = [
+            ("elem::softmax_rows", 1, "mask_stride", |b, m| unsafe {
+                let x = b.t("x", F32, &[16, 3, 4, 5]);
+                softmax_rows(&b.r, x, m, 0.0625, 6)
+            }),
+            ("norm::rms_norm", 0, "stride", |b, x| unsafe {
+                let w = b.t("w", F32, &[20]);
+                rms_norm(&b.r, x, w, 1e-6)
+            }),
+            ("norm::rms_norm", 0, "stride", |b, x| unsafe {
+                let (w, gate) = (b.t("w", F32, &[20]), b.t("gate", F32, &b.r.d(x).ne));
+                rms_norm_gate(&b.r, x, w, gate, 1e-6)
+            }),
+            ("norm::rms_norm_pair", 0, "s0", |b, x| unsafe {
+                let (w, other) = (b.t("w", F32, &[20]), b.t("other", F32, &[20, 10]));
+                rms_norm_pair(&b.r, x, w, other, w, 1e-6)
+            }),
+            ("norm::rms_norm_pair", 2, "s1", |b, x| unsafe {
+                let (w, other) = (b.t("w", F32, &[20]), b.t("other", F32, &[20, 10]));
+                rms_norm_pair(&b.r, other, w, x, w, 1e-6)
+            }),
+        ];
+        // the rows' dims and their strides in bytes, and the stride in floats
+        type Rows = ([i64; 3], [usize; 3], Option<u32>);
+        let rows: [Rows; 14] = [
+            ([10, 1, 1], [80, 800, 800], Some(20)),
+            ([10, 1, 1], [96, 960, 960], Some(24)),
+            ([5, 2, 1], [96, 480, 960], Some(24)),
+            ([1, 10, 1], [96, 96, 960], Some(24)),
+            // a contiguous [20, 10] permuted
+            ([1, 10, 1], [800, 80, 800], Some(20)),
+            ([1, 1, 10], [800, 800, 80], Some(20)),
+            ([5, 1, 2], [96, 480, 480], Some(24)),
+            ([5, 1, 2], [96, 80, 480], Some(24)),
+            ([5, 2, 1], [96, 576, 1152], None),
+            ([5, 1, 2], [96, 480, 576], None),
+            // the first 5 of 8 rows of each of 2
+            ([5, 1, 2], [80, 640, 640], None),
+            ([1, 2, 5], [96, 96, 288], None),
+            ([10, 1, 1], [98, 980, 980], None),
+            ([1, 10, 1], [80, 98, 980], None),
+        ];
+        for (what, k, field, call) in calls {
+            for ([n1, n2, n3], nb, stride) in rows {
+                let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+                let (all, at) = (b.t("all", F32, &[4096]), format!("{what}: [20, {n1}, {n2}, {n3}] at {nb:?}"));
+                let source = b.strided("rows", all, [20, n1, n2, n3], nb);
+                let made = unsafe { call(&mut b, source) };
+                let Some(stride) = stride else {
+                    assert!(made.as_ref().is_err_and(|e| e.starts_with(&format!("{what}: "))), "{at}: {made:?}");
+                    continue;
+                };
+                b.r.sink(made.unwrap_or_else(|e| panic!("{at}: {e}")));
+                let mut p = Planned::default();
+                b.r.finish(None, &mut p).expect("a plan");
+                let step = &p.tape().step_lines(0)[0];
+                assert!(step.split(' ').any(|f| f == format!("{field}={stride:#x}")), "{at}: {step}");
+                // the same op with that source's rows in two halves, 4 bytes further apart
+                let op = p.tape().ops[0];
+                let (d, mut srcs) = passed(&p, &op);
+                (srcs[k].ne, srcs[k].nb) = ([20, 5, 2, 1], [4, 80, 404, 808]);
+                let refused = op.lk.lower()(&mut |_| (), &d, &srcs, &op.lk.params());
+                assert!(refused.is_err_and(|e| e.starts_with("rows of F32 [20, 5, 2, 1] at strides ")), "{at}");
+            }
+        }
+    }
+
     /// The fp16 rows exl3_moe_gu makes hold what each half writes in them, a row a slot: the gather's, as wide as
     /// gate's inputs, and exl3_moe_down's activation's, as wide as down's, which are gate's outputs. Either is the
     /// wider one
@@ -2431,6 +2632,12 @@ mod lk {
             let ok = match &made { Ok(_) => builds, Err(e) => !builds && e.starts_with("copy::cast:") };
             assert!(ok, "cast into {ty:?}: {made:?}");
         }
+    }
+
+    /// An op's output and sources as its lowering takes them, each at an address of its own: the funnel refuses a null
+    fn passed(p: &Planned, op: &TapeOp) -> (T, [T; MAX_SRC]) {
+        let at = |n: usize, j: u32| T { data: without_provenance_mut((n + 1) << 40), ..p.tape().tensors[j as usize].t };
+        (at(0, op.dst), from_fn(|k| if op.srcs[k] == NONE { T::NONE } else { at(k + 1, op.srcs[k]) }))
     }
 
     /// `run`'s cases lowered: each case's node sunk and its recording finished, every launch of the tape as its
