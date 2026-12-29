@@ -48,6 +48,5 @@ pub use norm::{l2_norm, layer_norm, rms_norm};
 /// Kernels compiled with LLVM's launch bound `"amdgpu-flat-work-group-size"="1,<block>"` (the runtime's build.rs adds
 /// it to the IR and codegens through the toolchain's llc): Rust has no attribute for it, and without it LLVM plans
 /// every kernel for 1024-thread blocks, which caps a lane at 192 VGPRs. A kernel here is launched only with blocks of
-/// its size (its `gpu::guard` checks), and may use 256. Empty: rustc's own codegen (measured on gfx1151: llc's kernels
-/// run as fast, and exl3_moe_gemm2's uses of the room so far were slower).
+/// its size (its `gpu::guard` checks), and may use 256. An empty list selects rustc's own code generator.
 pub const LAUNCH_BOUNDS: &[(&str, u32)] = &[];

@@ -21,7 +21,8 @@ and so must a binary that embeds the code object, as the runtime does.
 Two kernels port HIP operations that this project first wrote itself, in its fork of ggml: the sparse attention and
 the packed row of the mHC mix. They need no notice beyond this repository's.
 
-This project took ggml from its own fork: upstream llama.cpp at commit `3057bb66c` (2026-09-12) with changes of its own,
+This project used [llama.cpp at `3057bb66c`](https://github.com/ggml-org/llama.cpp/tree/3057bb66c/ggml/src/ggml-cuda)
+(12 September 2026) with changes of its own,
 among them the sparse attention and the mHC mix it wrote and its ports of Piotr Wilkin's tiled gated delta-net and DPP
 reductions. Where the code's comments say "ggml", they mean ggml as that fork has it, and their file names, symbols and
 line numbers are the fork's. Upstream has moved some of them since: `gated_delta_net_cuda`, for example, has a fourth

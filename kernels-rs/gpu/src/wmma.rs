@@ -166,7 +166,7 @@ pub unsafe extern "gpu-kernel" fn wmma_probe_pv(p16: *const u16, kv: *const u16,
 }
 
 sparse_attn_wmma! {
-    /// The sparse attention on the tensor cores (`INSPIRAL_SA=wmma1`): the op of `sparse_attn` with the query and the
+    /// The sparse attention on the tensor cores: the op of `sparse_attn` with the query and the
     /// attention weights rounded to f16, scores and outputs accumulated in f32. Not bitwise -- judged by the quality of
     /// its output.
     ///

@@ -1,6 +1,5 @@
-//! The fused gathered sparse attention of GLM-5.3-Flash's DSA layers, in Rust: a port of this
-//! project's own HIP op in its ggml fork (`ggml/src/ggml-cuda/sparse-attn.cu`) that must reproduce it bit for bit on
-//! every class of a frozen table of its outputs (the op built with ROCm 10).
+//! Fused gathered sparse attention for GLM-5.3-Flash's DSA layers. This port of the project's own HIP
+//! operation preserves its order of arithmetic for bitwise comparison.
 //!
 //! Absorbed MLA is MQA and the indexer selects per TOKEN, so one tile of cells in LDS serves every
 //! head's score AND value product of a token. One block per token, 512 threads = one latent
@@ -10,8 +9,7 @@
 //!   * the four products hipcc contracts into FMAs (read from the op's ISA) are
 //!     `mad` — the score dot, `part * scale + mask`, `run_sum * r + t`, the value accumulation —
 //!     since rustc never contracts `a * b + c`; `--cfg sa_nofma` builds the negative control;
-//!   * the gather issues eight cells' loads before any LDS store (rustc otherwise serialises
-//!     it: 5-25% slower, measured on gfx1151); the data moved is the same;
+//!   * the gather issues eight cells' loads before any LDS store to keep the loads in flight together.
 //!   * the warp reductions are the RDNA3 DPP butterfly of this project's ggml fork (after Piotr Wilkin),
 //!     spelled with the same intrinsics.
 
@@ -32,7 +30,7 @@ struct Lds16([u32; 4]);
 
 /// `a * b + c` as hipcc compiles it at fusion site SITE: one FMA. The negative controls
 /// build the plain expression instead — at every site with `--cfg sa_nofma`, at one with
-/// `--cfg sa_unfuse="SITE"` — and the frozen table must then catch them. Sites: 1 the score dot,
+/// `--cfg sa_unfuse="SITE"` — for comparison against fused arithmetic. Sites: 1 the score dot,
 /// 2 `part * scale + mask`, 3 `run_sum * r + t`, 4 the value accumulation.
 #[inline(always)]
 fn mad<const SITE: u8>(a: f32, b: f32, c: f32) -> f32 {

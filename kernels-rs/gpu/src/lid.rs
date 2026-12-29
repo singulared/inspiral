@@ -1,6 +1,6 @@
 // Portions derived from ggml and Kyojin (MIT); see kernels-rs/ORIGINS.md and kernels-rs/licenses/.
 //! The lightning indexer's score core: ggml's LIGHTNING_INDEXER (ggml/src/ggml-cuda/lightning-indexer.cu,
-//! the vec kernel) bit for bit — the arithmetic as read out of both ROCm builds' machine code. For one pool
+//! the vec kernel) bit for bit, including the order of fused operations. For one pool
 //! key k and one query, over heads h in order:
 //!
 //! ```text
@@ -75,7 +75,7 @@ pub fn scores8<const V: u32>(kr: &[[f32; 4]; 8], qh: impl Fn(usize) -> [f32; 4],
     score
 }
 
-// ---- the tensor-core score plane (the inexact arm, INSPIRAL_LID=wmma) -------------------------------------------
+// ---- the tensor-core score plane (the inexact arm) -------------------------------------------------------------
 //
 // Keys on M, queries on N (Kyojin's `_dsa_indexer_kernel`, dsa_triton.py, with its operands swapped): a wave holds
 // its 16 pool keys × 128 dims as 8 A fragments for all 32 heads; per head, each 16-query N tile takes 8 v_wmma for its

@@ -196,11 +196,9 @@ macro_rules! for_each_kernel {
     } };
 }
 
-/// The code object's symbols outside the list: probes, controls and test-only kernels, launched without `Args` and
-/// checked by name only; meant to be emptied. One is not that. `shadow_cmp` is dead (nothing launches it) and stays
-/// until its kernel is deleted, which changes the code object (the list was brought in keeping it byte-identical).
-/// `exl3_dequant` (row-major) is the exl3-dequant per-operation test's alone: INSPIRAL_DENSE_FOLD=0's node of that
-/// name (crates/runtime/src/ops/exl3.rs) launches the listed `exl3_dequant_t`.
+/// Symbols outside the kernel list. The runtime checks them by name only. Probes and controls use hand-written
+/// arguments. Nothing launches `shadow_cmp`. The row-major `exl3_dequant` is for testing. The runtime's
+/// `exl3_dequant` operation (`crates/runtime/src/ops/exl3.rs`) launches the listed `exl3_dequant_t`.
 pub const LEGACY: &[&str] = &[
     "vadd", "vadd_mutant", "expf_probe", "expf_probe_fast", "wmma_probe_qk", "wmma_probe_pv", "lds_probe", "lds_echo",
     "topk_ggml_argsort", "topk_ggml_argsort_mutant", "topk_rank_sort", "topk_compact", "topk_stream",

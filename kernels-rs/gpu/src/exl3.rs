@@ -831,7 +831,7 @@ pub unsafe fn moe_gemm2<const K: u32>(a: *const f16, trellis: *const u16, meta: 
     let steps = kts / ks_;
     a_store(0, a_load(0));
     columns(&words(0));
-    // registers: step st + 1's A and words (two steps ahead measured slower: 18 -> 21 ms a call)
+    // Keep the next step's A and words in registers while the current step multiplies.
     let (mut sa, mut sw) = if steps > 1 { (a_load(ks_), words(ks_)) } else { ((U32x4([0; 4]), U32x4([0; 4])), [0; 3]) };
     crate::gpu::sync_threads();
     let mut acc = [[F32x8([0.0; 8]); 2]; 8];

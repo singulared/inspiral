@@ -22,7 +22,7 @@ pub mod lid_scores {
 }
 
 /// `lid_wmma(q, cache, w, pos, out, p, t, pbase, nq)`: the tensor-core indexer score plane, the inexact arm
-/// (INSPIRAL_LID=wmma) of `lid_scores`: out `[t][p]` f32, pool i of query j = Σ_h relu(k_i · q_jh) w_jh over the 32
+/// of `lid_scores`: out `[t][p]` f32, pool i of query j = Σ_h relu(k_i · q_jh) w_jh over the 32
 /// heads in order (fma), k_i the f16 pool cache's row `pbase[j]` + i, q in fp16 into v_wmma (f32 sums), −inf past the
 /// pools the query sees. One block per (TILE pools, nq queries): nq = NQ (prefill; the group's queries share pbase) or
 /// 1 (decode); a (pool, query) element is the same bits in either, so a query's selection does not depend on its plan.

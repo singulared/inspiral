@@ -1,7 +1,6 @@
 // Portions derived from ggml and Piotr Wilkin's fork of it (MIT); see kernels-rs/ORIGINS.md and kernels-rs/licenses/.
 //! The gated delta-net scan of GLM's KDA layers, per lane: a port of ggml's scalar-column kernel
-//! `gated_delta_net_cuda<128, KDA, keep_rs>` (ggml/src/ggml-cuda/gated_delta_net.cu:30-165), held bit for bit to a
-//! frozen table of its outputs (the two instantiations and the two ROCm builds agree).
+//! `gated_delta_net_cuda<128, KDA, keep_rs>` (ggml/src/ggml-cuda/gated_delta_net.cu:30-165).
 //!
 //! The arithmetic is that of ggml's code object as hipcc builds it, read from its ISA, one operation for one:
 //!   es[r]  = s[r] * expf(g[i])                         a multiply; the exp is gpu::expf, the device's own

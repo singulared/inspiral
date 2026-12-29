@@ -23,8 +23,8 @@ pub mod indexer_pool {
 }
 
 /// `sparse_attn(out, q, kv, cells, mask, n_sel, n_head, n_tok, scale)`: the fused gathered sparse
-/// attention of GLM-5.3-Flash's DSA layers — a port of this project's own HIP op in its ggml fork
-/// (`ggml/src/ggml-cuda/sparse-attn.cu`), held bitwise to a frozen table of its outputs.
+/// attention of GLM-5.3-Flash's DSA layers. The Rust implementation in `kernels-rs/gpu/src/sparse_attn.rs`
+/// preserves the arithmetic of this project's HIP implementation.
 /// One block per token, 512 threads, one latent element per thread, every head of the token.
 pub mod sparse_attn {
     pub const NAME: &[u8] = b"sparse_attn\0";

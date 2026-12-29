@@ -2,7 +2,7 @@
 //! inspiral's GPU kernels, in Rust.
 //!
 //! One code object for gfx1151, built by the runtime's build script (`crates/runtime/build.rs`) and
-//! embedded in the binary; the host loads it into the HIP runtime ggml uses. Launch geometry comes from
+//! embedded in the binary. The host loads it into the process's HIP runtime. Launch geometry comes from
 //! `inspiral-kernel-abi`, which the host compiles too. Rules every kernel here keeps:
 //!   * no static LDS: a region is launch-sized, and its size lives in the abi crate;
 //!   * no scratch and no spills (build.rs refuses the object otherwise);
@@ -10,8 +10,8 @@
 //!
 //! A kernel a launch reaches is on the kernel list (`abi::for_each_kernel!`): the list generates its entry, and only
 //! its body is written here (`entries!`). The others, `abi::LEGACY`'s probes, controls and test-only kernels, are
-//! written out whole. They serve the runtime's per-operation tests, which hold one operation's device result to its
-//! reference; a control is a kernel, variant or build with one deliberate change that such a test must catch.
+//! written out whole. A control is a kernel, variant or build with one deliberate change that a comparison with
+//! a reference must catch. The original per-operation GPU tests are outside this repository.
 #![no_std]
 #![feature(abi_gpu_kernel, stdarch_amdgpu, core_intrinsics, gpu_intrinsics, gpu_launch_sized_workgroup_mem,
            asm_experimental_arch, link_llvm_intrinsics, f16, macro_metavar_expr, repr_simd, simd_ffi)]
@@ -33,9 +33,8 @@ use inspiral_kernel_abi::{self as abi, In, InOut, Maybe, MaybeOut, Out, F16};
 /// to the device's `f16`) or reads only through `as`, names its element in the head, `In::<F16>(x)`, since a cast or an
 /// `as` takes any. The head is in parentheses so that its tokens reach the `let` as one sequence with the body's spans:
 /// as two fragments the pattern would be the macro's, and rustc would call a missing field inaccessible without naming
-/// it. A block and not a call: bodies behind `#[inline(always)] fn body(a: Args)` changed 35 of 93 kernels' code, the
-/// block none. An entry's fields reach `@gen` as one `tt`, since a repetition over its symbols cannot
-/// also hold theirs.
+/// it. Keeping the body as a block preserves the generated instructions. An entry's fields reach `@gen`
+/// as one `tt`, since a repetition over its symbols cannot also hold theirs.
 ///
 /// `--cfg abi_control` builds the kernel list's negative control: kda_put's entry takes a `u32` before the
 /// list's fields, which moves every argument, so build.rs must refuse the code object, naming kda_put. It is the list's
