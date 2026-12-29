@@ -68,7 +68,7 @@ pub mod registry;
 
 /// The runtime's sources, this file first: the instruments' (capture.rs, corpus.rs, registry.rs) are read apart.
 #[cfg(test)]
-pub(crate) const SOURCES: [(&str, &str); 27] = [
+pub(crate) const SOURCES: [(&str, &str); 28] = [
     ("lib.rs", include_str!("lib.rs")), ("hip.rs", include_str!("hip.rs")), ("mem.rs", include_str!("mem.rs")),
     ("kernels.rs", include_str!("kernels.rs")),
     ("funnel.rs", include_str!("funnel.rs")), ("legacy.rs", include_str!("legacy.rs")),
@@ -80,7 +80,8 @@ pub(crate) const SOURCES: [(&str, &str); 27] = [
     ("rocblas.rs", include_str!("rocblas.rs")),
     ("ops/elem.rs", include_str!("ops/elem.rs")), ("ops/norm.rs", include_str!("ops/norm.rs")),
     ("ops/copy.rs", include_str!("ops/copy.rs")), ("ops/exl3.rs", include_str!("ops/exl3.rs")),
-    ("ops/moe.rs", include_str!("ops/moe.rs")), ("ops/kda.rs", include_str!("ops/kda.rs")),
+    ("ops/moe.rs", include_str!("ops/moe.rs")), ("ops/weights.rs", include_str!("ops/weights.rs")),
+    ("ops/kda.rs", include_str!("ops/kda.rs")),
     ("ops/lid.rs", include_str!("ops/lid.rs")), ("ops/dsa.rs", include_str!("ops/dsa.rs")),
     ("ops/hc.rs", include_str!("ops/hc.rs")), ("ops/blas.rs", include_str!("ops/blas.rs")),
 ];

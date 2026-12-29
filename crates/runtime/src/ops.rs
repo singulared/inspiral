@@ -481,6 +481,7 @@ pub mod norm;
 pub mod copy;
 pub mod exl3;
 pub mod moe;
+pub mod weights;
 pub mod kda;
 pub mod lid;
 pub mod dsa;
@@ -529,6 +530,7 @@ mod lid_params_tests {
 mod lk {
     use std::collections::{BTreeSet, HashMap};
     use std::fmt::{Display, Write};
+    use std::hint::black_box;
     use std::num::NonZeroU64;
     use std::ptr::null_mut;
 
@@ -542,6 +544,7 @@ mod lk {
     use super::lid::{indexer_pool, lid, lid_wmma};
     use super::moe::{exl3_moe_down, exl3_moe_ffn_fits, exl3_moe_gemm, exl3_moe_gu, moe_combine, moe_router, Gu};
     use super::norm::{l2_norm, layer_norm, rms_norm, rms_norm_gate, rms_norm_pair};
+    use super::weights::{Exl3Dims, Exl3Matrix, Exl3Stack};
     use crate::SOURCES;
     use crate::exec::Step;
     use crate::funnel::tapped;
@@ -550,6 +553,7 @@ mod lk {
     use crate::ops::readers::launches;
     use crate::rec::{digests, golden, passed_as_declared, Desc, DevPtr, Ext, ExtKey, Import, Mem, Name, Op, Out, PlanId,
                      Planned, Rec, Tn};
+    use crate::tests::{engine_thread, tally};
     use crate::tensor::MAX_SRC;
     use crate::tensor::Ty::{self, F16, F32, I16, I32, I64, I8, Q8_0};
 
@@ -649,8 +653,8 @@ mod lk {
     /// ne[1] · ne[2] · ne[3]) has four dims, none 1, in some case, so that dropping one changes the line; an input it
     /// checks only by its count (a weight, a gate, a scale, beta, pos, pbase, cells, a cbase or a tail) has, in some
     /// case, no dim that is a quantity of the line or of what forms it (a count that is such a quantity spread over
-    /// two dims); one it does not check at all (exl3_linear's scales, kda_keep's `after`, exl3_moe_down's ids) is of
-    /// another size than the one it stands for, the ids the exl3 builders read two dims of have a third and
+    /// two dims); one it does not check at all (kda_keep's `after`) is of another size than the one it stands for,
+    /// the ids the exl3 builders read two dims of have a third and
     /// sparse_attn's q, whose cast copies four, a fourth; a branch has a case each way (cast and swiglu in either type,
     /// cont's own kernel and its casts, set_rows into a cache and into a view of one); a threshold (hc_mix's DEC_ROWS
     /// rows, the indexer's 16 queries, a stack of trellises) has a case at it and one next to it on its other side; a
@@ -684,9 +688,9 @@ mod lk {
                    decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
                    call: |b| unsafe {
                        let (x, trellis) = (b.t("x", F32, &[384, 1]), b.t("trellis", I16, &[32, 40, 24]));
-                       let (suh, svh, counters) = (b.t("suh", F32, &[128]), b.t("svh", F32, &[256]),
+                       let (suh, svh, counters) = (b.t("suh", F32, &[384]), b.t("svh", F32, &[640]),
                                                    b.t("counters", I32, &[12]));
-                       exl3_linear(&b.r, x, trellis, suh, svh, counters)
+                       exl3_linear(&b.r, x, Exl3Matrix::new(&b.r, trellis, suh, svh)?, counters)
                    },
                    line: "exl3_linear p=- d=F32[640,1,1,1][4,2560,2560,2560] s0=x s1=trellis s2=suh s3=svh s4=counters \
                           s5=leaf:F32[3072,1,1,1] v=- n=exl3_linear" },
@@ -694,9 +698,9 @@ mod lk {
                    decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
                    call: |b| unsafe {
                        let (x, trellis) = (b.t("x", F32, &[384, 3, 2]), b.t("trellis", I16, &[32, 40, 24]));
-                       let (suh, svh, counters) = (b.t("suh", F32, &[128]), b.t("svh", F32, &[256]),
+                       let (suh, svh, counters) = (b.t("suh", F32, &[384]), b.t("svh", F32, &[640]),
                                                    b.t("counters", I32, &[12]));
-                       exl3_linear(&b.r, x, trellis, suh, svh, counters)
+                       exl3_linear(&b.r, x, Exl3Matrix::new(&b.r, trellis, suh, svh)?, counters)
                    },
                    line: "exl3_linear p=- d=F32[640,6,1,1][4,2560,15360,15360] s0=x s1=trellis s2=suh s3=svh \
                           s4=counters s5=leaf:F32[18432,1,1,1] v=- n=exl3_linear" },
@@ -704,9 +708,9 @@ mod lk {
                    decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
                    call: |b| unsafe {
                        let (x, trellis) = (b.t("x", F32, &[384, 2, 2, 2]), b.t("trellis", I16, &[32, 40, 24]));
-                       let (suh, svh, counters) = (b.t("suh", F32, &[128]), b.t("svh", F32, &[256]),
+                       let (suh, svh, counters) = (b.t("suh", F32, &[384]), b.t("svh", F32, &[640]),
                                                    b.t("counters", I32, &[12]));
-                       exl3_linear(&b.r, x, trellis, suh, svh, counters)
+                       exl3_linear(&b.r, x, Exl3Matrix::new(&b.r, trellis, suh, svh)?, counters)
                    },
                    line: "exl3_linear p=- d=F32[640,8,1,1][4,2560,20480,20480] s0=x s1=trellis s2=suh s3=svh \
                           s4=counters s5=leaf:F32[24576,1,1,1] v=- n=exl3_linear" },
@@ -747,10 +751,10 @@ mod lk {
                    decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
                    call: |b| unsafe {
                        let (x, ids) = (b.t("x", F32, &[4096, 1, 3]), b.t("ids", I32, &[8, 3]));
-                       let (trellis, suh, svh) = (b.t("trellis", I16, &[48, 128, 256, 9]), b.t("suh", F32, &[96, 9]),
-                                                  b.t("svh", F32, &[192, 9]));
+                       let (trellis, suh, svh) = (b.t("trellis", I16, &[48, 128, 256, 9]), b.t("suh", F32, &[4096, 9]),
+                                                  b.t("svh", F32, &[2048, 9]));
                        let counters = b.t("counters", I32, &[100]);
-                       exl3_linear_ids(&b.r, x, ids, trellis, suh, svh, counters)
+                       exl3_linear_ids(&b.r, x, ids, Exl3Stack::new(&b.r, trellis, suh, svh)?, counters)
                    },
                    line: "exl3_linear_ids p=08 d=F32[2048,8,3,1][4,8192,65536,196608] s0=x s1=trellis s2=suh s3=svh \
                           s4=counters s5=leaf:F32[196608,1,1,1] s6=ids v=- n=exl3_linear_ids" },
@@ -810,7 +814,7 @@ mod lk {
                        let (x, ids) = (b.t("x", F32, &[4096, 1, 512]), b.t("ids", I32, &[8, 512]));
                        let trellis = b.t("trellis", I16, &[48, 128, 256, 288]);
                        let (suh, svh) = (b.t("suh", F32, &[4096, 288]), b.t("svh", F32, &[2048, 288]));
-                       exl3_moe_gemm(&b.r, x, ids, trellis, suh, svh, true)
+                       exl3_moe_gemm(&b.r, x, ids, Exl3Stack::new(&b.r, trellis, suh, svh)?, true)
                    },
                    line: "exl3_moe_gemm p=0800000001 d=F32[2048,8,512,1][4,8192,65536,33554432] s0=x s1=trellis s2=ids \
                           s3=leaf:I32[4738,1,1,1] s4=leaf:F16[16777216,1,1,1] s5=suh s6=svh v=- n=exl3_moe" },
@@ -849,17 +853,17 @@ mod lk {
                           s2=scale s3=base v=- n=hc_mix" },
             Case { what: "exl3_fold", run: Run::Here, lks: &[Lk::Exl3Fold], decl: NEW,
                    call: |b| unsafe {
-                       let (trellis, suh, svh) = (b.t("trellis", I16, &[48, 40, 24]), b.t("suh", F32, &[96, 4]),
-                                                  b.t("svh", F32, &[128, 5]));
-                       exl3_fold(&b.r, trellis, suh, svh)
+                       let (trellis, suh, svh) = (b.t("trellis", I16, &[48, 40, 24]), b.t("suh", F32, &[384]),
+                                                  b.t("svh", F32, &[640]));
+                       exl3_fold(&b.r, Exl3Matrix::new(&b.r, trellis, suh, svh)?)
                    },
                    line: "exl3_fold p=- d=F16[384,640,1,1][2,768,491520,491520] s0=trellis s1=suh s2=svh v=- \
                           n=exl3_fold" },
             Case { what: "exl3_fold_t", run: Run::Here, lks: &[Lk::Exl3FoldT], decl: NEW,
                    call: |b| unsafe {
-                       let (trellis, suh, svh) = (b.t("trellis", I16, &[48, 40, 24]), b.t("suh", F32, &[96, 4]),
-                                                  b.t("svh", F32, &[128, 5]));
-                       exl3_fold_t(&b.r, trellis, suh, svh)
+                       let (trellis, suh, svh) = (b.t("trellis", I16, &[48, 40, 24]), b.t("suh", F32, &[384]),
+                                                  b.t("svh", F32, &[640]));
+                       exl3_fold_t(&b.r, Exl3Matrix::new(&b.r, trellis, suh, svh)?)
                    },
                    line: "exl3_fold_t p=- d=F16[640,384,1,1][2,1280,491520,491520] s0=trellis s1=suh s2=svh v=- \
                           n=exl3_fold_t" },
@@ -1521,10 +1525,9 @@ mod lk {
                        b.label("gu.a16", b.r.src(gu, 9).expect("gu's a16"));
                        let (trellis, suh, svh) = (b.t("trellis", I16, &[32, 96, 48, 6]), b.t("suh", F32, &[768, 6]),
                                                   b.t("svh", F32, &[1536, 6]));
-                       let ids = b.t("ids.down", I32, &[4, 7]);
-                       exl3_moe_down(&b.r, g, ids, [trellis, suh, svh], 6.5)
+                       exl3_moe_down(&b.r, g, Exl3Stack::new(&b.r, trellis, suh, svh)?, 6.5)
                    },
-                   line: "exl3_moe_down p=0000d040 d=F32[1536,5,15,1][4,6144,30720,460800] s0=gu s1=ids.down \
+                   line: "exl3_moe_down p=0000d040 d=F32[1536,5,15,1][4,6144,30720,460800] s0=gu s1=ids \
                           s2=trellis s3=suh s4=svh s5=gu.meta s6=gu.a16 v=gu+0 n=exl3_moe_down" },
             Case { what: "exl3_moe_gu of a chunk of the model", run: Run::Here, lks: &[Lk::Exl3MoeGu { n_used: 8 }],
                    decl: Decl { eff: &[(8, Eff::Out), (9, Eff::Scratch)], ..NEW },
@@ -1542,10 +1545,9 @@ mod lk {
                        b.label("gu.a16", g.a16());
                        let trellis = b.t("trellis", I16, &[32, 256, 128, 288]);
                        let (suh, svh) = (b.t("suh", F32, &[2048, 288]), b.t("svh", F32, &[4096, 288]));
-                       let ids = b.t("ids.down", I32, &[8, 2048]);
-                       exl3_moe_down(&b.r, g, ids, [trellis, suh, svh], 6.5)
+                       exl3_moe_down(&b.r, g, Exl3Stack::new(&b.r, trellis, suh, svh)?, 6.5)
                    },
-                   line: "exl3_moe_down p=0000d040 d=F32[4096,8,2048,1][4,16384,131072,268435456] s0=gu s1=ids.down \
+                   line: "exl3_moe_down p=0000d040 d=F32[4096,8,2048,1][4,16384,131072,268435456] s0=gu s1=ids \
                           s2=trellis s3=suh s4=svh s5=gu.meta s6=gu.a16 v=gu+0 n=exl3_moe_down" },
             Case { what: "sparse_attn", run: Run::Here, lks: &[Lk::SparseAttn { scale: 0.04, layer: 2 }], decl: NEW,
                    call: |b| unsafe {
@@ -1727,24 +1729,25 @@ mod lk {
     }
 
     /// exl3_linear of `rows` rows through a [16K, n tiles, k tiles] trellis: more counters than the 303 groups of the
-    /// cases' widest need, and scales it does not check of other sizes than they stand for
+    /// cases' widest need
     unsafe fn linear(b: &mut Tensors, rows: i64, trellis: [i64; 3]) -> Result<Tn, String> {
-        let (x, trellis) = (b.t("x", F32, &[16 * trellis[2], rows]), b.t("trellis", I16, &trellis));
-        let (suh, svh, counters) = (b.t("suh", F32, &[128]), b.t("svh", F32, &[256]), b.t("counters", I32, &[350]));
-        exl3_linear(&b.r, x, trellis, suh, svh, counters)
+        let (ins, outs) = (16 * trellis[2], 16 * trellis[1]);
+        let (x, trellis) = (b.t("x", F32, &[ins, rows]), b.t("trellis", I16, &trellis));
+        let (suh, svh, counters) = (b.t("suh", F32, &[ins]), b.t("svh", F32, &[outs]), b.t("counters", I32, &[350]));
+        exl3_linear(&b.r, x, Exl3Matrix::new(&b.r, trellis, suh, svh)?, counters)
     }
 
     /// exl3_linear_ids over 6 experts' stacks of 512 inputs and 640 outputs (32 k tiles, 40 n tiles, K 5), 5 used of 3
     /// tokens, x of `per_token` rows a token (1 or the 5 used); ids padded by a dim the builder does not read, so that
-    /// its count is not the slots', the 30 counters the 15 slots' 2 groups need, and scales it does not check of other
-    /// sizes than they stand for. The part's size sees the k tiles as splits, 4 where the slots would make 1, and the
-    /// n tiles as groups of 32, 2 where 16K, the counters and the ids' count would make 3, 1 and 4
+    /// its count is not the slots', and the 30 counters the 15 slots' 2 groups need. The part's size sees the k tiles
+    /// as splits, 4 where the slots would make 1, and the n tiles as groups of 32, 2 where 16K, the counters and the
+    /// ids' count would make 3, 1 and 4
     unsafe fn linear_ids(b: &mut Tensors, per_token: i64) -> Result<Tn, String> {
         let (x, ids) = (b.t("x", F32, &[512, per_token, 3]), b.t("ids", I32, &[5, 3, 7]));
-        let (trellis, suh, svh) = (b.t("trellis", I16, &[80, 40, 32, 6]), b.t("suh", F32, &[96, 6]),
-                                   b.t("svh", F32, &[192, 6]));
+        let (trellis, suh, svh) = (b.t("trellis", I16, &[80, 40, 32, 6]), b.t("suh", F32, &[512, 6]),
+                                   b.t("svh", F32, &[640, 6]));
         let counters = b.t("counters", I32, &[30]);
-        exl3_linear_ids(&b.r, x, ids, trellis, suh, svh, counters)
+        exl3_linear_ids(&b.r, x, ids, Exl3Stack::new(&b.r, trellis, suh, svh)?, counters)
     }
 
     /// exl3_rot over x of 256 columns in three dims more, `pre` and `post` given or not, f16 out or not
@@ -1762,7 +1765,7 @@ mod lk {
         let (x, ids) = (b.t("x", F32, &[192, per_token, 3]), b.t("ids", I32, &[5, 3, 4]));
         let (trellis, suh, svh) = (b.t("trellis", I16, &[k16, nts, 12, 7]), b.t("suh", F32, &[192, 7]),
                                    b.t("svh", F32, &[16 * nts, 7]));
-        exl3_moe_gemm(&b.r, x, ids, trellis, suh, svh, v2)
+        exl3_moe_gemm(&b.r, x, ids, Exl3Stack::new(&b.r, trellis, suh, svh)?, v2)
     }
 
     /// hc_mix over `nt` tokens of 4 streams of `d`, its params 1e-6, 2e-5 and 20 iterations; base's 24 over two dims
@@ -1812,13 +1815,30 @@ mod lk {
         dense_gemm_rb(&b.r, w, x, nn, f32acc)
     }
 
+    /// The tensors of a trellis [16K, nts, kts, experts]: itself, `w`, and its two scales
+    fn weights(b: &mut Tensors, w: &str, ne: [i64; 4]) -> [Tn; 3] {
+        let [_, nts, kts, experts] = ne;
+        [b.t(w, I16, &ne), b.t(&format!("{w}.suh"), F32, &[16 * kts, experts]),
+         b.t(&format!("{w}.svh"), F32, &[16 * nts, experts])]
+    }
+
+    /// `weights`' stack
+    fn stack(b: &mut Tensors, w: &str, ne: [i64; 4]) -> Result<Exl3Stack, String> {
+        let [trellis, suh, svh] = weights(b, w, ne);
+        Exl3Stack::new(&b.r, trellis, suh, svh)
+    }
+
+    /// `weights`' matrix, `ne[3]` 1
+    fn matrix(b: &mut Tensors, w: &str, ne: [i64; 4]) -> Result<Exl3Matrix, String> {
+        let [trellis, suh, svh] = weights(b, w, ne);
+        Exl3Matrix::new(&b.r, trellis, suh, svh)
+    }
+
     /// exl3_moe_gu over 6 experts' gate and up stacks of 192 inputs and 768 outputs (12 k tiles, 48 n tiles, K 2), 5
     /// used of 15 tokens: 75 slots, more than one tile's 64; ids padded as `linear_ids`'
     unsafe fn gu(b: &mut Tensors) -> Result<Gu, String> {
         let (x, ids) = (b.t("x", F32, &[192, 1, 15]), b.t("ids", I32, &[5, 15, 4]));
-        let mut stack = |w: &str| [b.t(w, I16, &[32, 48, 12, 6]), b.t(&format!("{w}.suh"), F32, &[192, 6]),
-                                   b.t(&format!("{w}.svh"), F32, &[768, 6])];
-        let (gate, up) = (stack("gate"), stack("up"));
+        let (gate, up) = (stack(b, "gate", [32, 48, 12, 6])?, stack(b, "up", [32, 48, 12, 6])?);
         exl3_moe_gu(&b.r, x, ids, gate, up)
     }
 
@@ -1826,9 +1846,7 @@ mod lk {
     /// 128 n tiles, K 2), 8 used of a chunk's 2,048 tokens: 16,384 slots, a whole number of tiles of 64
     unsafe fn gu_model(b: &mut Tensors) -> Result<Gu, String> {
         let (x, ids) = (b.t("x", F32, &[4096, 1, 2048]), b.t("ids", I32, &[8, 2048]));
-        let mut stack = |w: &str| [b.t(w, I16, &[32, 128, 256, 288]), b.t(&format!("{w}.suh"), F32, &[4096, 288]),
-                                   b.t(&format!("{w}.svh"), F32, &[2048, 288])];
-        let (gate, up) = (stack("gate"), stack("up"));
+        let (gate, up) = (stack(b, "gate", [32, 128, 256, 288])?, stack(b, "up", [32, 128, 256, 288])?);
         exl3_moe_gu(&b.r, x, ids, gate, up)
     }
 
@@ -2090,79 +2108,223 @@ mod lk {
         assert_eq!(made, ["exl3_moe_gu"], "the functions that make a Gu");
     }
 
-    /// exl3_moe_down takes a down stack of its Gu's experts alone: over the table's Gu of 6 experts, a stack of 6
-    /// builds and one of 5 or of 7, every other dim the one the Gu wants, is refused
+    /// exl3_moe_down takes a down stack of its Gu's experts and sizes alone: over the table's Gu of 6 experts and 2 ×
+    /// 768 outputs, the stack of 6 that takes 768 and gives 1,536 builds, and one with a dim of the three otherwise is
+    /// refused
     #[test]
-    fn down_refuses_other_experts() {
-        let refused = "moe::exl3_moe_down: gu from exl3_moe_gu, 2·inter = d_model, a contiguous stack of its 6 \
-                       experts: I16 trellis, F32 scales";
-        for experts in [6, 5, 7] {
+    fn down_refuses_other_stacks() {
+        for (nts, kts, experts) in [(96, 48, 6), (96, 48, 5), (96, 48, 7), (96, 32, 6), (96, 64, 6), (64, 48, 6),
+                                    (48, 96, 6), (128, 64, 6)] {
             let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
-            let made = unsafe {
-                gu(&mut b).and_then(|g| {
-                    let trellis = b.t("trellis", I16, &[32, 96, 48, experts]);
-                    let (suh, svh) = (b.t("suh", F32, &[768, experts]), b.t("svh", F32, &[1536, experts]));
-                    let ids = b.t("ids.down", I32, &[4, 7]);
-                    exl3_moe_down(&b.r, g, ids, [trellis, suh, svh], 6.5)
-                })
+            let gu = unsafe { gu(&mut b) }.expect("the table's Gu");
+            let down = stack(&mut b, "down", [32, nts, kts, experts]).expect("a stack");
+            let made = unsafe { exl3_moe_down(&b.r, gu, down, 6.5) }.map(|_| ());
+            let want = match (nts, kts, experts) {
+                (96, 48, 6) => Ok(()),
+                _ => Err(format!("moe::exl3_moe_down: 2·inter = d_model, a stack of gu's 6 experts; {kts} x {nts} \
+                                  tiles, {experts} experts")),
             };
-            let want = if experts == 6 { Ok(()) } else { Err(refused.to_string()) };
-            assert_eq!(made.map(|_| ()), want, "a down stack of {experts} experts over a Gu of 6");
+            assert_eq!(made, want, "{kts} x {nts} tiles, {experts} experts");
         }
     }
 
-    /// No builder that takes a trellis takes one whose tiles are not 16K words: 2.5 and 3.5 bits (40 and 56 words) and
-    /// the counts that packs have for other tensors are refused by name, and exl3_moe_ffn_fits says no to one in any of
-    /// the three stacks
+    /// exl3_moe_gu takes gate and up of one size alone, as one launch reads both by gate's: over 6 experts' gate of 192
+    /// inputs, 768 outputs and K 2, the same up builds, and one with K 3, or with a dim otherwise, is refused
+    #[test]
+    fn gu_refuses_an_up_unlike_its_gate() {
+        for up in [[32, 48, 12, 6], [48, 48, 12, 6], [32, 32, 12, 6], [32, 48, 16, 6], [32, 48, 12, 5], [32, 48, 12, 7]] {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let (x, ids) = (b.t("x", F32, &[192, 1, 15]), b.t("ids", I32, &[5, 15]));
+            let [gate, up_stack] = [("gate", [32, 48, 12, 6]), ("up", up)].map(|(w, ne)| stack(&mut b, w, ne).expect(w));
+            let made = unsafe { exl3_moe_gu(&b.r, x, ids, gate, up_stack) }.map(|_| ());
+            let want = if up == [32, 48, 12, 6] { Ok(()) } else {
+                Err("moe::exl3_moe_gu: x F32 [in, 1, nt], ids I32 [n_used, nt], gate and up stacks alike, contiguous; 75 \
+                     slots".to_string())
+            };
+            assert_eq!(made, want, "up of {up:?}");
+        }
+    }
+
+    /// The checked weights are three tensors that belong together: with one of them of another type, a size less or
+    /// more in a dim, one of another count of experts, or one not contiguous, there is none; and a matrix is one, a
+    /// stack any number of them
+    #[test]
+    fn checked_weights_refuse_what_is_not_theirs() {
+        let of = |stack: bool, trellis: (Ty, [i64; 4]), suh: (Ty, [i64; 2]), svh: (Ty, [i64; 2]), far: Option<usize>| {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let [mut t, mut u, mut v] = [b.t("t", trellis.0, &trellis.1), b.t("u", suh.0, &suh.1), b.t("v", svh.0, &svh.1)];
+            // one of the three as a view whose dims from 1 on are further apart than they are long
+            if let Some(w) = far.and_then(|k| [&mut t, &mut u, &mut v].into_iter().nth(k)) {
+                let d = b.r.d(*w);
+                let of = b.t("far", d.ty, &[2 * d.ne[0], d.ne[1], d.ne[2], d.ne[3]]);
+                *w = b.strided("its view", of, d.ne, [2 * d.nb[1], 2 * d.nb[2], 2 * d.nb[3]]);
+            }
+            let made = if stack {
+                Exl3Stack::new(&b.r, t, u, v).map(|w| (w.dims(), w.experts()))
+            } else {
+                Exl3Matrix::new(&b.r, t, u, v).map(|w| (w.dims(), 1))
+            };
+            made.map_err(|e| e.split(':').take(3).collect::<Vec<_>>().join(":"))
+        };
+        for (stack, n) in [(false, 1), (true, 1), (true, 6)] {
+            let who = if stack { "weights::Exl3Stack" } else { "weights::Exl3Matrix" };
+            let (t, u, v) = ((I16, [48, 40, 24, n]), (F32, [384, n]), (F32, [640, n]));
+            assert_eq!(of(stack, t, u, v, None), Ok((Exl3Dims { k: 3, kts: 24, nts: 40 }, n)), "{who} of {n}");
+            for far in (0..3).filter(|&k| k == 0 || n > 1) {
+                assert_eq!(of(stack, t, u, v, Some(far)).err().as_deref(), Some(who), "{who} of {n}, {far} not contiguous");
+            }
+            for ty in [F16, I32] {
+                for (t, u, v) in [((ty, t.1), u, v), (t, (ty, u.1), v), (t, u, (ty, v.1))] {
+                    assert_eq!(of(stack, t, u, v, None).err().as_deref(), Some(who), "{who}: {t:?} {u:?} {v:?}");
+                }
+            }
+            for by in [-1, 1] {
+                let mut other = vec![];
+                for k in 1..4 { let mut t = t; t.1[k] += by; other.push((t, u, v)); }
+                for k in 0..2 { let mut u = u; u.1[k] += by; other.push((t, u, v)); }
+                for k in 0..2 { let mut v = v; v.1[k] += by; other.push((t, u, v)); }
+                for (t, u, v) in other {
+                    assert_eq!(of(stack, t, u, v, None).err().as_deref(), Some(who), "{who}: {t:?} {u:?} {v:?}");
+                }
+            }
+            // empty in a dim, with the scales that go with it
+            for (t, u, v) in [([0, 40, 24, n], [384, n], [640, n]), ([48, 0, 24, n], [384, n], [0, n]),
+                              ([48, 40, 0, n], [0, n], [640, n]), ([48, 40, 24, 0], [384, 0], [640, 0])] {
+                let made = of(stack, (I16, t), (F32, u), (F32, v), None);
+                assert_eq!(made.err().as_deref(), Some(who), "{who}: {t:?}");
+            }
+            // more of the scales in a dim past the experts'
+            for more in [[1, 2], [2, 1]] {
+                let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+                let [t, u, v] = weights(&mut b, "w", t.1);
+                let (u2, v2) = (b.t("suh of more", F32, &[384, n, more[0], more[1]]),
+                                b.t("svh of more", F32, &[640, n, more[0], more[1]]));
+                for (u, v) in [(u2, v), (u, v2)] {
+                    let refused = if stack { Exl3Stack::new(&b.r, t, u, v).is_err() } else {
+                        Exl3Matrix::new(&b.r, t, u, v).is_err()
+                    };
+                    assert!(refused, "{who} of {n}: scales of {more:?} more");
+                }
+            }
+            // the scales of each other
+            assert_eq!(of(stack, t, v, u, None).err().as_deref(), Some(who), "{who}: suh for svh");
+        }
+        let (t, u, v) = ((I16, [48, 40, 24, 6]), (F32, [384, 6]), (F32, [640, 6]));
+        assert!(of(false, t, u, v, None).is_err(), "a matrix of 6 experts");
+    }
+
+    /// Checked weights and a Gu are of the recording they were made in: no builder takes one in another recording, or
+    /// in the same Rec cleared, where the same places hold other tensors -- here the good trellis, and scales of other
+    /// types and sizes. The text is the same whichever recordings they are
+    #[test]
+    fn no_builder_takes_what_another_recording_checked() {
+        type Call = unsafe fn(&Rec, [Tn; 3], Exl3Matrix, Exl3Stack) -> Result<Tn, String>;
+        let calls: [(&str, Call); 6] = [
+            ("exl3::exl3_linear", |r, [x, _, c], w, _| unsafe { exl3_linear(r, x, w, c) }),
+            ("exl3::exl3_linear_ids", |r, [x, ids, c], _, w| unsafe { exl3_linear_ids(r, x, ids, w, c) }),
+            ("exl3::exl3_fold", |r, _, w, _| unsafe { exl3_fold(r, w) }),
+            ("exl3::exl3_fold_t", |r, _, w, _| unsafe { exl3_fold_t(r, w) }),
+            ("moe::exl3_moe_gemm", |r, [x, ids, _], _, w| unsafe { exl3_moe_gemm(r, x, ids, w, true) }),
+            ("moe::exl3_moe_gu", |r, [x, ids, _], _, w| unsafe { exl3_moe_gu(r, x, ids, w, w).map(|g| g.gu()) }),
+        ];
+        // x, ids and counters that fit both kinds, then a matrix's tensors and a stack's, `good` or scales that are not
+        let record = |r: &Rec, good: bool| {
+            let t = |ty, ne: &[i64]| r.input(ty, ne).expect("an input");
+            let given = [t(F32, &[256, 1, 1]), t(I32, &[1, 1]), t(I32, &[8])];
+            let scale = |ne: &[i64]| if good { t(F32, ne) } else { t(I32, &[5]) };
+            let m = [t(I16, &[32, 16, 16]), scale(&[256]), scale(&[256])];
+            (given, m, [t(I16, &[32, 16, 16, 6]), scale(&[256, 6]), scale(&[256, 6])])
+        };
+        let checked = |r: &Rec| {
+            let (given, m, s) = record(r, true);
+            (given, Exl3Matrix::new(r, m[0], m[1], m[2]).expect("a matrix"),
+             Exl3Stack::new(r, s[0], s[1], s[2]).expect("a stack"))
+        };
+        let gu_of = |r: &Rec| {
+            let (x, ids) = (r.input(F32, &[256, 1, 1]).expect("x"), r.input(I32, &[1, 1]).expect("ids"));
+            let (_, _, w) = checked(r);
+            let down = [r.input(I16, &[32, 32, 16, 6]), r.input(F32, &[256, 6]), r.input(F32, &[512, 6])]
+                .map(|t| t.expect("down's"));
+            let down = Exl3Stack::new(r, down[0], down[1], down[2]).expect("down");
+            (unsafe { exl3_moe_gu(r, x, ids, w, w) }.expect("a Gu"), down)
+        };
+        let refused = |what: &str| format!("{what}: weights or a Gu of another recording, or of this Rec before it was \
+                                            cleared");
+        for (what, call) in calls {
+            let (a, b) = (Rec::new(), Rec::new());
+            let (given, m, s) = checked(&a);
+            assert_eq!(unsafe { call(&a, given, m, s) }.map(|_| ()), Ok(()), "{what} in its own recording");
+            assert_eq!(record(&b, false).0, given, "the same places");
+            assert_eq!(unsafe { call(&b, given, m, s) }.map(|_| ()), Err(refused(what)), "{what} in another Rec");
+            a.clear();
+            record(&a, false);
+            assert_eq!(unsafe { call(&a, given, m, s) }.map(|_| ()), Err(refused(what)), "{what} after a clear");
+        }
+        let what = "moe::exl3_moe_down";
+        let (a, b) = (Rec::new(), Rec::new());
+        let (gu, down) = gu_of(&a);
+        assert_eq!(unsafe { exl3_moe_down(&a, gu, down, 6.5) }.map(|_| ()), Ok(()), "{what} in its own recording");
+        // a Gu of another recording with weights of this one, then the other way about
+        let ((gu_a, down_a), (gu_b, down_b)) = (gu_of(&a), gu_of(&b));
+        assert_eq!(unsafe { exl3_moe_down(&b, gu_a, down_b, 6.5) }.map(|_| ()), Err(refused(what)), "a Gu");
+        assert_eq!(unsafe { exl3_moe_down(&b, gu_b, down_a, 6.5) }.map(|_| ()), Err(refused(what)), "a down stack");
+        let (gu, _) = gu_of(&a);
+        a.clear();
+        let (_, down) = gu_of(&a);
+        assert_eq!(unsafe { exl3_moe_down(&a, gu, down, 6.5) }.map(|_| ()), Err(refused(what)), "a Gu after a clear");
+    }
+
+    /// exl3_linear and exl3_linear_ids count in I32: counters of their size in another type are refused
+    #[test]
+    fn the_counters_are_i32() {
+        for (ty, builds) in [(I32, true), (F32, false), (I16, false)] {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let (one, six) = (matrix(&mut b, "one", [32, 40, 24, 1]).expect("one"), stack(&mut b, "six", [32, 40, 24, 6]));
+            let (x, ids, counters) = (b.t("x", F32, &[384, 1, 3]), b.t("ids", I32, &[5, 3]), b.t("counters", ty, &[30]));
+            let linear = unsafe { exl3_linear(&b.r, x, one, counters) };
+            let linear_ids = unsafe { exl3_linear_ids(&b.r, x, ids, six.expect("six"), counters) };
+            assert_eq!((linear.is_ok(), linear_ids.is_ok()), (builds, builds), "{ty:?}: {linear:?}, {linear_ids:?}");
+        }
+    }
+
+    /// Checking weights allocates nothing, a prefill chunk's hundreds of them, nor does the clear that ends a
+    /// recording, once warm, whose number it renews
+    #[test]
+    fn checked_weights_and_a_clear_allocate_nothing() {
+        let r = Rec::new();
+        let record = || {
+            let t = |ty, ne: &[i64]| r.input(ty, ne).expect("an input");
+            (t(I16, &[32, 96, 48, 6]), t(F32, &[768, 6]), t(F32, &[1536, 6]), t(I16, &[32, 96, 48]), t(F32, &[768]),
+             t(F32, &[1536]))
+        };
+        record();
+        engine_thread();
+        let before = tally();
+        for _ in 0..100 {
+            r.clear();
+            let (t, u, v, mt, mu, mv) = record();
+            assert!(Exl3Stack::new(&r, t, u, v).is_ok() && Exl3Matrix::new(&r, mt, mu, mv).is_ok());
+        }
+        let made = tally() - before;
+        let boxed = black_box(Box::new(1u64));
+        assert_eq!((made, tally() - before), (0, 1), "{boxed}: the counter counts, and 100 recordings add none");
+    }
+
+    /// No trellis whose tiles are not 16K words is decoded, and none makes checked weights, which are how the other
+    /// builders take one: 2.5 and 3.5 bits (40 and 56 words) and the counts that packs have for other tensors are
+    /// refused by name, and exl3_moe_ffn_fits says no to one in any of the three stacks
     #[test]
     fn no_builder_takes_a_half_rate() {
-        type Call = unsafe fn(&mut Tensors, i64) -> Result<Tn, String>;
-        /// A stack of 6 experts (none: one trellis), `words` a tile, of `[16·kts]` inputs and `[16·nts]` outputs
-        fn stack(b: &mut Tensors, w: &str, words: i64, nts: i64, kts: i64, n: Option<i64>) -> [Tn; 3] {
-            let ne = |ne: &[i64]| ne.iter().copied().chain(n).collect::<Vec<_>>();
-            [b.t(w, I16, &ne(&[words, nts, kts])), b.t(&format!("{w}.suh"), F32, &ne(&[16 * kts])),
-             b.t(&format!("{w}.svh"), F32, &ne(&[16 * nts]))]
-        }
-        let calls: [(&str, Call); 8] = [
+        type Make = fn(&mut Tensors, i64) -> Result<(), String>;
+        let makes: [(&str, Make); 3] = [
             ("exl3::exl3_dequant", |b, words| unsafe {
-                let [t, ..] = stack(b, "w", words, 40, 24, None);
-                exl3_dequant(&b.r, t)
+                let [trellis, ..] = weights(b, "w", [words, 40, 24, 1]);
+                exl3_dequant(&b.r, trellis).map(|_| ())
             }),
-            ("exl3::exl3_linear", |b, words| unsafe {
-                let ([t, u, v], x) = (stack(b, "w", words, 40, 24, None), b.t("x", F32, &[384]));
-                let counters = b.t("counters", I32, &[12]);
-                exl3_linear(&b.r, x, t, u, v, counters)
-            }),
-            ("exl3::exl3_linear_ids", |b, words| unsafe {
-                let ([t, u, v], x) = (stack(b, "w", words, 40, 24, Some(6)), b.t("x", F32, &[384, 1, 3]));
-                let (ids, counters) = (b.t("ids", I32, &[5, 3]), b.t("counters", I32, &[30]));
-                exl3_linear_ids(&b.r, x, ids, t, u, v, counters)
-            }),
-            ("exl3::exl3_fold", |b, words| unsafe {
-                let [t, u, v] = stack(b, "w", words, 40, 24, None);
-                exl3_fold(&b.r, t, u, v)
-            }),
-            ("exl3::exl3_fold_t", |b, words| unsafe {
-                let [t, u, v] = stack(b, "w", words, 40, 24, None);
-                exl3_fold_t(&b.r, t, u, v)
-            }),
-            ("moe::exl3_moe_gemm", |b, words| unsafe {
-                let ([t, u, v], x) = (stack(b, "w", words, 40, 24, Some(6)), b.t("x", F32, &[384, 1, 3]));
-                let ids = b.t("ids", I32, &[5, 3]);
-                exl3_moe_gemm(&b.r, x, ids, t, u, v, true)
-            }),
-            ("moe::exl3_moe_gu", |b, words| unsafe {
-                let (x, ids) = (b.t("x", F32, &[192, 1, 15]), b.t("ids", I32, &[5, 15]));
-                let (gate, up) = (stack(b, "g", words, 48, 12, Some(6)), stack(b, "u", words, 48, 12, Some(6)));
-                exl3_moe_gu(&b.r, x, ids, gate, up).map(|g| g.gu())
-            }),
-            ("moe::exl3_moe_down", |b, words| unsafe {
-                let (g, down) = (gu(b)?, stack(b, "d", words, 96, 48, Some(6)));
-                let ids = b.t("ids.down", I32, &[5, 15]);
-                exl3_moe_down(&b.r, g, ids, down, 6.5)
-            }),
+            ("weights::Exl3Matrix", |b, words| matrix(b, "w", [words, 40, 24, 1]).map(|_| ())),
+            ("weights::Exl3Stack", |b, words| stack(b, "w", [words, 40, 24, 6]).map(|_| ())),
         ];
-        for (what, call) in calls {
+        for (what, make) in makes {
             for words in [32, 48, 8, 40, 41, 56, 65, 776] {
                 let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
                 let want = match words % 16 {
@@ -2170,7 +2332,7 @@ mod lk {
                     _ => Err(format!("{what}: a trellis of {words} words a tile, not a multiple of 16: the kernels \
                                       take whole bit rates")),
                 };
-                assert_eq!(unsafe { call(&mut b, words) }.map(|_| ()), want, "{what}, {words} words a tile");
+                assert_eq!(make(&mut b, words), want, "{what}, {words} words a tile");
             }
         }
         let fits = |[gate, up, down]: [i64; 3]| {
@@ -2185,47 +2347,19 @@ mod lk {
         }
     }
 
-    /// The fp16 rows exl3_moe_gu makes hold what each half writes in them, a row a slot: the gather's, as wide as gate's
-    /// inputs, and exl3_moe_down's activation's, as wide as down's, which are gate's outputs. Either is the wider one
+    /// The fp16 rows exl3_moe_gu makes hold what each half writes in them, a row a slot: the gather's, as wide as
+    /// gate's inputs, and exl3_moe_down's activation's, as wide as down's, which are gate's outputs. Either is the
+    /// wider one
     #[test]
     fn gu_makes_rows_for_both_halves() {
         for (nts, kts) in [(48, 12), (16, 48), (32, 32)] {
             let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
             let (x, ids) = (b.t("x", F32, &[16 * kts, 1, 15]), b.t("ids", I32, &[5, 15]));
-            let mut stack = |w: &str, nts: i64, kts: i64| {
-                [b.t(w, I16, &[32, nts, kts, 6]), b.t(&format!("{w}.suh"), F32, &[16 * kts, 6]),
-                 b.t(&format!("{w}.svh"), F32, &[16 * nts, 6])]
-            };
-            let (gate, up, down) = (stack("gate", nts, kts), stack("up", nts, kts), stack("down", 2 * nts, nts));
+            let [gate, up, down] = [("gate", nts, kts), ("up", nts, kts), ("down", 2 * nts, nts)]
+                .map(|(w, nts, kts)| stack(&mut b, w, [32, nts, kts, 6]).expect(w));
             let gu = unsafe { exl3_moe_gu(&b.r, x, ids, gate, up) }.expect("gate and up");
             assert_eq!(b.r.d(gu.a16()).nelements(), 75 * 16 * nts.max(kts), "{kts} by {nts} tiles");
-            unsafe { exl3_moe_down(&b.r, gu, ids, down, 6.5) }.expect("down");
-        }
-    }
-
-    /// exl3_moe_down takes the scales of its stack alone: over the table's Gu of 6 experts and a trellis of 6, F32
-    /// scales of 6 experts build, and a scale of another type, of one expert less or more, or one element shorter in
-    /// dim 0, is refused, suh and svh each
-    #[test]
-    fn down_refuses_other_scales() {
-        let (suh, svh) = ((F32, [768, 6]), (F32, [1536, 6]));
-        let mut cases = vec![(suh, svh, true)];
-        for (ty, less, experts) in [(F16, 0, 6), (I32, 0, 6), (F32, 0, 5), (F32, 0, 7), (F32, 1, 6)] {
-            cases.push(((ty, [768 - less, experts]), svh, false));
-            cases.push((suh, (ty, [1536 - less, experts]), false));
-        }
-        for (suh, svh, builds) in cases {
-            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
-            let made = unsafe {
-                gu(&mut b).and_then(|g| {
-                    let down = [b.t("trellis", I16, &[32, 96, 48, 6]), b.t("suh", suh.0, &suh.1),
-                                b.t("svh", svh.0, &svh.1)];
-                    let ids = b.t("ids.down", I32, &[4, 7]);
-                    exl3_moe_down(&b.r, g, ids, down, 6.5)
-                })
-            };
-            let ok = match &made { Ok(_) => builds, Err(e) => !builds && e.starts_with("moe::exl3_moe_down:") };
-            assert!(ok, "suh {suh:?}, svh {svh:?}: {made:?}");
+            unsafe { exl3_moe_down(&b.r, gu, down, 6.5) }.expect("down");
         }
     }
 

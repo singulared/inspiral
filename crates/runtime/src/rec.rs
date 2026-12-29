@@ -318,6 +318,21 @@ impl Id {
     pub fn index(self) -> usize { self.0 as usize }
 }
 
+/// Which recording a value was checked in (`ops::weights`, `ops::moe::Gu`): another one for each Rec and after each
+/// `Rec::clear`, as an Id is a place alone and names another node in another recording. It can only be compared: it has
+/// no `Debug` and gives no number, which depends on the recordings the process made before, so no text, dump or digest
+/// can hold it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Recording(u64);
+
+impl Default for Recording {
+    /// One of its own, never made before. No allocation.
+    fn default() -> Recording {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Recording(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// A builder's tensor: a node of its Rec.
 pub type Tn = Id;
 
@@ -756,6 +771,8 @@ pub struct Rec {
 
 #[derive(Default)]
 struct Inner {
+    /// which recording this is, another one after `clear`
+    recording: Recording,
     nodes: Vec<Node>,
     /// the externals' and the imports' nodes, by key: one node per persistent tensor and per producer's root
     exts: HashMap<ExtKey, Id>,
@@ -850,6 +867,7 @@ impl Rec {
     /// make no host block of 64 KiB or more per chunk, and no allocation at all once warm.
     pub fn clear(&self) {
         let g = &mut *self.inner.borrow_mut();
+        g.recording = Recording::default();
         g.nodes.clear();
         g.exts.clear();
         g.externals.clear();
@@ -859,6 +877,9 @@ impl Rec {
         }
         g.f16.clear();
     }
+
+    /// The recording in progress.
+    pub(crate) fn recording(&self) -> Recording { self.inner.borrow().recording }
 
     fn push(&self, node: Node) -> Id {
         let nodes = &mut self.inner.borrow_mut().nodes;
