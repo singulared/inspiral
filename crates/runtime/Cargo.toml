@@ -1,0 +1,20 @@
+[package]
+name = "inspiral-runtime"
+version = "0.0.0"
+edition = "2021"
+description = "inspiral's runtime: the HIP runtime and its kernels, the recorder, the plans and their executor"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+inspiral-kernel-abi = { path = "../../kernels-rs/abi" }
+tracing = "0.1.44"
+
+[build-dependencies]
+# the kernels' launch bounds (build.rs adds them to the kernel IR) and the kernel list it holds the code object to
+inspiral-kernel-abi = { path = "../../kernels-rs/abi" }
+
+[features]
+# for the tests of a crate that uses this one (as its dev-dependency): the seams a Backend with no stream runs on, and
+# the goldens' readers
+test-support = []

@@ -123,3 +123,40 @@ jobs:
           fi
       - name: Show the code object's hash
         run: sha256sum target/amdgcn-amd-amdhsa/release/inspiral_kernels.elf | tee -a "$GITHUB_STEP_SUMMARY"
+
+  runtime:
+    # The runtime embeds the GPU kernels, so it is outside the workspace. Its tests need no GPU.
+    name: Runtime (without a GPU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      HIP_VISIBLE_DEVICES: "-1"
+      ROCM_PACKAGES: https://repo.radeon.com/rocm/apt/7.2.4/pool/main/h
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust, and the nightly that the kernels pin
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup default "$RUST_VERSION"
+          rustc --version
+          cd kernels-rs/gpu && rustup toolchain install --no-self-update
+      - name: Get the headers of HIP and hipBLASLt
+        # Only the headers, unpacked: installing the packages would bring all of ROCm.
+        run: |
+          mkdir "$RUNNER_TEMP/rocm" && cd "$RUNNER_TEMP/rocm"
+          while read -r sum file; do
+            curl -fsS --retry 3 -o "$file" "$ROCM_PACKAGES/${file%%_*}/$file"
+            echo "$sum  $file" | sha256sum --check
+            dpkg -x "$file" .
+          done <<'PACKAGES'
+          1fd68b7e90c17d201563f9cd4eae536bd2cf089fad026181770be2750d552376 hip-dev_7.2.53211.70204-93~24.04_amd64.deb
+          35c5c313e70a71240f207d253a682616dd0c8a6fe5413f1330f309ca755b6e35 hipblas-common-dev_1.4.0.70204-93~24.04_amd64.deb
+          5c776866a56528e633b6d80611f0a34c3732bb821a1144dab5184fdaa895422a hipblaslt-dev_1.2.2.70204-93~24.04_amd64.deb
+          PACKAGES
+          echo "INSPIRAL_ROCM_INCLUDE=$PWD/opt/rocm-7.2.4/include" >> "$GITHUB_ENV"
+      - run: cargo test --manifest-path crates/runtime/Cargo.toml --locked
+      - run: cargo doc --manifest-path crates/runtime/Cargo.toml --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings

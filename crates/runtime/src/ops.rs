@@ -1,0 +1,2266 @@
+//! The launches behind inspiral's graph nodes, without ggml. A launch takes a sink, the node's output, its sources
+//! (`T::NONE` where absent) and the node's params where its plan is finished, and hands the sink what kernels.rs's
+//! launcher makes of them (`lower_into`), or the numbers and operands of one product for a BLAS library (`lower_blas`):
+//! the tensors' addresses are placeholders there, which it may offset within their tensor and pass on, and never reads,
+//! compares or tests. A node's note (the per-layer counts) goes on its first launch (`lower_noted`). The contract is
+//! below, before the builders (ops/); the shape checks are the builders'.
+
+use std::ffi::c_void;
+
+use super::funnel::{lower_blas, lower_into, lower_noted, Gemm, NoteOp, Sink};
+use super::kernels;
+use super::tensor::{Ty, T};
+use super::{lk::Eff, rec::Tn, rocblas};
+
+/// A launch: `(sink, output, sources, params)`, called where the plan is finished.
+pub type Lower = fn(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String>;
+
+/// Param word `i`, little-endian.
+fn word(p: &[u8], i: usize) -> u32 { u32::from_le_bytes([p[4 * i], p[4 * i + 1], p[4 * i + 2], p[4 * i + 3]]) }
+
+fn real(p: &[u8], i: usize) -> f32 { f32::from_bits(word(p, i)) }
+
+/// `word` and `real` for lk.rs's tests, which read every Lk's params back the way the launches read them, and the
+/// launches of this file as its source spells them.
+#[cfg(test)]
+pub(super) mod readers {
+    pub(crate) fn word(p: &[u8], i: usize) -> u32 { super::word(p, i) }
+
+    pub(crate) fn real(p: &[u8], i: usize) -> f32 { super::real(p, i) }
+
+    /// Each launch of this file in its order, by its fn's name: a `pub fn` that takes a sink
+    pub(crate) fn launches() -> Vec<&'static str> {
+        include_str!("ops.rs").lines().filter_map(|l| {
+            let (name, args) = l.strip_prefix("pub fn ")?.split_once('(')?;
+            args.starts_with("sink: Sink, d: &T, s: &[T], ").then_some(name)
+        }).collect()
+    }
+}
+
+/// Rows of `ne[0]` floats at one stride (`nb[1]`) through all of t's rows; the stride in floats.
+fn row_stride(t: &T) -> Option<u32> {
+    let ok = t.ty == Ty::F32 && t.nb[0] == 4 && (t.ne[2] == 1 || t.nb[2] == t.nb[1] * t.ne[1] as usize)
+        && (t.ne[3] == 1 || t.nb[3] == t.nb[2] * t.ne[2] as usize);
+    ok.then(|| if t.ne[1] * t.ne[2] * t.ne[3] == 1 { t.ne[0] as u32 } else { (t.nb[1] / 4) as u32 })
+}
+
+/// Shape and element strides as the copy kernels take them (None if a stride is not a whole number of elements).
+pub fn shape(t: &T) -> Option<([u32; 4], [u32; 4])> {
+    let e = match t.ty { Ty::F32 => 4, Ty::F16 => 2, _ => return None };
+    if t.nb.iter().any(|&nb| nb % e != 0) || t.ne.iter().any(|&n| n <= 0 || n > u32::MAX as i64) { return None; }
+    Some((t.ne.map(|n| n as u32), t.nb.map(|nb| (nb / e) as u32)))
+}
+
+pub fn exl3_dequant(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let t = &s[0];
+    lower_into(sink, kernels::exl3_dequant_t(t.u16(), d.u16_mut(), t.ne[2] as u32, t.ne[1] as u32,
+                                             (t.ne[0] / 16) as u32, t.ne[3] as u32))
+}
+
+pub fn exl3_linear(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let t = &s[1];
+    lower_into(sink, kernels::exl3_linear(d.ne[1] as u32, s[0].f32(), t.u16(), s[2].f32(), s[3].f32(), d.f32_mut(),
+                                          s[5].f32_mut(), s[4].u32_mut(), t.ne[2] as u32, t.ne[1] as u32,
+                                          (t.ne[0] / 16) as u32))
+}
+
+pub fn exl3_linear_ids(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let t = &s[1];
+    let slots = (d.ne[1] * d.ne[2]) as u32;
+    lower_into(sink, kernels::exl3_linear_ids(slots, s[0].f32(), t.u16(), s[2].f32(), s[3].f32(), d.f32_mut(),
+                                              s[5].f32_mut(), s[4].u32_mut(), s[6].i32(), t.ne[2] as u32,
+                                              t.ne[1] as u32, (t.ne[0] / 16) as u32, word(p, 0)))
+}
+
+pub fn exl3_rot(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let flags = word(p, 0);
+    let pre = if flags & 1 != 0 { s[1].f32() } else { std::ptr::null() };
+    let post = if flags & 2 != 0 { s[1 + (flags & 1) as usize].f32() } else { std::ptr::null() };
+    let n = d.ne[0];
+    let rows = d.nelements() / n;
+    let (y, y16) = if flags & 4 != 0 { (std::ptr::null_mut(), d.u16_mut()) } else { (d.f32_mut(), std::ptr::null_mut()) };
+    lower_into(sink, kernels::exl3_rot(s[0].f32(), pre, post, y, y16, n as u32, rows as u32))
+}
+
+pub fn exl3_moe_gemm(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let t = &s[1];
+    let slots = (d.ne[1] * d.ne[2]) as u32;
+    lower_into(sink, kernels::exl3_moe_gemm(s[0].f32(), t.u16(), s[2].i32(), s[5].f32(), s[6].f32(), s[3].i32_mut(),
+                                            s[4].u16_mut(), d.f32_mut(), slots, t.ne[3] as u32, t.ne[2] as u32,
+                                            t.ne[1] as u32, (t.ne[0] / 16) as u32, word(p, 0), word(p, 1) != 0))
+}
+
+pub fn hc_mix_part(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let x = &s[0];
+    lower_into(sink, kernels::hc_mix_part(x.f32(), s[1].u16(), d.f32_mut(), x.ne[2] as u32, x.ne[0] as u32))
+}
+
+pub fn hc_mix_fin(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let x = &s[0];
+    lower_into(sink, kernels::hc_mix_fin(x.f32(), s[1].f32(), s[2].f32(), s[3].f32(), d.f32_mut(), x.ne[2] as u32,
+                                         x.ne[0] as u32, real(p, 0), real(p, 1), word(p, 2)))
+}
+
+pub fn hc_mix(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let x = &s[0];
+    lower_into(sink, kernels::hc_mix(x.f32(), s[1].u16(), s[2].f32(), s[3].f32(), d.f32_mut(), x.ne[2] as u32,
+                                     x.ne[0] as u32, real(p, 0), real(p, 1), word(p, 2)))
+}
+
+pub fn exl3_fold(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let t = &s[0];
+    lower_into(sink, kernels::exl3_fold2(t.u16(), s[1].f32(), s[2].f32(), d.u16_mut(), t.ne[2] as u32, t.ne[1] as u32,
+                                         (t.ne[0] / 16) as u32))
+}
+
+pub fn exl3_fold_t(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let t = &s[0];
+    lower_into(sink, kernels::exl3_fold2t(t.u16(), s[1].f32(), s[2].f32(), d.u16_mut(), t.ne[2] as u32,
+                                          t.ne[1] as u32, (t.ne[0] / 16) as u32))
+}
+
+pub fn rms_norm(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let x = &s[0];
+    let rows = (x.ne[1] * x.ne[2] * x.ne[3]) as u32;
+    let stride = if rows == 1 { x.ne[0] as u32 } else { (x.nb[1] / 4) as u32 };
+    lower_into(sink, kernels::rms_norm(x.f32(), s[1].f32(), s[2].f32_or_null(), d.f32_mut(), rows, x.ne[0] as u32,
+                                       stride, real(p, 0)))
+}
+
+pub fn kda_gate(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let (x, a, b) = (&s[0], &s[2], &s[3]);
+    let b_stride = if b.ne[1] == 1 { b.ne[0] as u32 } else { (b.nb[1] / 4) as u32 };
+    lower_into(sink, kernels::kda_gate(x.f32(), s[1].f32(), a.f32(), d.f32_mut(), x.nelements() as u32,
+                                       x.ne[0] as u32, word(p, 0), real(p, 1), b.f32(), b_stride,
+                                       a.nelements() as u32))
+}
+
+pub fn l2_norm(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let x = &s[0];
+    let strides = [(x.nb[1] / 4) as u32, (x.nb[2] / 4) as u32, (x.nb[3] / 4) as u32];
+    lower_into(sink, kernels::l2_norm(x.f32(), d.f32_mut(), x.ne[0] as u32, x.ne[1] as u32, x.ne[2] as u32,
+                                      x.ne[3] as u32, strides, real(p, 0)))
+}
+
+pub fn layer_norm(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let x = &s[0];
+    let strides = [(x.nb[1] / 4) as u32, (x.nb[2] / 4) as u32, (x.nb[3] / 4) as u32];
+    lower_into(sink, kernels::layer_norm(x.f32(), s[1].f32(), s[2].f32(), d.f32_mut(), x.ne[0] as u32, x.ne[1] as u32,
+                                         x.ne[2] as u32, x.ne[3] as u32, strides, real(p, 0)))
+}
+
+pub fn rms_norm_pair(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let (x0, x1) = (&s[0], &s[2]);
+    lower_into(sink, kernels::rms_norm_pair(x0.f32(), s[1].f32(), x1.f32(), s[3].f32(), d.f32_mut(), d.ne[1] as u32,
+                                            x0.ne[0] as u32, row_stride(x0).unwrap_or(0), row_stride(x1).unwrap_or(0),
+                                            real(p, 0)))
+}
+
+pub fn embed_q8(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let (t, ids) = (&s[0], &s[1]);
+    lower_into(sink, kernels::embed_q8(t.data as *const u8, t.nb[1] as u32, ids.i32(), d.f32_mut(), d.ne[2] as u32,
+                                       d.ne[0] as u32, d.ne[1] as u32))
+}
+
+pub fn hc_mean(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let x = &s[0];
+    lower_into(sink, kernels::hc_mean(x.f32(), d.f32_mut(), x.ne[0] as u32, x.ne[1] as u32,
+                                      (x.ne[2] * x.ne[3]) as u32))
+}
+
+pub fn add(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    lower_into(sink, kernels::add_f32(s[0].f32(), s[1].f32(), d.f32_mut(), d.nelements() as u32))
+}
+
+pub fn gather_rows(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let (x, idx) = (&s[0], &s[1]);
+    let stride = if x.ne[1] == 1 { x.ne[0] as u32 } else { (x.nb[1] / x.nb[0]) as u32 };
+    for g in kernels::gather_rows(x.data, idx.i32(), d.f32_mut(), x.ne[0] as u32, d.ne[1] as u32, stride,
+                                  x.ty == Ty::F16)? {
+        lower_into(sink, g)?;
+    }
+    Ok(())
+}
+
+pub fn sgemm(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let (a, b) = (&s[0], &s[1]);
+    let f = |nb: usize| (nb / 4) as i64;
+    // ggml: the batch stride of a is s02 (s03 when ne02 == 1), of b s12 (s13 when ne12 == 1)
+    let (sa, sb) = (if a.ne[2] == 1 { f(a.nb[3]) } else { f(a.nb[2]) }, if b.ne[2] == 1 { f(b.nb[3]) } else { f(b.nb[2]) });
+    let gemm = Gemm::Hip { half: false, m: a.ne[1] as i32, n: b.ne[1] as i32, k: a.ne[0] as i32, lda: f(a.nb[1]) as i32,
+                           stride_a: sa, ldb: f(b.nb[1]) as i32, stride_b: sb, batch: b.ne[2] as i32 };
+    lower_blas(sink, gemm, a.data, b.data, d.data)
+}
+
+pub fn to_f16(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let x = &s[0];
+    lower_into(sink, kernels::permute3_h(x.f32(), d.u16_mut(), [x.ne[0] as u32, x.ne[1] as u32, x.ne[2] as u32],
+                                         [(x.nb[0] / 4) as u32, (x.nb[1] / 4) as u32, (x.nb[2] / 4) as u32]))
+}
+
+pub fn hgemm(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let (w, x) = (&s[0], &s[1]);
+    let (k, m, n, b) = (w.ne[0], w.ne[1], x.ne[1], x.ne[2]);
+    // ggml: A's batch stride s02 (s03 when ne02 == 1), B contiguous after its conversion
+    let sa = if w.ne[2] == 1 { w.nb[3] / 2 } else { w.nb[2] / 2 } as i64;
+    let gemm = Gemm::Hip { half: true, m: m as i32, n: n as i32, k: k as i32, lda: (w.nb[1] / 2) as i32, stride_a: sa,
+                           ldb: k as i32, stride_b: k * n, batch: b as i32 };
+    lower_blas(sink, gemm, w.data, x.data, d.data)
+}
+
+pub fn copy(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let a = &s[0];
+    let ((nx, sx), (ny, sy)) = (shape(a).ok_or("copy: x's shape")?, shape(d).ok_or("copy: y's shape")?);
+    lower_into(sink, kernels::copy(a.data, a.ty == Ty::F16, nx, sx, d.data, d.ty == Ty::F16, ny, sy))
+}
+
+pub fn set_rows(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let (b, idx) = (&s[1], &s[2]);
+    let (ie, ye) = (if idx.ty == Ty::I64 { 8 } else { 4 }, if d.ty == Ty::F16 { 2 } else { 4 });
+    lower_into(sink, kernels::set_rows(b.f32(), idx.data, ie == 8, d.data, ye == 2, b.ne.map(|n| n as u32),
+                                       [(b.nb[1] / 4) as u32, (b.nb[2] / 4) as u32, (b.nb[3] / 4) as u32],
+                                       [idx.ne[1] as u32, idx.ne[2] as u32],
+                                       [(idx.nb[0] / ie) as u32, (idx.nb[1] / ie) as u32, (idx.nb[2] / ie) as u32],
+                                       [(d.nb[1] / ye) as u32, (d.nb[2] / ye) as u32, (d.nb[3] / ye) as u32]))
+}
+
+pub fn scale(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    lower_into(sink, kernels::scale(s[0].f32(), d.f32_mut(), real(p, 0), 0.0, s[0].nelements() as u32))
+}
+
+pub fn mmv(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let (w, x) = (&s[0], &s[1]);
+    let ts = if w.ty == Ty::F16 { 2 } else { 4 };
+    let strides = [(w.nb[1] / ts) as u32, (x.nb[1] / 4) as u32, (d.nb[1] / 4) as u32, (w.nb[2] / ts) as u32, (x.nb[2] / 4) as u32,
+                   (d.nb[2] / 4) as u32];
+    lower_into(sink, kernels::mmv(ts == 2, w.data, x.f32(), d.f32_mut(), w.ne[0] as u32, w.ne[1] as u32,
+                                  x.ne[1] as u32, x.ne[2] as u32, strides))
+}
+
+pub fn widen(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    lower_into(sink, kernels::widen_h(s[0].u16(), d.f32_mut(), s[0].nelements() as u32))
+}
+
+pub fn softmax_rows(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let (x, m) = (&s[0], &s[1]);
+    let mask_stride = if m.ne[1] == 1 { m.ne[0] as u32 } else { (m.nb[1] / 4) as u32 };
+    lower_into(sink, kernels::softmax_rows(x.f32(), m.f32(), d.f32_mut(), (x.ne[1] * x.ne[2] * x.ne[3]) as u32,
+                                           x.ne[0] as u32, word(p, 1), mask_stride, real(p, 0)))
+}
+
+pub fn cont(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let x = &s[0];
+    let f = |nb: usize| (nb / 4) as u32;
+    // the transpose of a contiguous [ne1, ne0, ne2] (a permute of its first two axes): through LDS tiles, both sides
+    // coalesced, where the plain copy would read one float per 4·ne1 bytes
+    if x.nb[1] == 4 && x.nb[0] == 4 * x.ne[1] as usize && x.nb[2] == x.nb[0] * x.ne[0] as usize {
+        return lower_into(sink, kernels::transpose(x.f32(), d.f32_mut(), x.ne[1] as u32, x.ne[0] as u32,
+                                                   x.ne[2] as u32));
+    }
+    lower_into(sink, kernels::permute3(x.f32(), d.f32_mut(), [x.ne[0] as u32, x.ne[1] as u32, x.ne[2] as u32],
+                                       [f(x.nb[0]), f(x.nb[1]), f(x.nb[2])]))
+}
+
+pub fn concat_rows(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let (a, b) = (&s[0], &s[1]);
+    let ((na, sa), (nb, sb)) = (shape(a).ok_or("concat_rows: a's shape")?, shape(b).ok_or("concat_rows: b's shape")?);
+    let row = d.ne[0] as u32;
+    let part = |n: [u32; 4]| ([n[0], n[1], 1, 1], [1, row, row * n[1], row * n[1]]);
+    let (ya, yb) = (part(na), part(nb));
+    let y = d.f32_mut();
+    lower_into(sink, kernels::copy(a.data, false, na, sa, y as *mut c_void, false, ya.0, ya.1))?;
+    lower_into(sink, kernels::copy(b.data, false, nb, sb, y.wrapping_add((row * na[1]) as usize) as *mut c_void,
+                                   false, yb.0, yb.1))
+}
+
+pub fn sel_expand(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let sel = &s[0];
+    lower_into(sink, kernels::sel_expand(word(p, 0) as usize, sel.i32(), s[1].i32(), s[6].f32_or_null(), s[2].f32(),
+                                         s[3].i32(), s[4].f32(), s[5].f32(), d.u32_mut(), sel.ne[0] as u32,
+                                         word(p, 1), d.ne[1] as u32))
+}
+
+pub fn gdn_scan(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let (q, v, b) = (&s[0], &s[2], &s[4]);
+    let f = |nb: usize| (nb / 4) as u32;
+    let strides = [f(q.nb[1]), f(q.nb[2]), f(v.nb[1]), f(v.nb[2]), f(b.nb[1]), f(b.nb[2])];
+    let scale = 1.0f32 / (v.ne[0] as f32).sqrt();             // ggml's `1.0f / sqrtf((float) S_v)`
+    lower_into(sink, kernels::gdn_scan(q.f32(), s[1].f32(), v.f32(), s[3].f32(), b.f32(), s[5].f32(), d.f32_mut(),
+                                       v.ne[1] as u32, v.ne[2] as u32, strides, scale, word(p, 0)))
+}
+
+pub fn indexer_pool(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    lower_into(sink, kernels::indexer_pool(s[0].u16(), s[1].u16(), (s[0].nb[1] / 2) as u32, s[2].f32(), s[3].i32(),
+                                           d.f32_mut(), d.ne[0] as u32, d.ne[1] as u32))
+}
+
+pub fn kda_conv_win(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let win = &s[0];
+    lower_into(sink, kernels::kda_conv_win(win.f32(), s[1].f32(), d.f32_mut(), win.ne[1] as u32, win.ne[2] as u32))
+}
+
+pub fn kda_conv(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let x = &s[0];
+    lower_into(sink, kernels::kda_conv(x.data, s[1].f32(), s[2].f32(), d.f32_mut(), d.ne[0] as u32, d.ne[1] as u32,
+                                       x.ty == Ty::F16))
+}
+
+pub fn kda_keep(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let x = &s[0];
+    lower_into(sink, kernels::kda_keep(x.data, s[1].f32(), d.f32_mut(), x.ne[0] as u32, word(p, 0),
+                                       x.ty == Ty::F16))
+}
+
+pub fn hc_post(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let (x, r, p, cb) = (&s[0], &s[1], &s[2], &s[3]);
+    let es = x.ty.size();
+    let f = |nb: usize| (nb / 4) as u32;
+    let strides = [(x.nb[1] / es) as u32, f(r.nb[1]), f(r.nb[2]), f(p.nb[0]), f(p.nb[1]), f(cb.nb[0]), f(cb.nb[1]), f(cb.nb[2])];
+    lower_into(sink, kernels::hc_post(x.data, r.f32(), p.f32(), cb.f32(), d.f32_mut(), r.ne[0] as u32, r.ne[1] as u32,
+                                      r.ne[2] as u32, strides, x.ty == Ty::F16))
+}
+
+pub fn moe_router(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let x = &s[0];
+    let rows = (x.ne[1] * x.ne[2] * x.ne[3]) as u32;
+    lower_into(sink, kernels::moe_router(x.f32(), s[1].f32(), d.u32_mut(), rows, word(p, 0), real(p, 1), real(p, 2),
+                                         d.ty == Ty::I32))
+}
+
+pub fn moe_combine(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let x = &s[0];
+    lower_into(sink, kernels::moe_combine(x.f32(), s[1].f32(), s[2].f32_or_null(), d.f32_mut(), x.ne[0] as u32,
+                                          x.ne[1] as u32, (x.ne[2] * x.ne[3]) as u32))
+}
+
+pub fn swiglu(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    lower_into(sink, kernels::swiglu(s[0].data, s[1].data, d.data, d.nelements() as u32, real(p, 0),
+                                     d.ty == Ty::F16))
+}
+
+pub fn dense_gemm(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let (w, x) = (&s[0], &s[1]);
+    let (k, n) = (w.ne[0] as u64, w.ne[1] as u64);
+    let m = (x.nelements() as u64).checked_div(k).ok_or("dense_gemm: a weight of no inputs")?;
+    lower_blas(sink, Gemm::Lt { k, n, m }, w.data, x.data, d.data)
+}
+
+pub fn dense_gemm_rb(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let (w, x) = (&s[0], &s[1]);
+    let (nn, f32acc) = (p[0] != 0, p[1] != 0);
+    let (k, n) = if nn { (w.ne[1], w.ne[0]) } else { (w.ne[0], w.ne[1]) };
+    let m = x.nelements().checked_div(k).ok_or("dense_gemm_rb: a weight of no inputs")?;
+    let g = rocblas::Gemm { k: k as i32, n: n as i32, m: m as i32, ldx: k as i32, out: rocblas::F16,
+                            compute: if f32acc { rocblas::F32 } else { rocblas::F16 }, w_nk: nn };
+    lower_blas(sink, Gemm::Roc(g), w.data, x.data, d.data)
+}
+
+pub fn exl3_moe_gu(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let t = &s[2];
+    let slots = (d.ne[1] * d.ne[2]) as u32;
+    lower_into(sink, kernels::exl3_moe_gu(s[0].f32(), s[1].i32(), [s[2].u16(), s[3].u16()], [s[4].f32(), s[5].f32()],
+                                          [s[6].f32(), s[7].f32()], s[8].i32_mut(), s[9].u16_mut(), d.f32_mut(), slots,
+                                          t.ne[3] as u32, t.ne[2] as u32, t.ne[1] as u32, (t.ne[0] / 16) as u32,
+                                          word(p, 0)))
+}
+
+pub fn exl3_moe_down(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let t = &s[2];
+    let slots = (d.ne[1] * d.ne[2]) as u32;
+    lower_into(sink, kernels::exl3_moe_down(s[0].f32(), s[1].i32(), t.u16(), s[3].f32(), s[4].f32(), s[5].i32(),
+                                            s[6].u16_mut(), d.f32_mut(), slots, t.ne[3] as u32, t.ne[2] as u32,
+                                            t.ne[1] as u32, (t.ne[0] / 16) as u32, real(p, 0)))
+}
+
+pub fn sparse_attn(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let attn = kernels::sparse_attn(d.f32_mut(), s[0].f32(), s[1].u16(), s[2].i32(), s[3].f32(), s[2].ne[0] as i32,
+                                    s[0].ne[1] as i32, s[0].ne[2] as i32, real(p, 0));
+    lower_noted(sink, attn, NoteOp::SparseAttn, word(p, 1))
+}
+
+pub fn sparse_attn_wmma(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let attn = kernels::sparse_attn_wmma(d.f32_mut(), s[0].u16(), s[1].u16(), s[2].i32(), s[3].f32(),
+                                         s[2].ne[0] as i32, s[0].ne[2] as i32, real(p, 0));
+    lower_noted(sink, attn, NoteOp::SparseAttn, word(p, 1))
+}
+
+pub fn kda_win(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    lower_into(sink, kernels::kda_win(d.f32_mut(), s[0].f32(), s[1].f32(), s[2].i32(), d.ne[2] as u32, d.ne[1] as u32,
+                                      d.ne[0] as u32, word(p, 0)))
+}
+
+pub fn kda_scan(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let (n, h) = (d.ne[0], d.ne[1]);
+    let scale = 1.0f32 / (n as f32).sqrt();                 // ggml's `1.0f / sqrtf((float) S_v)`
+    let scan = kernels::kda_scan(s[0].f32(), s[1].f32(), s[2].f32(), s[3].f32(), s[4].f32(), s[5].f32_mut(),
+                                 s[6].f32_mut(), d.f32_mut(), s[7].i32(), word(p, 0), h as u32, (n * n * h) as u32,
+                                 scale, (s[2].nb[2] / 4) as u32, word(p, 2));
+    lower_noted(sink, scan, NoteOp::Kda, word(p, 1))
+}
+
+pub fn kda_put(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let _ = d;
+    lower_into(sink, kernels::kda_put(s[0].f32_mut(), s[1].f32_mut(), s[2].f32(), s[3].f32(), s[4].i32(), word(p, 0),
+                                      s[3].ne[1] as u32, s[3].ne[0] as u32, word(p, 1), word(p, 2) != 0))
+}
+
+/// The indexer node's parameters, 20 of the 48 bytes: the top k, the prefill kernel's splits, the layer (for the
+/// launch counts), the decode path, and the slot's width in pools.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct LidParams { pub k: u32, pub splits: u32, pub layer: u32, pub decode: bool, pub p_slot: u32 }
+
+impl LidParams {
+    pub fn to_bytes(self) -> [u8; 20] {
+        let mut b = [0u8; 20];
+        for (i, v) in [self.k, self.splits, self.layer, self.decode as u32, self.p_slot].iter().enumerate() {
+            b[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+    pub fn from_bytes(b: &[u8]) -> LidParams {
+        LidParams { k: word(b, 0), splits: word(b, 1), layer: word(b, 2), decode: word(b, 3) != 0, p_slot: word(b, 4) }
+    }
+}
+
+pub fn lid_wmma(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let LidParams { k, layer, decode, p_slot: w, .. } = LidParams::from_bytes(p);
+    let t = s[0].ne[1] as u32;
+    let slabs = kernels::lid_wmma_select(s[0].f32(), s[1].u16(), s[2].f32(), s[3].f32(), w, t, k, s[4].f32_mut(),
+                                         d.i32_mut(), s[5].data as *const u32, !decode);
+    // the node counts once, on its first launch
+    for (i, slab) in slabs.enumerate() {
+        if i == 0 { lower_noted(sink, slab, NoteOp::Indexer, layer)? } else { lower_into(sink, slab)? }
+    }
+    Ok(())
+}
+
+pub fn lid(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let LidParams { k, splits, layer, decode, p_slot: w } = LidParams::from_bytes(p);
+    let (q, cache, hw, pos, scratch) = (s[0].f32(), s[1].u16(), s[2].f32(), s[3].f32(), s[4].data);
+    let t = s[0].ne[1] as u32;
+    // host-only checks, no sync: a width past the cache, or a plane not sized for it, would read or write out of bounds
+    if w == 0 || w as i64 > s[1].ne[1] || (decode && s[4].nelements() != w as i64 * t as i64) {
+        return Err(format!("width {w} pools, a cache of {} rows, a scratch of {} for {t} queries", s[1].ne[1], s[4].nelements()));
+    }
+    let sel = d.i32_mut();
+    if decode {
+        let ds = kernels::lid_decode(q, cache, hw, pos, w, t, k, scratch as *mut f32, sel, s[5].data as *const u32);
+        lower_noted(sink, ds, NoteOp::Indexer, layer)
+    } else {
+        let cand = if splits > 1 { scratch as *mut u64 } else { std::ptr::null_mut() };
+        let ds = kernels::lid_select(q, cache, hw, pos, w, t, k, splits, sel, cand, false);
+        lower_noted(sink, ds, NoteOp::Indexer, layer)
+    }
+}
+
+// inspiral's kernels as nodes of a recording: the builders, each a launch's node (the executor runs them, exec.rs).
+//
+// The contract a launch keeps (tests, the effect checks and the audit hold parts of it; review holds the rest):
+//   * its run issues it on the run's stream alone — never stream 0, never one cached from an earlier call: the stream
+//     is non-blocking, so work anywhere else is unordered;
+//   * no host sync, no allocation and no module load in a run (but the host's plan of a shape hipBLASLt has not met);
+//   * the launch is a pure function of `dst`, its srcs and the node's params, made where the plan is finished;
+//   * read the srcs and write `dst`, plus any scratch — which is itself a src, placed by its plan; a kernel may also
+//     write a persistent src in place when each element is read and written by the same thread (the KDA scan's
+//     state), when nothing in the launch reads what it writes (`kda_put`), or when it counts there with atomics and
+//     leaves every count zero (the counters of `exl3_linear` and `exl3_linear_ids`).
+//
+// The kernels' module is loaded with the GPU backend (`kernels::load`, from `Backend::new`), before any node is built:
+// a builder needs nothing from it, and a launch finds it loaded or fails.
+//
+// A builder makes its node through the recorder: `Rec::node` with the typed launch (`Lk`, whose params are the bytes
+// that the launch reads by position), what the launch does to each source (`Eff`) and to its output (`DstEff`), where
+// the output lives (`Out`) and its name; its scratch through `Rec::leaf`. A builder reads its tensors as the recorder
+// holds them, each one's type, shape and strides a `Desc` (`Rec::d`), its types `Ty`s.
+
+/// `srcs` as a launch's sources, each read (`Eff::In`): what most launches do to all of theirs.
+fn ins(srcs: &[Tn]) -> Vec<(Tn, Eff)> { srcs.iter().map(|&t| (t, Eff::In)).collect() }
+
+pub mod elem;
+pub mod norm;
+pub mod copy;
+pub mod exl3;
+pub mod moe;
+pub mod kda;
+pub mod lid;
+pub mod dsa;
+pub mod hc;
+pub mod blas;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::readers::launches;
+
+    /// The launches of this file, each a `pub fn` over a sink, an output, its sources and its params: 51, no name twice
+    /// (a tape names a launch by it)
+    #[test]
+    fn every_launch_is_named_once() {
+        let all = launches();
+        assert_eq!((all.len(), all.iter().collect::<BTreeSet<_>>().len()), (51, 51));
+    }
+}
+
+#[cfg(test)]
+mod lid_params_tests {
+    use crate::ops::LidParams;
+
+    #[test]
+    fn the_indexer_params_round_trip() {
+        for p in [LidParams { k: 512, splits: 1, layer: 3, decode: true, p_slot: 65536 },
+                  LidParams { k: 2, splits: 7, layer: 45, decode: false, p_slot: 2 },
+                  LidParams { k: u32::MAX, splits: 0, layer: 0, decode: false, p_slot: u32::MAX }] {
+            assert_eq!(LidParams::from_bytes(&p.to_bytes()), p);
+        }
+        // the layout the launch reads: five little-endian u32 in this order
+        let b = LidParams { k: 1, splits: 2, layer: 3, decode: true, p_slot: 5 }.to_bytes();
+        assert_eq!(b, [1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0]);
+    }
+}
+
+/// Every builder's node held to its typed launch (`lk::roundtrip`). A case builds one node through its builder, on a
+/// Rec (no data, no backend), over tensors that pass the builder's checks, and writes the node as one line
+/// (`rec_line`) -- its launch, params, descriptor, sources, memory and name -- which must be the case's frozen line.
+/// Each node the builder made carries its case's Lk: that launch and exactly its params(). The case declares what the
+/// launch does to its sources and its output: `effects_table`'s table says the same, and the Rec must have recorded
+/// the node with them.
+#[cfg(test)]
+mod lk {
+    use std::collections::{BTreeSet, HashMap};
+    use std::fmt::{Display, Write};
+    use std::num::NonZeroU64;
+    use std::ptr::null_mut;
+
+    use super::blas::{dense_gemm, dense_gemm_rb, hgemm, mm_f16, sgemm};
+    use super::copy::{cast, concat_rows, cont, copy, set_rows, to_f16, widen};
+    use super::dsa::{sel_expand, sparse_attn, sparse_attn_wmma};
+    use super::elem::{add, embed_q8, gather_rows, mmv, scale, softmax_rows, swiglu};
+    use super::exl3::{exl3_dequant, exl3_fold, exl3_fold_t, exl3_linear, exl3_linear_ids, exl3_rot};
+    use super::hc::{hc_mean, hc_mix, hc_post};
+    use super::kda::{gdn_scan, kda_conv, kda_conv_win, kda_gate, kda_keep, kda_put, kda_scan, kda_win};
+    use super::lid::{indexer_pool, lid, lid_wmma};
+    use super::moe::{exl3_moe_down, exl3_moe_gemm, exl3_moe_gu, moe_combine, moe_router, Gu};
+    use super::norm::{l2_norm, layer_norm, rms_norm, rms_norm_gate, rms_norm_pair};
+    use crate::SOURCES;
+    use crate::exec::Step;
+    use crate::funnel::tapped;
+    use crate::lk::{DstEff, Eff, Lk};
+    use crate::ops::LidParams;
+    use crate::ops::readers::launches;
+    use crate::rec::{digests, golden, passed_as_declared, Desc, DevPtr, Ext, ExtKey, Import, Mem, Name, Op, Out, PlanId,
+                     Planned, Rec, Tn};
+    use crate::tensor::MAX_SRC;
+    use crate::tensor::Ty::{self, F16, F32, I16, I32, I64, I8, Q8_0};
+
+    /// The parts of goldens/steps.tsv, in their order, each a case's place there. A part's name selects its cases and
+    /// nothing else: no launch reads the environment
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Run { Here, Defaults, MoeGemm1 }
+
+    /// What a launch declares: each source's effect, In where it lists none, its output's place and effect
+    #[derive(Clone, Copy)]
+    struct Decl {
+        eff: &'static [(usize, Eff)],
+        out: Out,
+        dst: DstEff,
+    }
+
+    /// Every source read, a fresh output written whole: every builder's that `effects_table` does not name
+    const NEW: Decl = Decl { eff: &[], out: Out::New, dst: DstEff::Full };
+
+    /// A case's tensors, made by the Rec the builders take, each under its label
+    struct Tensors {
+        r: Rec,
+        labels: HashMap<Tn, String>,
+    }
+
+    impl Tensors {
+        /// `t` under `label`
+        fn label(&mut self, label: &str, t: Tn) -> Tn {
+            self.labels.insert(t, label.to_string());
+            t
+        }
+
+        /// A fresh tensor
+        fn t(&mut self, label: &str, ty: Ty, ne: &[i64]) -> Tn {
+            let t = self.r.leaf(ty, ne).expect("a tensor of 1 to 4 dims");
+            self.label(label, t)
+        }
+
+        /// A view of `of` shaped `ne`, `offs` bytes in: rows `nb1` apart, the dims past them at one stride
+        fn rows(&mut self, label: &str, of: Tn, ne: &[i64], nb1: usize, offs: usize) -> Tn {
+            let mut n = [1; 4];
+            n[..ne.len()].copy_from_slice(ne);
+            let nb2 = nb1 * n[1] as usize;
+            let t = self.r.view_4d(of, n, [nb1, nb2, nb2 * n[2] as usize], offs).expect("a view");
+            self.label(label, t)
+        }
+
+        /// A view of `of` shaped `ne` at strides `nb` of its own, 8 bytes in
+        fn strided(&mut self, label: &str, of: Tn, ne: [i64; 4], nb: [usize; 3]) -> Tn {
+            let t = self.r.view_4d(of, ne, nb, 8).expect("a view");
+            self.label(label, t)
+        }
+
+        /// `of`'s first two dims swapped: a view whose dim 0 is not at its type's size
+        fn transposed(&mut self, label: &str, of: Tn) -> Tn {
+            let t = self.r.permute(of, [1, 0, 2, 3]).expect("a permute");
+            self.label(label, t)
+        }
+    }
+
+    /// One builder's node, built and held to what it must be
+    struct Case {
+        /// the builder, then what the case reaches of it
+        what: &'static str,
+        run: Run,
+        /// the launches the builder makes, those its node reads first (a node of its own: hc_mix's part, a cast)
+        lks: &'static [Lk],
+        /// what the node the builder returns declares (a node it reads first declares NEW)
+        decl: Decl,
+        /// the builder, over the case's tensors
+        call: fn(&mut Tensors) -> Result<Tn, String>,
+        /// the node (`rec_line`), frozen: taken from the `now:` lines this test prints for each line that differs
+        line: &'static str,
+    }
+
+    /// The indexer's params (`indexer`'s): the top 24 of a slot of 300 pools at layer 11, at decode and at prefill
+    /// (one split: 300 pools sort whole), at decode of 32,768 pools too (one split still, where indexer_splits would
+    /// take 8), and at prefill in 2, 3 and 5 splits (indexer_splits', ⌈80 / t⌉ against p / 2,048: the second the
+    /// smaller at 4,096 pools of 20 queries, the fewest pools that split, the first at 8,192 of 27 and at 12,288 of
+    /// 18, 5 the most a prefill's 16 queries or more take)
+    const DECODE: LidParams = LidParams { k: 24, splits: 1, layer: 11, decode: true, p_slot: 300 };
+    const WIDE: LidParams = LidParams { p_slot: 32768, ..DECODE };
+    const PREFILL: LidParams = LidParams { decode: false, ..DECODE };
+    const SPLIT2: LidParams = LidParams { splits: 2, p_slot: 4096, ..PREFILL };
+    const SPLIT3: LidParams = LidParams { splits: 3, p_slot: 8192, ..PREFILL };
+    const SPLIT5: LidParams = LidParams { splits: 5, p_slot: 12288, ..PREFILL };
+    /// The model's: the top 512 of 32,768 pools (one split: a chunk's queries fill the device)
+    const MODEL: LidParams = LidParams { k: 512, p_slot: 32768, ..PREFILL };
+
+    /// The table: each builder, each case reaching another of its params' branches or outputs, or another branch of
+    /// its launch's lowering (ops.rs's fn and kernels.rs's launcher: a kernel's entry by a type or a width, a stride's
+    /// form for one row, a launch for each grid of rows), which `lowered_steps_as_frozen` freezes. Across a builder's
+    /// cases, what the line holds (the output's dims, the params, a scratch's size, a view's offset) and each quantity
+    /// the builder forms it from differ, in some case, from every other size, param and constant the builder can read,
+    /// unless a check of the builder makes the two equal: so a builder reading the wrong one, or forming a sum or
+    /// product of the wrong ones, changes a line. To that end: an input the builder takes at any rank (rows as
+    /// ne[1] · ne[2] · ne[3]) has four dims, none 1, in some case, so that dropping one changes the line; an input it
+    /// checks only by its count (a weight, a gate, a scale, beta, pos, pbase, cells, a cbase or a tail) has, in some
+    /// case, no dim that is a quantity of the line or of what forms it (a count that is such a quantity spread over
+    /// two dims); one it does not check at all (exl3_linear's scales, kda_keep's `after`, exl3_moe_down's ids) is of
+    /// another size than the one it stands for, the ids the exl3 builders read two dims of have a third and
+    /// sparse_attn's q, whose cast copies four, a fourth; a branch has a case each way (cast and swiglu in either type,
+    /// cont's own kernel and its casts, set_rows into a cache and into a view of one); a threshold (hc_mix's DEC_ROWS
+    /// rows, the indexer's 16 queries, a stack of trellises) has a case at it and one next to it on its other side; a
+    /// flag is set alone and apart from each other flag; a quantity a builder passes to a size function has an image
+    /// under it that differs from every other readable quantity's; and a kda, lid, dsa or hc launch or an expert GEMM
+    /// whose launcher bounds or rounds a size has a case at the model's own, at a chunk whose last block is filled in
+    /// part where the rows are rounded, so that one which refused it, or took a block too few there, changes a line
+    fn cases() -> Vec<Case> {
+        vec![
+            Case { what: "exl3_dequant of one trellis", run: Run::Here, lks: &[Lk::Exl3Dequant], decl: NEW,
+                   call: |b| unsafe {
+                       let trellis = b.t("trellis", I16, &[80, 2, 96]);
+                       exl3_dequant(&b.r, trellis)
+                   },
+                   line: "exl3_dequant p=- d=F16[1536,32,1,1][2,3072,98304,98304] s0=trellis v=- n=" },
+            Case { what: "exl3_dequant of a stack of 2, one tile of outputs", run: Run::Here, lks: &[Lk::Exl3Dequant],
+                   decl: NEW,
+                   call: |b| unsafe {
+                       let trellis = b.t("trellis", I16, &[48, 1, 160, 2]);
+                       exl3_dequant(&b.r, trellis)
+                   },
+                   line: "exl3_dequant p=- d=F16[2560,16,2,1][2,5120,81920,163840] s0=trellis v=- n=" },
+            Case { what: "exl3_dequant of a stack of 4, one tile of inputs", run: Run::Here, lks: &[Lk::Exl3Dequant],
+                   decl: NEW,
+                   call: |b| unsafe {
+                       let trellis = b.t("trellis", I16, &[80, 2, 1, 4]);
+                       exl3_dequant(&b.r, trellis)
+                   },
+                   line: "exl3_dequant p=- d=F16[16,32,4,1][2,32,1024,4096] s0=trellis v=- n=" },
+            Case { what: "exl3_linear at 1 row", run: Run::Defaults, lks: &[Lk::Exl3Linear],
+                   decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe {
+                       let (x, trellis) = (b.t("x", F32, &[384, 1]), b.t("trellis", I16, &[32, 40, 24]));
+                       let (suh, svh, counters) = (b.t("suh", F32, &[128]), b.t("svh", F32, &[256]),
+                                                   b.t("counters", I32, &[12]));
+                       exl3_linear(&b.r, x, trellis, suh, svh, counters)
+                   },
+                   line: "exl3_linear p=- d=F32[640,1,1,1][4,2560,2560,2560] s0=x s1=trellis s2=suh s3=svh s4=counters \
+                          s5=leaf:F32[3072,1,1,1] v=- n=exl3_linear" },
+            Case { what: "exl3_linear at 6 rows over two dims, two chunks", run: Run::Defaults, lks: &[Lk::Exl3Linear],
+                   decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe {
+                       let (x, trellis) = (b.t("x", F32, &[384, 3, 2]), b.t("trellis", I16, &[32, 40, 24]));
+                       let (suh, svh, counters) = (b.t("suh", F32, &[128]), b.t("svh", F32, &[256]),
+                                                   b.t("counters", I32, &[12]));
+                       exl3_linear(&b.r, x, trellis, suh, svh, counters)
+                   },
+                   line: "exl3_linear p=- d=F32[640,6,1,1][4,2560,15360,15360] s0=x s1=trellis s2=suh s3=svh \
+                          s4=counters s5=leaf:F32[18432,1,1,1] v=- n=exl3_linear" },
+            Case { what: "exl3_linear at 8 rows over three dims", run: Run::Defaults, lks: &[Lk::Exl3Linear],
+                   decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe {
+                       let (x, trellis) = (b.t("x", F32, &[384, 2, 2, 2]), b.t("trellis", I16, &[32, 40, 24]));
+                       let (suh, svh, counters) = (b.t("suh", F32, &[128]), b.t("svh", F32, &[256]),
+                                                   b.t("counters", I32, &[12]));
+                       exl3_linear(&b.r, x, trellis, suh, svh, counters)
+                   },
+                   line: "exl3_linear p=- d=F32[640,8,1,1][4,2560,20480,20480] s0=x s1=trellis s2=suh s3=svh \
+                          s4=counters s5=leaf:F32[24576,1,1,1] v=- n=exl3_linear" },
+            Case { what: "exl3_linear at 2 rows", run: Run::Defaults, lks: &[Lk::Exl3Linear],
+                   decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { linear(b, 2, [64, 1536, 256]) },
+                   line: "exl3_linear p=- d=F32[24576,2,1,1][4,98304,196608,196608] s0=x s1=trellis s2=suh s3=svh \
+                          s4=counters s5=leaf:F32[196608,1,1,1] v=- n=exl3_linear" },
+            Case { what: "exl3_linear at 3 rows, more groups than the block cap", run: Run::Defaults,
+                   lks: &[Lk::Exl3Linear], decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { linear(b, 3, [80, 9680, 256]) },
+                   line: "exl3_linear p=- d=F32[154880,3,1,1][4,619520,1858560,1858560] s0=x s1=trellis s2=suh s3=svh \
+                          s4=counters s5=leaf:F32[930816,1,1,1] v=- n=exl3_linear" },
+            Case { what: "exl3_linear at 4 rows, one chunk", run: Run::Defaults, lks: &[Lk::Exl3Linear],
+                   decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { linear(b, 4, [48, 256, 768]) },
+                   line: "exl3_linear p=- d=F32[4096,4,1,1][4,16384,65536,65536] s0=x s1=trellis s2=suh s3=svh \
+                          s4=counters s5=leaf:F32[393216,1,1,1] v=- n=exl3_linear" },
+            Case { what: "exl3_linear at 5 rows, two uneven chunks", run: Run::Defaults, lks: &[Lk::Exl3Linear],
+                   decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { linear(b, 5, [32, 40, 24]) },
+                   line: "exl3_linear p=- d=F32[640,5,1,1][4,2560,12800,12800] s0=x s1=trellis s2=suh s3=svh \
+                          s4=counters s5=leaf:F32[18432,1,1,1] v=- n=exl3_linear" },
+            Case { what: "exl3_linear_ids, an input a token", run: Run::Defaults,
+                   lks: &[Lk::Exl3LinearIds { x_div: 5 }],
+                   decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { linear_ids(b, 1) },
+                   line: "exl3_linear_ids p=05 d=F32[640,5,3,1][4,2560,12800,38400] s0=x s1=trellis s2=suh s3=svh \
+                          s4=counters s5=leaf:F32[61440,1,1,1] s6=ids v=- n=exl3_linear_ids" },
+            Case { what: "exl3_linear_ids, an input a slot", run: Run::Defaults,
+                   lks: &[Lk::Exl3LinearIds { x_div: 1 }],
+                   decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { linear_ids(b, 5) },
+                   line: "exl3_linear_ids p=01 d=F32[640,5,3,1][4,2560,12800,38400] s0=x s1=trellis s2=suh s3=svh \
+                          s4=counters s5=leaf:F32[61440,1,1,1] s6=ids v=- n=exl3_linear_ids" },
+            Case { what: "exl3_linear_ids at a split its slots decide", run: Run::Defaults,
+                   lks: &[Lk::Exl3LinearIds { x_div: 8 }],
+                   decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe {
+                       let (x, ids) = (b.t("x", F32, &[4096, 1, 3]), b.t("ids", I32, &[8, 3]));
+                       let (trellis, suh, svh) = (b.t("trellis", I16, &[48, 128, 256, 9]), b.t("suh", F32, &[96, 9]),
+                                                  b.t("svh", F32, &[192, 9]));
+                       let counters = b.t("counters", I32, &[100]);
+                       exl3_linear_ids(&b.r, x, ids, trellis, suh, svh, counters)
+                   },
+                   line: "exl3_linear_ids p=08 d=F32[2048,8,3,1][4,8192,65536,196608] s0=x s1=trellis s2=suh s3=svh \
+                          s4=counters s5=leaf:F32[196608,1,1,1] s6=ids v=- n=exl3_linear_ids" },
+            Case { what: "exl3_rot, no scale", run: Run::Here,
+                   lks: &[Lk::Exl3Rot { pre: false, post: false, f16: false }], decl: NEW,
+                   call: |b| unsafe { rot(b, false, false, false) },
+                   line: "exl3_rot p=- d=F32[256,3,5,7][4,1024,3072,15360] s0=x v=- n=exl3_rot" },
+            Case { what: "exl3_rot, no scale, f16", run: Run::Here,
+                   lks: &[Lk::Exl3Rot { pre: false, post: false, f16: true }], decl: NEW,
+                   call: |b| unsafe { rot(b, false, false, true) },
+                   line: "exl3_rot p=04 d=F16[256,3,5,7][2,512,1536,7680] s0=x v=- n=exl3_rot" },
+            Case { what: "exl3_rot, pre, f16", run: Run::Here,
+                   lks: &[Lk::Exl3Rot { pre: true, post: false, f16: true }], decl: NEW,
+                   call: |b| unsafe { rot(b, true, false, true) },
+                   line: "exl3_rot p=05 d=F16[256,3,5,7][2,512,1536,7680] s0=x s1=pre v=- n=exl3_rot" },
+            Case { what: "exl3_rot, pre, f32", run: Run::Here,
+                   lks: &[Lk::Exl3Rot { pre: true, post: false, f16: false }], decl: NEW,
+                   call: |b| unsafe { rot(b, true, false, false) },
+                   line: "exl3_rot p=01 d=F32[256,3,5,7][4,1024,3072,15360] s0=x s1=pre v=- n=exl3_rot" },
+            Case { what: "exl3_rot, post in slot 1", run: Run::Here,
+                   lks: &[Lk::Exl3Rot { pre: false, post: true, f16: false }], decl: NEW,
+                   call: |b| unsafe { rot(b, false, true, false) },
+                   line: "exl3_rot p=02 d=F32[256,3,5,7][4,1024,3072,15360] s0=x s1=post v=- n=exl3_rot" },
+            Case { what: "exl3_rot, pre and post, f16", run: Run::Here,
+                   lks: &[Lk::Exl3Rot { pre: true, post: true, f16: true }], decl: NEW,
+                   call: |b| unsafe { rot(b, true, true, true) },
+                   line: "exl3_rot p=07 d=F16[256,3,5,7][2,512,1536,7680] s0=x s1=pre s2=post v=- n=exl3_rot" },
+            Case { what: "exl3_rot of two chunks of columns", run: Run::Here,
+                   lks: &[Lk::Exl3Rot { pre: false, post: false, f16: false }], decl: NEW,
+                   call: |b| unsafe {
+                       let x = b.t("x", F32, &[4096, 3]);
+                       exl3_rot(&b.r, x, None, None, false)
+                   },
+                   line: "exl3_rot p=- d=F32[4096,3,1,1][4,16384,49152,49152] s0=x v=- n=exl3_rot" },
+            Case { what: "exl3_moe_gemm, an input a token", run: Run::Defaults,
+                   lks: &[Lk::Exl3MoeGemm { x_div: 5, v2: true }],
+                   decl: Decl { eff: &[(3, Eff::Scratch), (4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { moe(b, 1, 48, 80, true) },
+                   line: "exl3_moe_gemm p=0500000001 d=F32[1280,5,3,1][4,5120,25600,76800] s0=x s1=trellis s2=ids \
+                          s3=leaf:I32[32,1,1,1] s4=leaf:F16[2880,1,1,1] s5=suh s6=svh v=- n=exl3_moe" },
+            Case { what: "exl3_moe_gemm, an input a slot", run: Run::Defaults,
+                   lks: &[Lk::Exl3MoeGemm { x_div: 1, v2: true }],
+                   decl: Decl { eff: &[(3, Eff::Scratch), (4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { moe(b, 5, 48, 80, true) },
+                   line: "exl3_moe_gemm p=0100000001 d=F32[1280,5,3,1][4,5120,25600,76800] s0=x s1=trellis s2=ids \
+                          s3=leaf:I32[32,1,1,1] s4=leaf:F16[2880,1,1,1] s5=suh s6=svh v=- n=exl3_moe" },
+            Case { what: "exl3_moe_gemm of K 4, which exl3_moe_gemm2 does not take", run: Run::Defaults,
+                   lks: &[Lk::Exl3MoeGemm { x_div: 5, v2: true }],
+                   decl: Decl { eff: &[(3, Eff::Scratch), (4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { moe(b, 1, 64, 24, true) },
+                   line: "exl3_moe_gemm p=0500000001 d=F32[384,5,3,1][4,1536,7680,23040] s0=x s1=trellis s2=ids \
+                          s3=leaf:I32[32,1,1,1] s4=leaf:F16[2880,1,1,1] s5=suh s6=svh v=- n=exl3_moe" },
+            Case { what: "exl3_moe_gemm of 4,096 slots of 4,096 inputs", run: Run::Defaults,
+                   lks: &[Lk::Exl3MoeGemm { x_div: 8, v2: true }],
+                   decl: Decl { eff: &[(3, Eff::Scratch), (4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe {
+                       let (x, ids) = (b.t("x", F32, &[4096, 1, 512]), b.t("ids", I32, &[8, 512]));
+                       let trellis = b.t("trellis", I16, &[48, 128, 256, 288]);
+                       let (suh, svh) = (b.t("suh", F32, &[4096, 288]), b.t("svh", F32, &[2048, 288]));
+                       exl3_moe_gemm(&b.r, x, ids, trellis, suh, svh, true)
+                   },
+                   line: "exl3_moe_gemm p=0800000001 d=F32[2048,8,512,1][4,8192,65536,33554432] s0=x s1=trellis s2=ids \
+                          s3=leaf:I32[4738,1,1,1] s4=leaf:F16[16777216,1,1,1] s5=suh s6=svh v=- n=exl3_moe" },
+            Case { what: "exl3_moe_gemm of K 3 without v2, an input a token", run: Run::MoeGemm1,
+                   lks: &[Lk::Exl3MoeGemm { x_div: 5, v2: false }],
+                   decl: Decl { eff: &[(3, Eff::Scratch), (4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { moe(b, 1, 48, 80, false) },
+                   line: "exl3_moe_gemm p=05 d=F32[1280,5,3,1][4,5120,25600,76800] s0=x s1=trellis s2=ids \
+                          s3=leaf:I32[32,1,1,1] s4=leaf:F16[2880,1,1,1] s5=suh s6=svh v=- n=exl3_moe" },
+            Case { what: "hc_mix below DEC_ROWS rows, split", run: Run::Here,
+                   lks: &[Lk::HcMixPart, Lk::HcMixFin { rms_eps: 1e-6, eps: 2e-5, iters: 20 }], decl: NEW,
+                   call: |b| unsafe { mix(b, 4096, 5) },
+                   line: "hc_mix_fin p=bd378635acc5a73714 d=F32[4116,5,1,1][4,16464,82320,82320] s0=x \
+                          s1=(hc_mix_part p=- d=F32[25,5,64,1][4,100,500,32000] s0=x s1=fn v=- n=hc_mix_part) \
+                          s2=scale s3=base v=- n=hc_mix" },
+            Case { what: "hc_mix at DEC_ROWS rows, split", run: Run::Here,
+                   lks: &[Lk::HcMixPart, Lk::HcMixFin { rms_eps: 1e-6, eps: 2e-5, iters: 20 }], decl: NEW,
+                   call: |b| unsafe { mix(b, 2048, 8) },
+                   line: "hc_mix_fin p=bd378635acc5a73714 d=F32[2068,8,1,1][4,8272,66176,66176] s0=x \
+                          s1=(hc_mix_part p=- d=F32[25,8,64,1][4,100,800,51200] s0=x s1=fn v=- n=hc_mix_part) \
+                          s2=scale s3=base v=- n=hc_mix" },
+            Case { what: "hc_mix past DEC_ROWS rows", run: Run::Here,
+                   lks: &[Lk::HcMix { rms_eps: 1e-6, eps: 2e-5, iters: 20 }], decl: NEW,
+                   call: |b| unsafe { mix(b, 32, 9) },
+                   line: "hc_mix p=bd378635acc5a73714 d=F32[52,9,1,1][4,208,1872,1872] s0=x s1=fn s2=scale s3=base v=- \
+                          n=hc_mix" },
+            Case { what: "hc_mix of whole blocks of the model's width", run: Run::Here,
+                   lks: &[Lk::HcMix { rms_eps: 1e-6, eps: 2e-5, iters: 20 }], decl: NEW,
+                   call: |b| unsafe { mix(b, 4096, 64) },
+                   line: "hc_mix p=bd378635acc5a73714 d=F32[4116,64,1,1][4,16464,1053696,1053696] s0=x s1=fn s2=scale \
+                          s3=base v=- n=hc_mix" },
+            Case { what: "hc_mix of a chunk of the model, its last block filled in part", run: Run::Here,
+                   lks: &[Lk::HcMix { rms_eps: 1e-6, eps: 2e-5, iters: 20 }], decl: NEW,
+                   call: |b| unsafe { mix(b, 4096, 1027) },
+                   line: "hc_mix p=bd378635acc5a73714 d=F32[4116,1027,1,1][4,16464,16908528,16908528] s0=x s1=fn \
+                          s2=scale s3=base v=- n=hc_mix" },
+            Case { what: "exl3_fold", run: Run::Here, lks: &[Lk::Exl3Fold], decl: NEW,
+                   call: |b| unsafe {
+                       let (trellis, suh, svh) = (b.t("trellis", I16, &[48, 40, 24]), b.t("suh", F32, &[96, 4]),
+                                                  b.t("svh", F32, &[128, 5]));
+                       exl3_fold(&b.r, trellis, suh, svh)
+                   },
+                   line: "exl3_fold p=- d=F16[384,640,1,1][2,768,491520,491520] s0=trellis s1=suh s2=svh v=- \
+                          n=exl3_fold" },
+            Case { what: "exl3_fold_t", run: Run::Here, lks: &[Lk::Exl3FoldT], decl: NEW,
+                   call: |b| unsafe {
+                       let (trellis, suh, svh) = (b.t("trellis", I16, &[48, 40, 24]), b.t("suh", F32, &[96, 4]),
+                                                  b.t("svh", F32, &[128, 5]));
+                       exl3_fold_t(&b.r, trellis, suh, svh)
+                   },
+                   line: "exl3_fold_t p=- d=F16[640,384,1,1][2,1280,491520,491520] s0=trellis s1=suh s2=svh v=- \
+                          n=exl3_fold_t" },
+            Case { what: "rms_norm over rows of a wider tensor", run: Run::Here, lks: &[Lk::RmsNorm { eps: 1e-6 }],
+                   decl: NEW,
+                   call: |b| unsafe {
+                       let all = b.t("all", F32, &[80, 30]);
+                       let (x, w) = (b.rows("x", all, &[64, 3, 5, 2], 320, 48), b.t("w", F32, &[16, 4]));
+                       rms_norm(&b.r, x, w, 1e-6)
+                   },
+                   line: "rms_norm p=bd378635 d=F32[64,3,5,2][4,256,768,3840] s0=x s1=w v=- n=rms_norm" },
+            Case { what: "rms_norm_gate", run: Run::Here, lks: &[Lk::RmsNorm { eps: 3e-6 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (x, w) = (b.t("x", F32, &[64, 3, 5, 2]), b.t("w", F32, &[16, 4]));
+                       let gate = b.t("gate", F32, &[64, 3, 5, 2]);
+                       rms_norm_gate(&b.r, x, w, gate, 3e-6)
+                   },
+                   line: "rms_norm p=9c534936 d=F32[64,3,5,2][4,256,768,3840] s0=x s1=w s2=gate v=- n=rms_norm_gate" },
+            Case { what: "rms_norm of one row of a wider tensor", run: Run::Here, lks: &[Lk::RmsNorm { eps: 1e-6 }],
+                   decl: NEW,
+                   call: |b| unsafe {
+                       let all = b.t("all", F32, &[80, 3]);
+                       let (x, w) = (b.rows("x", all, &[48], 320, 16), b.t("w", F32, &[6, 8]));
+                       rms_norm(&b.r, x, w, 1e-6)
+                   },
+                   line: "rms_norm p=bd378635 d=F32[48,1,1,1][4,192,192,192] s0=x s1=w v=- n=rms_norm" },
+            Case { what: "rms_norm over one row a plane of a wider tensor", run: Run::Here,
+                   lks: &[Lk::RmsNorm { eps: 1e-6 }], decl: NEW,
+                   call: |b| unsafe {
+                       let all = b.t("all", F32, &[80, 11]);
+                       let (x, w) = (b.rows("x", all, &[64, 1, 5, 2], 320, 48), b.t("w", F32, &[16, 4]));
+                       rms_norm(&b.r, x, w, 1e-6)
+                   },
+                   line: "rms_norm p=bd378635 d=F32[64,1,5,2][4,256,256,1280] s0=x s1=w v=- n=rms_norm" },
+            Case { what: "rms_norm of rows of 1280 columns", run: Run::Here, lks: &[Lk::RmsNorm { eps: 1e-6 }],
+                   decl: NEW,
+                   call: |b| unsafe {
+                       let (x, w) = (b.t("x", F32, &[1280, 3]), b.t("w", F32, &[640, 2]));
+                       rms_norm(&b.r, x, w, 1e-6)
+                   },
+                   line: "rms_norm p=bd378635 d=F32[1280,3,1,1][4,5120,15360,15360] s0=x s1=w v=- n=rms_norm" },
+            Case { what: "rms_norm_gate of rows of 1280 columns", run: Run::Here, lks: &[Lk::RmsNorm { eps: 3e-6 }],
+                   decl: NEW,
+                   call: |b| unsafe {
+                       let (x, w) = (b.t("x", F32, &[1280, 3]), b.t("w", F32, &[640, 2]));
+                       let gate = b.t("gate", F32, &[1280, 3]);
+                       rms_norm_gate(&b.r, x, w, gate, 3e-6)
+                   },
+                   line: "rms_norm p=9c534936 d=F32[1280,3,1,1][4,5120,15360,15360] s0=x s1=w s2=gate v=- \
+                          n=rms_norm_gate" },
+            Case { what: "kda_gate", run: Run::Here, lks: &[Lk::KdaGate { head_dim: 5, lower: -0.75 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (x, dt_bias, a) = (b.t("x", F32, &[30, 4, 7, 9]), b.t("dt_bias", F32, &[15, 2]),
+                                              b.t("a", F32, &[3, 2]));
+                       let fgb = b.t("fgb", F32, &[10, 253]);
+                       let beta = b.rows("beta", fgb, &[6, 252], 40, 12);
+                       kda_gate(&b.r, x, dt_bias, a, beta, 5, -0.75)
+                   },
+                   line: "kda_gate p=05000000000040bf d=F32[9072,1,1,1][4,36288,36288,36288] s0=x s1=dt_bias s2=a \
+                          s3=beta v=- n=kda_gate" },
+            Case { what: "kda_gate over one row, its beta in a wider one", run: Run::Here,
+                   lks: &[Lk::KdaGate { head_dim: 5, lower: -0.75 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (x, dt_bias, a) = (b.t("x", F32, &[30]), b.t("dt_bias", F32, &[15, 2]),
+                                              b.t("a", F32, &[3, 2]));
+                       let fgb = b.t("fgb", F32, &[10, 2]);
+                       let beta = b.rows("beta", fgb, &[6], 40, 12);
+                       kda_gate(&b.r, x, dt_bias, a, beta, 5, -0.75)
+                   },
+                   line: "kda_gate p=05000000000040bf d=F32[36,1,1,1][4,144,144,144] s0=x s1=dt_bias s2=a s3=beta v=- \
+                          n=kda_gate" },
+            Case { what: "kda_gate of a chunk of the model", run: Run::Here,
+                   lks: &[Lk::KdaGate { head_dim: 128, lower: -5.0 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (x, dt_bias, a) = (b.t("x", F32, &[8192, 1027]), b.t("dt_bias", F32, &[8192]),
+                                              b.t("a", F32, &[64]));
+                       let fgb = b.t("fgb", F32, &[320, 1027]);
+                       let beta = b.rows("beta", fgb, &[64, 1027], 1280, 1024);
+                       kda_gate(&b.r, x, dt_bias, a, beta, 128, -5.0)
+                   },
+                   line: "kda_gate p=800000000000a0c0 d=F32[8478912,1,1,1][4,33915648,33915648,33915648] s0=x \
+                          s1=dt_bias s2=a s3=beta v=- n=kda_gate" },
+            Case { what: "l2_norm", run: Run::Here, lks: &[Lk::L2Norm { eps: 1e-12 }], decl: NEW,
+                   call: |b| unsafe {
+                       let x = b.t("x", F32, &[16, 2, 3, 5]);
+                       l2_norm(&b.r, x, 1e-12)
+                   },
+                   line: "l2_norm p=ccbc8c2b d=F32[16,2,3,5][4,64,128,384] s0=x v=- n=l2_norm" },
+            Case { what: "layer_norm", run: Run::Here, lks: &[Lk::LayerNorm { eps: 1e-5 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (x, w, bias) = (b.t("x", F32, &[16, 3, 5, 7]), b.t("w", F32, &[8, 2]),
+                                           b.t("b", F32, &[2, 8]));
+                       layer_norm(&b.r, x, w, bias, 1e-5)
+                   },
+                   line: "layer_norm p=acc52737 d=F32[16,3,5,7][4,64,192,960] s0=x s1=w s2=b v=- n=layer_norm" },
+            Case { what: "rms_norm_pair", run: Run::Here, lks: &[Lk::RmsNormPair { eps: 1e-6 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (x0, w0) = (b.t("x0", F32, &[20, 6, 7, 9]), b.t("w0", F32, &[4, 5]));
+                       let (x1, w1) = (b.t("x1", F32, &[20, 14, 27]), b.t("w1", F32, &[5, 4]));
+                       rms_norm_pair(&b.r, x0, w0, x1, w1, 1e-6)
+                   },
+                   line: "rms_norm_pair p=bd378635 d=F32[40,378,1,1][4,160,60480,60480] s0=x0 s1=w0 s2=x1 s3=w1 v=- \
+                          n=rms_norm_pair" },
+            Case { what: "rms_norm_pair over rows of two wider tensors", run: Run::Here,
+                   lks: &[Lk::RmsNormPair { eps: 1e-6 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (all0, all1) = (b.t("all0", F32, &[24, 7]), b.t("all1", F32, &[28, 7]));
+                       let (x0, w0) = (b.rows("x0", all0, &[20, 6], 96, 8), b.t("w0", F32, &[4, 5]));
+                       let (x1, w1) = (b.rows("x1", all1, &[20, 6], 112, 12), b.t("w1", F32, &[5, 4]));
+                       rms_norm_pair(&b.r, x0, w0, x1, w1, 1e-6)
+                   },
+                   line: "rms_norm_pair p=bd378635 d=F32[40,6,1,1][4,160,960,960] s0=x0 s1=w0 s2=x1 s3=w1 v=- \
+                          n=rms_norm_pair" },
+            Case { what: "rms_norm_pair of one row of 1280 columns of wider tensors", run: Run::Here,
+                   lks: &[Lk::RmsNormPair { eps: 1e-6 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (all0, all1) = (b.t("all0", F32, &[1300, 2]), b.t("all1", F32, &[1310, 2]));
+                       let (x0, w0) = (b.rows("x0", all0, &[1280], 5200, 8), b.t("w0", F32, &[640, 2]));
+                       let (x1, w1) = (b.rows("x1", all1, &[1280], 5240, 12), b.t("w1", F32, &[2, 640]));
+                       rms_norm_pair(&b.r, x0, w0, x1, w1, 1e-6)
+                   },
+                   line: "rms_norm_pair p=bd378635 d=F32[2560,1,1,1][4,10240,10240,10240] s0=x0 s1=w0 s2=x1 s3=w1 \
+                          v=- n=rms_norm_pair" },
+            Case { what: "embed_q8", run: Run::Here, lks: &[Lk::EmbedQ8], decl: NEW,
+                   call: |b| unsafe {
+                       let (table, ids) = (b.t("table", Q8_0, &[64, 10]), b.t("ids", I32, &[3, 2, 5, 7]));
+                       embed_q8(&b.r, table, ids, 4)
+                   },
+                   line: "embed_q8 p=- d=F32[64,4,210,1][4,256,1024,215040] s0=table s1=ids v=- n=embed_q8" },
+            Case { what: "embed_q8 of a whole number of blocks", run: Run::Here, lks: &[Lk::EmbedQ8], decl: NEW,
+                   call: |b| unsafe {
+                       let (table, ids) = (b.t("table", Q8_0, &[4096, 10]), b.t("ids", I32, &[3]));
+                       embed_q8(&b.r, table, ids, 4)
+                   },
+                   line: "embed_q8 p=- d=F32[4096,4,3,1][4,16384,65536,196608] s0=table s1=ids v=- n=embed_q8" },
+            Case { what: "hc_mean", run: Run::Here, lks: &[Lk::HcMean], decl: NEW,
+                   call: |b| unsafe {
+                       let x = b.t("x", F32, &[32, 4, 3, 2]);
+                       hc_mean(&b.r, x)
+                   },
+                   line: "hc_mean p=- d=F32[32,6,1,1][4,128,768,768] s0=x v=- n=hc_mean" },
+            Case { what: "hc_mean of rows of the model's width", run: Run::Here, lks: &[Lk::HcMean], decl: NEW,
+                   call: |b| unsafe {
+                       let x = b.t("x", F32, &[4096, 4, 1027]);
+                       hc_mean(&b.r, x)
+                   },
+                   line: "hc_mean p=- d=F32[4096,1027,1,1][4,16384,16826368,16826368] s0=x v=- n=hc_mean" },
+            Case { what: "add", run: Run::Here, lks: &[Lk::Add], decl: NEW,
+                   call: |b| unsafe {
+                       let (x, y) = (b.t("a", F32, &[8, 3, 5, 2]), b.t("b", F32, &[8, 3, 5, 2]));
+                       add(&b.r, x, y)
+                   },
+                   line: "add p=- d=F32[8,3,5,2][4,32,96,480] s0=a s1=b v=- n=add" },
+            Case { what: "gather_rows of f16", run: Run::Here, lks: &[Lk::GatherRows], decl: NEW,
+                   call: |b| unsafe {
+                       let (x, idx) = (b.t("x", F16, &[8, 10]), b.t("idx", I32, &[4, 3, 5, 7]));
+                       gather_rows(&b.r, x, idx)
+                   },
+                   line: "gather_rows p=- d=F32[8,420,1,1][4,32,13440,13440] s0=x s1=idx v=- n=gather_rows" },
+            Case { what: "gather_rows of f32 rows of a wider tensor", run: Run::Here, lks: &[Lk::GatherRows], decl: NEW,
+                   call: |b| unsafe {
+                       let all = b.t("all", F32, &[12, 11]);
+                       let (x, idx) = (b.rows("x", all, &[8, 10], 48, 16), b.t("idx", I32, &[4, 3]));
+                       gather_rows(&b.r, x, idx)
+                   },
+                   line: "gather_rows p=- d=F32[8,12,1,1][4,32,384,384] s0=x s1=idx v=- n=gather_rows" },
+            Case { what: "gather_rows of one f32 row of a wider tensor", run: Run::Here, lks: &[Lk::GatherRows],
+                   decl: NEW,
+                   call: |b| unsafe {
+                       let all = b.t("all", F32, &[12, 2]);
+                       let (x, idx) = (b.rows("x", all, &[8], 48, 16), b.t("idx", I32, &[5]));
+                       gather_rows(&b.r, x, idx)
+                   },
+                   line: "gather_rows p=- d=F32[8,5,1,1][4,32,160,160] s0=x s1=idx v=- n=gather_rows" },
+            Case { what: "gather_rows of more rows than a grid takes", run: Run::Here, lks: &[Lk::GatherRows],
+                   decl: NEW,
+                   call: |b| unsafe {
+                       let (x, idx) = (b.t("x", F16, &[4, 10]), b.t("idx", I32, &[70000]));
+                       gather_rows(&b.r, x, idx)
+                   },
+                   line: "gather_rows p=- d=F32[4,70000,1,1][4,16,1120000,1120000] s0=x s1=idx v=- n=gather_rows" },
+            Case { what: "to_f16 of a transpose", run: Run::Here, lks: &[Lk::ToF16], decl: NEW,
+                   call: |b| unsafe {
+                       let x = b.t("x", F32, &[3, 8, 2]);
+                       let xt = b.transposed("xT", x);
+                       to_f16(&b.r, xt)
+                   },
+                   line: "to_f16 p=- d=F16[8,3,2,1][2,16,48,96] s0=xT v=- n=to_f16" },
+            Case { what: "widen", run: Run::Here, lks: &[Lk::Widen], decl: NEW,
+                   call: |b| unsafe {
+                       let y = b.t("y", F16, &[8, 3, 5, 2]);
+                       widen(&b.r, y)
+                   },
+                   line: "widen p=- d=F32[8,3,5,2][4,32,96,480] s0=y v=- n=widen" },
+            Case { what: "copy into every other row of two planes", run: Run::Here, lks: &[Lk::Copy],
+                   decl: Decl { eff: &[(1, Eff::Out)], out: Out::Alias(1), dst: DstEff::Full },
+                   call: |b| unsafe {
+                       let (a, dst) = (b.t("a", F32, &[24]), b.t("dst", F32, &[10, 6, 5]));
+                       let part = b.rows("dst.part", dst, &[4, 3, 2], 80, 52);
+                       copy(&b.r, a, part)
+                   },
+                   line: "copy p=- d=F32[4,3,2,1][4,80,240,480] s0=a s1=dst.part v=dst+52 n=copy" },
+            Case { what: "copy of f32 into f16", run: Run::Here, lks: &[Lk::Copy],
+                   decl: Decl { eff: &[(1, Eff::Out)], out: Out::Alias(1), dst: DstEff::Full },
+                   call: |b| unsafe {
+                       let (a, dst) = (b.t("a", F32, &[24, 10]), b.t("dst", F16, &[8, 3, 5, 2]));
+                       copy(&b.r, a, dst)
+                   },
+                   line: "copy p=- d=F16[8,3,5,2][2,16,48,240] s0=a s1=dst v=dst+0 n=copy" },
+            Case { what: "cast to f16", run: Run::Here, lks: &[Lk::Copy], decl: NEW,
+                   call: |b| unsafe {
+                       let a = b.t("a", F32, &[8, 3, 5, 2]);
+                       cast(&b.r, a, Ty::F16)
+                   },
+                   line: "copy p=- d=F16[8,3,5,2][2,16,48,240] s0=a v=- n=cast" },
+            Case { what: "cast to f32", run: Run::Here, lks: &[Lk::Copy], decl: NEW,
+                   call: |b| unsafe {
+                       let a = b.t("a", F16, &[8, 3, 5, 2]);
+                       cast(&b.r, a, Ty::F32)
+                   },
+                   line: "copy p=- d=F32[8,3,5,2][4,32,96,480] s0=a v=- n=cast" },
+            Case { what: "set_rows at i32 rows", run: Run::Here, lks: &[Lk::SetRows],
+                   decl: Decl { eff: &[(0, Eff::OutPart)], out: Out::Alias(0), dst: DstEff::Part },
+                   call: |b| unsafe {
+                       let (a, rows) = (b.t("cache", F16, &[16, 10, 6, 7]), b.t("rows", F32, &[16, 5, 6, 7]));
+                       let idx = b.t("idx", I32, &[5, 3]);
+                       set_rows(&b.r, a, rows, idx)
+                   },
+                   line: "set_rows p=- d=F16[16,10,6,7][2,32,320,1920] s0=cache s1=rows s2=idx v=cache+0 n=set_rows" },
+            Case { what: "set_rows at i64 rows", run: Run::Here, lks: &[Lk::SetRows],
+                   decl: Decl { eff: &[(0, Eff::OutPart)], out: Out::Alias(0), dst: DstEff::Part },
+                   call: |b| unsafe {
+                       let (a, rows) = (b.t("cache", F32, &[16, 10, 6, 7]), b.t("rows", F32, &[16, 5, 6, 7]));
+                       let idx = b.t("idx", I64, &[5, 3]);
+                       set_rows(&b.r, a, rows, idx)
+                   },
+                   line: "set_rows p=- d=F32[16,10,6,7][4,64,640,3840] s0=cache s1=rows s2=idx v=cache+0 n=set_rows" },
+            Case { what: "set_rows of f32 at i32 rows", run: Run::Here, lks: &[Lk::SetRows],
+                   decl: Decl { eff: &[(0, Eff::OutPart)], out: Out::Alias(0), dst: DstEff::Part },
+                   call: |b| unsafe {
+                       let (a, rows) = (b.t("cache", F32, &[16, 10, 6, 7]), b.t("rows", F32, &[16, 5, 6, 7]));
+                       let idx = b.t("idx", I32, &[5, 3]);
+                       set_rows(&b.r, a, rows, idx)
+                   },
+                   line: "set_rows p=- d=F32[16,10,6,7][4,64,640,3840] s0=cache s1=rows s2=idx v=cache+0 n=set_rows" },
+            Case { what: "set_rows of f16 at i64 rows", run: Run::Here, lks: &[Lk::SetRows],
+                   decl: Decl { eff: &[(0, Eff::OutPart)], out: Out::Alias(0), dst: DstEff::Part },
+                   call: |b| unsafe {
+                       let (a, rows) = (b.t("cache", F16, &[16, 10, 6, 7]), b.t("rows", F32, &[16, 5, 6, 7]));
+                       let idx = b.t("idx", I64, &[5, 3]);
+                       set_rows(&b.r, a, rows, idx)
+                   },
+                   line: "set_rows p=- d=F16[16,10,6,7][2,32,320,1920] s0=cache s1=rows s2=idx v=cache+0 n=set_rows" },
+            Case { what: "set_rows at i32 rows into a view of a cache", run: Run::Here, lks: &[Lk::SetRows],
+                   decl: Decl { eff: &[(0, Eff::OutPart)], out: Out::Alias(0), dst: DstEff::Part },
+                   call: |b| unsafe {
+                       let cache = b.t("cache", F16, &[24, 40]);
+                       let (a, rows) = (b.rows("cache.part", cache, &[16, 10], 48, 96), b.t("rows", F32, &[16, 5]));
+                       let idx = b.t("idx", I32, &[5]);
+                       set_rows(&b.r, a, rows, idx)
+                   },
+                   line: "set_rows p=- d=F16[16,10,1,1][2,48,480,480] s0=cache.part s1=rows s2=idx v=cache+96 \
+                          n=set_rows" },
+            Case { what: "scale", run: Run::Here, lks: &[Lk::Scale { s: 0.125 }], decl: NEW,
+                   call: |b| unsafe {
+                       let a = b.t("a", F32, &[8, 3, 5, 2]);
+                       scale(&b.r, a, 0.125)
+                   },
+                   line: "scale p=0000003e d=F32[8,3,5,2][4,32,96,480] s0=a v=- n=scale" },
+            Case { what: "mmv", run: Run::Here, lks: &[Lk::Mmv], decl: NEW,
+                   call: |b| unsafe {
+                       let (w, x) = (b.t("w", F16, &[16, 6, 3]), b.t("x", F32, &[16, 2, 3]));
+                       mmv(&b.r, w, x)
+                   },
+                   line: "mmv p=- d=F32[6,2,3,1][4,24,48,144] s0=w s1=x v=- n=mmv" },
+            Case { what: "mmv of an f32 weight", run: Run::Here, lks: &[Lk::Mmv], decl: NEW,
+                   call: |b| unsafe {
+                       let (w, x) = (b.t("w", F32, &[16, 6, 3]), b.t("x", F32, &[16, 2, 3]));
+                       mmv(&b.r, w, x)
+                   },
+                   line: "mmv p=- d=F32[6,2,3,1][4,24,48,144] s0=w s1=x v=- n=mmv" },
+            Case { what: "mmv of rows of 130, a wider block", run: Run::Here, lks: &[Lk::Mmv], decl: NEW,
+                   call: |b| unsafe {
+                       let (w, x) = (b.t("w", F16, &[130, 6, 3]), b.t("x", F32, &[130, 2, 3]));
+                       mmv(&b.r, w, x)
+                   },
+                   line: "mmv p=- d=F32[6,2,3,1][4,24,48,144] s0=w s1=x v=- n=mmv" },
+            Case { what: "softmax_rows", run: Run::Here, lks: &[Lk::SoftmaxRows { scale: 0.0625, per_mask: 6 }],
+                   decl: NEW,
+                   call: |b| unsafe {
+                       let (x, mask) = (b.t("x", F32, &[16, 3, 4, 5]), b.t("mask", F32, &[20, 11]));
+                       softmax_rows(&b.r, x, mask, 0.0625, 6)
+                   },
+                   line: "softmax_rows p=0000803d06 d=F32[16,3,4,5][4,64,192,768] s0=x s1=mask v=- n=softmax_rows" },
+            Case { what: "softmax_rows under mask rows of a wider tensor", run: Run::Here,
+                   lks: &[Lk::SoftmaxRows { scale: 0.0625, per_mask: 6 }], decl: NEW,
+                   call: |b| unsafe {
+                       let all = b.t("all", F32, &[24, 12]);
+                       let (x, mask) = (b.t("x", F32, &[16, 3, 4, 5]), b.rows("mask", all, &[20, 11], 96, 8));
+                       softmax_rows(&b.r, x, mask, 0.0625, 6)
+                   },
+                   line: "softmax_rows p=0000803d06 d=F32[16,3,4,5][4,64,192,768] s0=x s1=mask v=- n=softmax_rows" },
+            Case { what: "softmax_rows under one mask row of a wider tensor", run: Run::Here,
+                   lks: &[Lk::SoftmaxRows { scale: 0.0625, per_mask: 60 }], decl: NEW,
+                   call: |b| unsafe {
+                       let all = b.t("all", F32, &[24, 3]);
+                       let (x, mask) = (b.t("x", F32, &[16, 3, 4, 5]), b.rows("mask", all, &[20], 96, 8));
+                       softmax_rows(&b.r, x, mask, 0.0625, 60)
+                   },
+                   line: "softmax_rows p=0000803d3c d=F32[16,3,4,5][4,64,192,768] s0=x s1=mask v=- n=softmax_rows" },
+            Case { what: "cont of an f32 transpose", run: Run::Here, lks: &[Lk::Cont], decl: NEW,
+                   call: |b| unsafe {
+                       let x = b.t("x", F32, &[3, 8, 5]);
+                       let xt = b.transposed("xT", x);
+                       cont(&b.r, xt)
+                   },
+                   line: "cont p=- d=F32[8,3,5,1][4,32,96,480] s0=xT v=- n=cont" },
+            Case { what: "cont of an f32 permute of its last two dims", run: Run::Here, lks: &[Lk::Cont], decl: NEW,
+                   call: |b| unsafe {
+                       let x = b.t("x", F32, &[8, 3, 5]);
+                       let xp = b.r.permute(x, [0, 2, 1, 3]).expect("a permute");
+                       let xp = b.label("xP", xp);
+                       cont(&b.r, xp)
+                   },
+                   line: "cont p=- d=F32[8,5,3,1][4,32,160,480] s0=xP v=- n=cont" },
+            Case { what: "cont of an f32 permute of its last two dims, one row a plane", run: Run::Here,
+                   lks: &[Lk::Cont], decl: NEW,
+                   call: |b| unsafe {
+                       let x = b.t("x", F32, &[8, 3]);
+                       let xp = b.r.permute(x, [0, 2, 1, 3]).expect("a permute");
+                       let xp = b.label("xP", xp);
+                       cont(&b.r, xp)
+                   },
+                   line: "cont p=- d=F32[8,1,3,1][4,32,32,96] s0=xP v=- n=cont" },
+            Case { what: "cont of an f32 transpose of four dims, a cast", run: Run::Here, lks: &[Lk::Copy], decl: NEW,
+                   call: |b| unsafe {
+                       let x = b.t("x", F32, &[3, 8, 5, 2]);
+                       let xt = b.transposed("xT", x);
+                       cont(&b.r, xt)
+                   },
+                   line: "copy p=- d=F32[8,3,5,2][4,32,96,480] s0=xT v=- n=cast" },
+            Case { what: "cont of an f16 transpose, a cast", run: Run::Here, lks: &[Lk::Copy], decl: NEW,
+                   call: |b| unsafe {
+                       let x = b.t("x", F16, &[3, 8, 5, 2]);
+                       let xt = b.transposed("xT", x);
+                       cont(&b.r, xt)
+                   },
+                   line: "copy p=- d=F16[8,3,5,2][2,16,48,240] s0=xT v=- n=cast" },
+            Case { what: "cont of an f16 transpose of three dims, a cast", run: Run::Here, lks: &[Lk::Copy],
+                   decl: NEW,
+                   call: |b| unsafe {
+                       let x = b.t("x", F16, &[3, 8, 5]);
+                       let xt = b.transposed("xT", x);
+                       cont(&b.r, xt)
+                   },
+                   line: "copy p=- d=F16[8,3,5,1][2,16,48,240] s0=xT v=- n=cast" },
+            Case { what: "concat_rows", run: Run::Here, lks: &[Lk::ConcatRows], decl: NEW,
+                   call: |b| unsafe {
+                       let (x, y) = (b.t("a", F32, &[8, 2]), b.t("b", F32, &[8, 3]));
+                       concat_rows(&b.r, x, y)
+                   },
+                   line: "concat_rows p=- d=F32[8,5,1,1][4,32,160,160] s0=a s1=b v=- n=concat_rows" },
+            Case { what: "sel_expand, the cells", run: Run::Here, lks: &[Lk::SelExpand { mode: 0, kpool: 4 }],
+                   decl: NEW, call: |b| unsafe { sel(b, 0, false) },
+                   line: "sel_expand p=0000000004 d=I32[27,315,1,1][4,108,34020,34020] s0=sel s1=pc_i s2=pc_f \
+                          s3=tail_i s4=tail_f s5=pos v=- n=sel_cells" },
+            Case { what: "sel_expand, the cells, a cbase", run: Run::Here, lks: &[Lk::SelExpand { mode: 0, kpool: 4 }],
+                   decl: NEW, call: |b| unsafe { sel(b, 0, true) },
+                   line: "sel_expand p=0000000004 d=I32[27,315,1,1][4,108,34020,34020] s0=sel s1=pc_i s2=pc_f \
+                          s3=tail_i s4=tail_f s5=pos s6=cbase v=- n=sel_cells" },
+            Case { what: "sel_expand, the mask", run: Run::Here, lks: &[Lk::SelExpand { mode: 1, kpool: 4 }],
+                   decl: NEW, call: |b| unsafe { sel(b, 1, false) },
+                   line: "sel_expand p=0100000004 d=F32[27,315,1,1][4,108,34020,34020] s0=sel s1=pc_i s2=pc_f \
+                          s3=tail_i s4=tail_f s5=pos v=- n=sel_mask" },
+            Case { what: "sel_expand, the mask, a cbase", run: Run::Here, lks: &[Lk::SelExpand { mode: 1, kpool: 4 }],
+                   decl: NEW, call: |b| unsafe { sel(b, 1, true) },
+                   line: "sel_expand p=0100000004 d=F32[27,315,1,1][4,108,34020,34020] s0=sel s1=pc_i s2=pc_f \
+                          s3=tail_i s4=tail_f s5=pos s6=cbase v=- n=sel_mask" },
+            Case { what: "sel_expand, visible", run: Run::Here, lks: &[Lk::SelExpand { mode: 2, kpool: 4 }],
+                   decl: NEW, call: |b| unsafe { sel(b, 2, false) },
+                   line: "sel_expand p=0200000004 d=F32[27,315,1,1][4,108,34020,34020] s0=sel s1=pc_i s2=pc_f \
+                          s3=tail_i s4=tail_f s5=pos v=- n=sel_valid" },
+            Case { what: "sel_expand, visible, a cbase", run: Run::Here, lks: &[Lk::SelExpand { mode: 2, kpool: 4 }],
+                   decl: NEW, call: |b| unsafe { sel(b, 2, true) },
+                   line: "sel_expand p=0200000004 d=F32[27,315,1,1][4,108,34020,34020] s0=sel s1=pc_i s2=pc_f \
+                          s3=tail_i s4=tail_f s5=pos s6=cbase v=- n=sel_valid" },
+            Case { what: "sel_expand of the model's 512 pools, the cells, a cbase", run: Run::Here,
+                   lks: &[Lk::SelExpand { mode: 0, kpool: 4 }], decl: NEW,
+                   call: |b| unsafe { sel_model(b, 0, true) },
+                   line: "sel_expand p=0000000004 d=I32[2051,1027,1,1][4,8204,8425508,8425508] s0=sel s1=pc_i s2=pc_f \
+                          s3=tail_i s4=tail_f s5=pos s6=cbase v=- n=sel_cells" },
+            Case { what: "sel_expand of the model's 512 pools, the mask", run: Run::Here,
+                   lks: &[Lk::SelExpand { mode: 1, kpool: 4 }], decl: NEW,
+                   call: |b| unsafe { sel_model(b, 1, false) },
+                   line: "sel_expand p=0100000004 d=F32[2051,1027,1,1][4,8204,8425508,8425508] s0=sel s1=pc_i s2=pc_f \
+                          s3=tail_i s4=tail_f s5=pos v=- n=sel_mask" },
+            Case { what: "gdn_scan", run: Run::Here, lks: &[Lk::GdnScan { kslots: 5 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (q, k, v) = (b.t("q", F32, &[128, 2, 3]), b.t("k", F32, &[128, 2, 3]),
+                                        b.t("v", F32, &[128, 2, 3]));
+                       let (g, beta) = (b.t("g", F32, &[128, 6]), b.t("beta", F32, &[1, 6]));
+                       let state = b.t("state", F32, &[32768]);
+                       gdn_scan(&b.r, q, k, v, g, beta, state, 5)
+                   },
+                   line: "gdn_scan p=05 d=F32[256,643,1,1][4,1024,658432,658432] s0=q s1=k s2=v s3=g s4=beta s5=state \
+                          v=- n=gdn_scan" },
+            Case { what: "gdn_scan of a chunk of the model, its v a view, one state kept", run: Run::Here,
+                   lks: &[Lk::GdnScan { kslots: 1 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (q, k, all) = (b.t("q", F32, &[128, 64, 1027]), b.t("k", F32, &[128, 64, 1027]),
+                                          b.t("all", F32, &[24576, 1028]));
+                       let v = b.strided("v", all, [128, 64, 1027, 1], [640, 98304, 98304 * 1027]);
+                       let (g, beta) = (b.t("g", F32, &[128, 64, 1027]), b.t("beta", F32, &[1, 64, 1027]));
+                       let state = b.t("state", F32, &[16384, 64]);
+                       gdn_scan(&b.r, q, k, v, g, beta, state, 1)
+                   },
+                   line: "gdn_scan p=01 d=F32[8192,1155,1,1][4,32768,37847040,37847040] s0=q s1=k s2=v s3=g s4=beta \
+                          s5=state v=- n=gdn_scan" },
+            Case { what: "indexer_pool", run: Run::Here, lks: &[Lk::IndexerPool], decl: NEW,
+                   call: |b| unsafe {
+                       let (key, gate) = (b.t("key", F16, &[16, 40]), b.t("gate", F16, &[16, 40]));
+                       let (ape, cells) = (b.t("ape", F32, &[32, 2]), b.t("cells", I32, &[3, 5, 2, 6]));
+                       indexer_pool(&b.r, key, gate, ape, cells)
+                   },
+                   line: "indexer_pool p=- d=F32[16,45,1,1][4,64,2880,2880] s0=key s1=gate s2=ape s3=cells v=- \
+                          n=indexer_pool" },
+            Case { what: "indexer_pool of a chunk of the model over rows of wider caches", run: Run::Here,
+                   lks: &[Lk::IndexerPool], decl: NEW,
+                   call: |b| unsafe {
+                       let (keys, gates) = (b.t("keys", F16, &[160, 2049]), b.t("gates", F16, &[160, 2049]));
+                       let (key, gate) = (b.rows("key", keys, &[128, 2048], 320, 8),
+                                          b.rows("gate", gates, &[128, 2048], 320, 8));
+                       let (ape, cells) = (b.t("ape", F32, &[128, 4]), b.t("cells", I32, &[4, 511]));
+                       indexer_pool(&b.r, key, gate, ape, cells)
+                   },
+                   line: "indexer_pool p=- d=F32[128,511,1,1][4,512,261632,261632] s0=key s1=gate s2=ape s3=cells v=- \
+                          n=indexer_pool" },
+            Case { what: "kda_conv_win", run: Run::Here, lks: &[Lk::KdaConvWin], decl: NEW,
+                   call: |b| unsafe {
+                       let (win, w) = (b.t("win", F32, &[4, 6, 7]), b.t("w", F32, &[4, 3, 2]));
+                       kda_conv_win(&b.r, win, w)
+                   },
+                   line: "kda_conv_win p=- d=F32[6,7,1,1][4,24,168,168] s0=win s1=w v=- n=kda_conv_win" },
+            Case { what: "kda_conv_win of the model's channels", run: Run::Here, lks: &[Lk::KdaConvWin], decl: NEW,
+                   call: |b| unsafe {
+                       let (win, w) = (b.t("win", F32, &[4, 24576, 8]), b.t("w", F32, &[4, 24576]));
+                       kda_conv_win(&b.r, win, w)
+                   },
+                   line: "kda_conv_win p=- d=F32[24576,8,1,1][4,98304,786432,786432] s0=win s1=w v=- n=kda_conv_win" },
+            Case { what: "kda_conv of f16", run: Run::Here, lks: &[Lk::KdaConv], decl: NEW,
+                   call: |b| unsafe {
+                       let (qkv, state, w) = (b.t("qkv", F16, &[6, 5, 7, 8]), b.t("state", F32, &[9, 2]),
+                                              b.t("w", F32, &[4, 3, 2]));
+                       kda_conv(&b.r, qkv, state, w)
+                   },
+                   line: "kda_conv p=- d=F32[6,280,1,1][4,24,6720,6720] s0=qkv s1=state s2=w v=- n=kda_conv" },
+            Case { what: "kda_conv of f32, the model's channels", run: Run::Here, lks: &[Lk::KdaConv], decl: NEW,
+                   call: |b| unsafe {
+                       let (qkv, state, w) = (b.t("qkv", F32, &[24576, 1027]), b.t("state", F32, &[3, 24576]),
+                                              b.t("w", F32, &[4, 24576]));
+                       kda_conv(&b.r, qkv, state, w)
+                   },
+                   line: "kda_conv p=- d=F32[24576,1027,1,1][4,98304,100958208,100958208] s0=qkv s1=state s2=w v=- \
+                          n=kda_conv" },
+            Case { what: "kda_keep", run: Run::Here, lks: &[Lk::KdaKeep { end: 2 }],
+                   decl: Decl { eff: &[(2, Eff::Order)], ..NEW },
+                   call: |b| unsafe {
+                       let (qkv, state, after) = (b.t("qkv", F32, &[6, 5, 7, 8]), b.t("state", F32, &[18]),
+                                                  b.t("after", F32, &[9]));
+                       kda_keep(&b.r, qkv, state, after, 2)
+                   },
+                   line: "kda_keep p=02 d=F32[3,6,1,1][4,12,72,72] s0=qkv s1=state s2=after v=- n=kda_keep" },
+            Case { what: "kda_keep of f16", run: Run::Here, lks: &[Lk::KdaKeep { end: 4 }],
+                   decl: Decl { eff: &[(2, Eff::Order)], ..NEW },
+                   call: |b| unsafe {
+                       let (qkv, state, after) = (b.t("qkv", F16, &[6, 5]), b.t("state", F32, &[18]),
+                                                  b.t("after", F32, &[9]));
+                       kda_keep(&b.r, qkv, state, after, 4)
+                   },
+                   line: "kda_keep p=04 d=F32[3,6,1,1][4,12,72,72] s0=qkv s1=state s2=after v=- n=kda_keep" },
+            Case { what: "kda_keep of the model's channels, to the last row", run: Run::Here,
+                   lks: &[Lk::KdaKeep { end: 5 }], decl: Decl { eff: &[(2, Eff::Order)], ..NEW },
+                   call: |b| unsafe {
+                       let (qkv, state, after) = (b.t("qkv", F32, &[24576, 5]), b.t("state", F32, &[3, 24576]),
+                                                  b.t("after", F32, &[9]));
+                       kda_keep(&b.r, qkv, state, after, 5)
+                   },
+                   line: "kda_keep p=05 d=F32[3,24576,1,1][4,12,294912,294912] s0=qkv s1=state s2=after v=- \
+                          n=kda_keep" },
+            Case { what: "hc_post of f16", run: Run::Here, lks: &[Lk::HcPost], decl: NEW,
+                   call: |b| unsafe {
+                       let (x, residual) = (b.t("x", F16, &[32, 3]), b.t("residual", F32, &[32, 5, 3]));
+                       let (post, comb) = (b.t("post", F32, &[15]), b.t("comb", F32, &[75]));
+                       hc_post(&b.r, x, residual, post, comb)
+                   },
+                   line: "hc_post p=- d=F32[32,5,3,1][4,128,640,1920] s0=x s1=residual s2=post s3=comb v=- n=hc_post" },
+            Case { what: "hc_post of f32, each source at strides of its own", run: Run::Here, lks: &[Lk::HcPost],
+                   decl: NEW,
+                   call: |b| unsafe {
+                       let (xs, posts) = (b.t("xs", F32, &[4100, 1027]), b.t("posts", F32, &[9, 1027]));
+                       let x = b.rows("x", xs, &[4096, 1027], 16400, 8);
+                       let residual = b.t("residual", F32, &[4096, 4, 1027]);
+                       let (post, comb) = (b.rows("post", posts, &[4, 1027], 36, 8), b.t("comb", F32, &[4, 4, 1027]));
+                       let comb = b.transposed("combT", comb);
+                       hc_post(&b.r, x, residual, post, comb)
+                   },
+                   line: "hc_post p=- d=F32[4096,4,1027,1][4,16384,65536,67305472] s0=x s1=residual s2=post s3=combT \
+                          v=- n=hc_post" },
+            Case { what: "moe_router, the ids", run: Run::Here,
+                   lks: &[Lk::MoeRouter { n_used: 8, clamp: 30.5, scale: 2.5 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (logits, bias) = (b.t("logits", F32, &[288, 3, 2, 5]), b.t("bias", F32, &[288]));
+                       moe_router(&b.r, logits, bias, 8, 30.5, 2.5, true)
+                   },
+                   line: "moe_router p=080000000000f44100002040 d=I32[8,30,1,1][4,32,960,960] s0=logits s1=bias v=- \
+                          n=moe_router_ids" },
+            Case { what: "moe_router, the weights", run: Run::Here,
+                   lks: &[Lk::MoeRouter { n_used: 8, clamp: 30.5, scale: 2.5 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (logits, bias) = (b.t("logits", F32, &[288, 3, 2, 5]), b.t("bias", F32, &[288]));
+                       moe_router(&b.r, logits, bias, 8, 30.5, 2.5, false)
+                   },
+                   line: "moe_router p=080000000000f44100002040 d=F32[1,8,30,1][4,4,32,960] s0=logits s1=bias v=- \
+                          n=moe_router_w" },
+            Case { what: "moe_combine", run: Run::Here, lks: &[Lk::MoeCombine], decl: NEW,
+                   call: |b| unsafe {
+                       let (d, w, s) = (b.t("d", F32, &[16, 4, 3, 2]), b.t("w", F32, &[24]), b.t("s", F32, &[96]));
+                       moe_combine(&b.r, d, w, s)
+                   },
+                   line: "moe_combine p=- d=F32[16,6,1,1][4,64,384,384] s0=d s1=w s2=s v=- n=moe_combine" },
+            Case { what: "moe_combine of a whole number of blocks", run: Run::Here, lks: &[Lk::MoeCombine], decl: NEW,
+                   call: |b| unsafe {
+                       let (d, w, s) = (b.t("d", F32, &[128, 4, 8]), b.t("w", F32, &[32]), b.t("s", F32, &[1024]));
+                       moe_combine(&b.r, d, w, s)
+                   },
+                   line: "moe_combine p=- d=F32[128,8,1,1][4,512,4096,4096] s0=d s1=w s2=s v=- n=moe_combine" },
+            Case { what: "swiglu of f16", run: Run::Here, lks: &[Lk::Swiglu { limit: 7.0 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (g, u) = (b.t("g", F16, &[16, 3, 5, 2]), b.t("u", F16, &[16, 3, 5, 2]));
+                       swiglu(&b.r, g, u, 7.0)
+                   },
+                   line: "swiglu p=0000e040 d=F16[16,3,5,2][2,32,96,480] s0=g s1=u v=- n=swiglu" },
+            Case { what: "swiglu of f32", run: Run::Here, lks: &[Lk::Swiglu { limit: 7.0 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (g, u) = (b.t("g", F32, &[16, 3, 5, 2]), b.t("u", F32, &[16, 3, 5, 2]));
+                       swiglu(&b.r, g, u, 7.0)
+                   },
+                   line: "swiglu p=0000e040 d=F32[16,3,5,2][4,64,192,960] s0=g s1=u v=- n=swiglu" },
+            Case { what: "dense_gemm", run: Run::Here, lks: &[Lk::DenseGemm], decl: NEW,
+                   call: |b| unsafe {
+                       let (w, x) = (b.t("w", F16, &[16, 8]), b.t("x", F16, &[16, 3, 5, 2]));
+                       dense_gemm(&b.r, w, x)
+                   },
+                   line: "dense_gemm p=- d=F32[8,3,5,2][4,32,96,480] s0=w s1=x v=- n=dense_gemm" },
+            Case { what: "dense_gemm_rb, TN, f16", run: Run::Here, lks: &[Lk::DenseGemmRb { nn: false, f32acc: false }],
+                   decl: NEW, call: |b| unsafe { rb(b, false, false) },
+                   line: "dense_gemm_rb p=- d=F16[8,3,5,2][2,16,48,240] s0=w s1=x v=- n=dense_gemm_rb" },
+            Case { what: "dense_gemm_rb, TN, f32", run: Run::Here, lks: &[Lk::DenseGemmRb { nn: false, f32acc: true }],
+                   decl: NEW, call: |b| unsafe { rb(b, false, true) },
+                   line: "dense_gemm_rb p=0001 d=F16[8,3,5,2][2,16,48,240] s0=w s1=x v=- n=dense_gemm_rb" },
+            Case { what: "dense_gemm_rb, NN, f16", run: Run::Here, lks: &[Lk::DenseGemmRb { nn: true, f32acc: false }],
+                   decl: NEW, call: |b| unsafe { rb(b, true, false) },
+                   line: "dense_gemm_rb p=01 d=F16[8,3,5,2][2,16,48,240] s0=w s1=x v=- n=dense_gemm_rb" },
+            Case { what: "dense_gemm_rb, NN, f32", run: Run::Here, lks: &[Lk::DenseGemmRb { nn: true, f32acc: true }],
+                   decl: NEW, call: |b| unsafe { rb(b, true, true) },
+                   line: "dense_gemm_rb p=0101 d=F16[8,3,5,2][2,16,48,240] s0=w s1=x v=- n=dense_gemm_rb" },
+            Case { what: "dense_gemm of a chunk of the model", run: Run::Here, lks: &[Lk::DenseGemm], decl: NEW,
+                   call: |b| unsafe { product(b, dense_gemm, F16, &[4096, 2048], &[4096, 1027]) },
+                   line: "dense_gemm p=- d=F32[2048,1027,1,1][4,8192,8413184,8413184] s0=a s1=b v=- n=dense_gemm" },
+            Case { what: "dense_gemm of the head", run: Run::Here, lks: &[Lk::DenseGemm], decl: NEW,
+                   call: |b| unsafe { product(b, dense_gemm, F16, &[4096, 154880], &[4096, 1027]) },
+                   line: "dense_gemm p=- d=F32[154880,1027,1,1][4,619520,636247040,636247040] s0=a s1=b v=- \
+                          n=dense_gemm" },
+            Case { what: "dense_gemm_rb of a chunk of the model, NN, f32", run: Run::Here,
+                   lks: &[Lk::DenseGemmRb { nn: true, f32acc: true }], decl: NEW,
+                   call: |b| unsafe {
+                       product(b, |r, w, x| dense_gemm_rb(r, w, x, true, true), F16, &[4096, 2048], &[2048, 1027])
+                   },
+                   line: "dense_gemm_rb p=0101 d=F16[4096,1027,1,1][2,8192,8413184,8413184] s0=a s1=b v=- \
+                          n=dense_gemm_rb" },
+            Case { what: "dense_gemm_rb of a chunk of the model, TN, f16", run: Run::Here,
+                   lks: &[Lk::DenseGemmRb { nn: false, f32acc: false }], decl: NEW,
+                   call: |b| unsafe {
+                       product(b, |r, w, x| dense_gemm_rb(r, w, x, false, false), F16, &[12288, 4096], &[12288, 1027])
+                   },
+                   line: "dense_gemm_rb p=- d=F16[4096,1027,1,1][2,8192,8413184,8413184] s0=a s1=b v=- \
+                          n=dense_gemm_rb" },
+            Case { what: "dense_gemm_rb of the head, NN, f16", run: Run::Here,
+                   lks: &[Lk::DenseGemmRb { nn: true, f32acc: false }], decl: NEW,
+                   call: |b| unsafe {
+                       product(b, |r, w, x| dense_gemm_rb(r, w, x, true, false), F16, &[154880, 4096], &[4096, 1027])
+                   },
+                   line: "dense_gemm_rb p=01 d=F16[154880,1027,1,1][2,309760,318123520,318123520] s0=a s1=b v=- \
+                          n=dense_gemm_rb" },
+            Case { what: "sgemm of a token's keys by its queries", run: Run::Here, lks: &[Lk::Sgemm], decl: NEW,
+                   call: |b| unsafe { product(b, sgemm, F32, &[512, 2051], &[512, 64]) },
+                   line: "sgemm p=- d=F32[2051,64,1,1][4,8204,525056,525056] s0=a s1=b v=- n=sgemm" },
+            Case { what: "sgemm of the values of 4 tokens", run: Run::Here, lks: &[Lk::Sgemm], decl: NEW,
+                   call: |b| unsafe { product(b, sgemm, F32, &[2051, 512, 4], &[2051, 64, 4]) },
+                   line: "sgemm p=- d=F32[512,64,4,1][4,2048,131072,524288] s0=a s1=b v=- n=sgemm" },
+            Case { what: "sgemm of the router over a chunk", run: Run::Here, lks: &[Lk::Sgemm], decl: NEW,
+                   call: |b| unsafe { product(b, sgemm, F32, &[4096, 288], &[4096, 1027]) },
+                   line: "sgemm p=- d=F32[288,1027,1,1][4,1152,1183104,1183104] s0=a s1=b v=- n=sgemm" },
+            Case { what: "sgemm of one batch, its dim 3 at a stride of its own", run: Run::Here, lks: &[Lk::Sgemm],
+                   decl: NEW,
+                   call: |b| unsafe {
+                       let a = apart(b, "a", F32, [32, 40, 1, 1], [192, 7680, 15360]);
+                       let x = apart(b, "b", F32, [32, 9, 1, 1], [144, 1296, 5184]);
+                       sgemm(&b.r, a, x)
+                   },
+                   line: "sgemm p=- d=F32[40,9,1,1][4,160,1440,1440] s0=a s1=b v=- n=sgemm" },
+            Case { what: "sgemm of 3 batches, rows and batches apart", run: Run::Here, lks: &[Lk::Sgemm], decl: NEW,
+                   call: |b| unsafe {
+                       let a = apart(b, "a", F32, [32, 40, 3, 1], [192, 8640, 25920]);
+                       let x = apart(b, "b", F32, [32, 9, 3, 1], [144, 1584, 4752]);
+                       sgemm(&b.r, a, x)
+                   },
+                   line: "sgemm p=- d=F32[40,9,3,1][4,160,1440,4320] s0=a s1=b v=- n=sgemm" },
+            Case { what: "hgemm of one head over a chunk", run: Run::Here, lks: &[Lk::Hgemm], decl: NEW,
+                   call: |b| unsafe { product(b, hgemm, F16, &[128, 8192], &[128, 1027]) },
+                   line: "hgemm p=- d=F16[8192,1027,1,1][2,16384,16826368,16826368] s0=a s1=b v=- n=hgemm" },
+            Case { what: "hgemm of 64 heads over a chunk", run: Run::Here, lks: &[Lk::Hgemm], decl: NEW,
+                   call: |b| unsafe { product(b, hgemm, F16, &[512, 256, 64], &[512, 1027, 64]) },
+                   line: "hgemm p=- d=F16[256,1027,64,1][2,512,525824,33652736] s0=a s1=b v=- n=hgemm" },
+            Case { what: "hgemm of one head, its dim 3 at a stride of its own", run: Run::Here, lks: &[Lk::Hgemm],
+                   decl: NEW,
+                   call: |b| unsafe {
+                       let (w, x) = (apart(b, "a", F16, [32, 40, 1, 1], [96, 3840, 7680]), b.t("b", F16, &[32, 9]));
+                       hgemm(&b.r, w, x)
+                   },
+                   line: "hgemm p=- d=F16[40,9,1,1][2,80,720,720] s0=a s1=b v=- n=hgemm" },
+            Case { what: "hgemm of 3 heads, rows and heads apart", run: Run::Here, lks: &[Lk::Hgemm], decl: NEW,
+                   call: |b| unsafe {
+                       let (w, x) = (apart(b, "a", F16, [32, 40, 3, 1], [96, 4320, 12960]), b.t("b", F16, &[32, 9, 3]));
+                       hgemm(&b.r, w, x)
+                   },
+                   line: "hgemm p=- d=F16[40,9,3,1][2,80,720,2160] s0=a s1=b v=- n=hgemm" },
+            Case { what: "mm_f16 over a chunk", run: Run::Here, lks: &[Lk::ToF16, Lk::Hgemm, Lk::Widen], decl: NEW,
+                   call: |b| unsafe {
+                       let (w, x) = (b.t("w", F16, &[192, 4096]), b.t("x", F32, &[192, 1027]));
+                       mm_f16(&b.r, w, x)
+                   },
+                   line: "widen p=- d=F32[4096,1027,1,1][4,16384,16826368,16826368] s0=(hgemm p=- \
+                          d=F16[4096,1027,1,1][2,8192,8413184,8413184] s0=w s1=(to_f16 p=- \
+                          d=F16[192,1027,1,1][2,384,394368,394368] s0=x v=- n=to_f16) v=- n=hgemm) v=- n=widen" },
+            Case { what: "exl3_moe_gu", run: Run::Here, lks: &[Lk::Exl3MoeGu { n_used: 5 }],
+                   decl: Decl { eff: &[(8, Eff::Out), (9, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { gu(b).map(|g| g.gu()) },
+                   line: "exl3_moe_gu p=05 d=F32[1536,5,15,1][4,6144,30720,460800] s0=x s1=ids s2=gate s3=up \
+                          s4=gate.suh s5=up.suh s6=gate.svh s7=up.svh s8=leaf:I32[91,1,1,1] s9=leaf:F16[14400,1,1,1] \
+                          v=- n=exl3_moe_gu" },
+            Case { what: "exl3_moe_down within exl3_moe_gu's output", run: Run::Here,
+                   lks: &[Lk::Exl3MoeDown { limit: 6.5 }],
+                   decl: Decl { eff: &[(0, Eff::InOut), (6, Eff::Scratch)], out: Out::Within(0), dst: DstEff::Full },
+                   call: |b| unsafe {
+                       let g = gu(b)?;
+                       let gu = b.label("gu", g.gu());
+                       b.label("gu.meta", b.r.src(gu, 8).expect("gu's meta"));
+                       b.label("gu.a16", b.r.src(gu, 9).expect("gu's a16"));
+                       let (trellis, suh, svh) = (b.t("trellis", I16, &[32, 96, 48, 6]), b.t("suh", F32, &[768, 6]),
+                                                  b.t("svh", F32, &[1536, 6]));
+                       let ids = b.t("ids.down", I32, &[4, 7]);
+                       exl3_moe_down(&b.r, g, ids, [trellis, suh, svh], 6.5)
+                   },
+                   line: "exl3_moe_down p=0000d040 d=F32[1536,5,15,1][4,6144,30720,460800] s0=gu s1=ids.down \
+                          s2=trellis s3=suh s4=svh s5=gu.meta s6=gu.a16 v=gu+0 n=exl3_moe_down" },
+            Case { what: "exl3_moe_gu of a chunk of the model", run: Run::Here, lks: &[Lk::Exl3MoeGu { n_used: 8 }],
+                   decl: Decl { eff: &[(8, Eff::Out), (9, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { gu_model(b).map(|g| g.gu()) },
+                   line: "exl3_moe_gu p=08 d=F32[4096,8,2048,1][4,16384,131072,268435456] s0=x s1=ids s2=gate s3=up \
+                          s4=gate.suh s5=up.suh s6=gate.svh s7=up.svh s8=leaf:I32[17218,1,1,1] \
+                          s9=leaf:F16[67108864,1,1,1] v=- n=exl3_moe_gu" },
+            Case { what: "exl3_moe_down of a chunk of the model", run: Run::Here,
+                   lks: &[Lk::Exl3MoeDown { limit: 6.5 }],
+                   decl: Decl { eff: &[(0, Eff::InOut), (6, Eff::Scratch)], out: Out::Within(0), dst: DstEff::Full },
+                   call: |b| unsafe {
+                       let g = gu_model(b)?;
+                       b.label("gu", g.gu());
+                       b.label("gu.meta", g.meta());
+                       b.label("gu.a16", g.a16());
+                       let trellis = b.t("trellis", I16, &[32, 256, 128, 288]);
+                       let (suh, svh) = (b.t("suh", F32, &[2048, 288]), b.t("svh", F32, &[4096, 288]));
+                       let ids = b.t("ids.down", I32, &[8, 2048]);
+                       exl3_moe_down(&b.r, g, ids, [trellis, suh, svh], 6.5)
+                   },
+                   line: "exl3_moe_down p=0000d040 d=F32[4096,8,2048,1][4,16384,131072,268435456] s0=gu s1=ids.down \
+                          s2=trellis s3=suh s4=svh s5=gu.meta s6=gu.a16 v=gu+0 n=exl3_moe_down" },
+            Case { what: "sparse_attn", run: Run::Here, lks: &[Lk::SparseAttn { scale: 0.04, layer: 2 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (q, kv) = (b.t("q", F32, &[512, 64, 3, 5]), b.t("kv", F16, &[512, 100]));
+                       let (cells, mask) = (b.t("cells", I32, &[20, 3]), b.t("mask", F32, &[20, 3]));
+                       sparse_attn(&b.r, q, kv, cells, mask, 0.04, 2)
+                   },
+                   line: "sparse_attn p=0ad7233d02 d=F32[512,64,3,1][4,2048,131072,393216] s0=q s1=kv s2=cells s3=mask \
+                          v=- n=" },
+            Case { what: "sparse_attn of a chunk of the model", run: Run::Here,
+                   lks: &[Lk::SparseAttn { scale: 0.04, layer: 21 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (q, kv) = (b.t("q", F32, &[512, 64, 2048]), b.t("kv", F16, &[512, 131072]));
+                       let (cells, mask) = (b.t("cells", I32, &[2051, 2048]), b.t("mask", F32, &[2051, 2048]));
+                       sparse_attn(&b.r, q, kv, cells, mask, 0.04, 21)
+                   },
+                   line: "sparse_attn p=0ad7233d15 d=F32[512,64,2048,1][4,2048,131072,268435456] s0=q s1=kv s2=cells \
+                          s3=mask v=- n=" },
+            Case { what: "sparse_attn_wmma, its query cast", run: Run::Here,
+                   lks: &[Lk::Copy, Lk::SparseAttnWmma { scale: 0.04, layer: 7 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (q, kv) = (b.t("q", F32, &[512, 64, 3, 5]), b.t("kv", F16, &[512, 100]));
+                       let (cells, mask) = (b.t("cells", I32, &[20, 3]), b.t("mask", F32, &[20, 3]));
+                       sparse_attn_wmma(&b.r, q, kv, cells, mask, 0.04, 7)
+                   },
+                   line: "sparse_attn_wmma p=0ad7233d07 d=F32[512,64,3,1][4,2048,131072,393216] s0=(copy p=- \
+                          d=F16[512,64,3,5][2,1024,65536,196608] s0=q v=- n=cast) s1=kv s2=cells s3=mask v=- n=" },
+            Case { what: "sparse_attn_wmma of a chunk of the model", run: Run::Here,
+                   lks: &[Lk::Copy, Lk::SparseAttnWmma { scale: 0.04, layer: 21 }], decl: NEW,
+                   call: |b| unsafe {
+                       let (q, kv) = (b.t("q", F32, &[512, 64, 2048]), b.t("kv", F16, &[512, 131072]));
+                       let (cells, mask) = (b.t("cells", I32, &[2051, 2048]), b.t("mask", F32, &[2051, 2048]));
+                       sparse_attn_wmma(&b.r, q, kv, cells, mask, 0.04, 21)
+                   },
+                   line: "sparse_attn_wmma p=0ad7233d15 d=F32[512,64,2048,1][4,2048,131072,268435456] s0=(copy p=- \
+                          d=F16[512,64,2048,1][2,1024,65536,134217728] s0=q v=- n=cast) s1=kv s2=cells s3=mask v=- \
+                          n=" },
+            Case { what: "kda_win", run: Run::Here, lks: &[Lk::KdaWin { entries: 8 }],
+                   decl: Decl { dst: DstEff::Part, ..NEW },
+                   call: |b| unsafe {
+                       let (qkv, win, desc) = (b.t("qkv", F32, &[10, 7]), b.t("win", F32, &[2, 10, 6]),
+                                               b.t("desc", I32, &[4, 8]));
+                       kda_win(&b.r, qkv, win, desc, 8)
+                   },
+                   line: "kda_win p=08 d=F32[3,10,7,1][4,12,120,840] s0=qkv s1=win s2=desc v=- n=kda_win" },
+            Case { what: "kda_win of two lanes of the model's channels", run: Run::Here,
+                   lks: &[Lk::KdaWin { entries: 2 }], decl: Decl { dst: DstEff::Part, ..NEW },
+                   call: |b| unsafe {
+                       let (qkv, win, desc) = (b.t("qkv", F32, &[24576, 8]), b.t("win", F32, &[3, 24576, 2]),
+                                               b.t("desc", I32, &[4, 8]));
+                       kda_win(&b.r, qkv, win, desc, 2)
+                   },
+                   line: "kda_win p=02 d=F32[4,24576,8,1][4,16,393216,3145728] s0=qkv s1=win s2=desc v=- n=kda_win" },
+            Case { what: "kda_scan, its planes", run: Run::Here,
+                   lks: &[Lk::KdaScan { entries: 8, layer: 0, variant: 0 }],
+                   decl: Decl { eff: &[(5, Eff::InOut), (6, Eff::OutPart)], out: Out::New, dst: DstEff::Part },
+                   call: |b| unsafe {
+                       let state = b.t("state", F32, &[32768, 4]);
+                       let planes = b.t("planes", F32, &[32768, 6]);
+                       scan(b, state, planes, 0)
+                   },
+                   line: "kda_scan p=08 d=F32[128,2,3,1][4,512,1024,3072] s0=q s1=k s2=v s3=g s4=beta s5=state \
+                          s6=planes s7=desc v=- n=kda_scan" },
+            Case { what: "kda_scan, a mutant, the state its planes", run: Run::Here,
+                   lks: &[Lk::KdaScan { entries: 8, layer: 0, variant: 5 }],
+                   decl: Decl { eff: &[(5, Eff::InOut), (6, Eff::OutPart)], out: Out::New, dst: DstEff::Part },
+                   call: |b| unsafe {
+                       let state = b.t("state", F32, &[32768, 4]);
+                       scan(b, state, state, 5)
+                   },
+                   line: "kda_scan p=080000000000000005 d=F32[128,2,3,1][4,512,1024,3072] s0=q s1=k s2=v s3=g s4=beta \
+                          s5=state s6=state s7=desc v=- n=kda_scan" },
+            Case { what: "kda_scan of one row of the model, its v a view, the state its planes", run: Run::Here,
+                   lks: &[Lk::KdaScan { entries: 1, layer: 44, variant: 0 }],
+                   decl: Decl { eff: &[(5, Eff::InOut), (6, Eff::OutPart)], out: Out::New, dst: DstEff::Part },
+                   call: |b| unsafe {
+                       let (q, k, all) = (b.t("q", F32, &[128, 64]), b.t("k", F32, &[128, 64]),
+                                          b.t("all", F32, &[24576]));
+                       let v = b.strided("v", all, [128, 64, 1, 1], [512, 98304, 98304]);
+                       let (g, beta, desc) = (b.t("g", F32, &[128, 64]), b.t("beta", F32, &[64]),
+                                              b.t("desc", I32, &[4, 8]));
+                       let state = b.t("state", F32, &[1 << 20, 2]);
+                       kda_scan(&b.r, q, k, v, g, beta, state, state, desc, 1, 44, 0)
+                   },
+                   line: "kda_scan p=010000002c d=F32[128,64,1,1][4,512,32768,32768] s0=q s1=k s2=v s3=g s4=beta \
+                          s5=state s6=state s7=desc v=- n=kda_scan" },
+            Case { what: "kda_put", run: Run::Here, lks: &[Lk::KdaPut { entries: 8, state_len: 16, restore: false }],
+                   decl: Decl { eff: &[(0, Eff::OutPart), (1, Eff::Order), (2, Eff::Order)], out: Out::New,
+                                dst: DstEff::Unwritten },
+                   call: |b| unsafe { put(b, false) },
+                   line: "kda_put p=0800000010 d=F32[1,1,1,1][4,4,4,4] s0=win s1=state s2=planes s3=conv_in s4=desc \
+                          v=- n=kda_put" },
+            Case { what: "kda_put, restoring", run: Run::Here,
+                   lks: &[Lk::KdaPut { entries: 8, state_len: 16, restore: true }],
+                   decl: Decl { eff: &[(0, Eff::OutPart), (1, Eff::OutPart)], out: Out::New, dst: DstEff::Unwritten },
+                   call: |b| unsafe { put(b, true) },
+                   line: "kda_put p=080000001000000001 d=F32[1,1,1,1][4,4,4,4] s0=win s1=state s2=planes s3=conv_in \
+                          s4=desc v=- n=kda_put" },
+            Case { what: "kda_put of two of the model's lanes", run: Run::Here,
+                   lks: &[Lk::KdaPut { entries: 2, state_len: 1 << 20, restore: false }],
+                   decl: Decl { eff: &[(0, Eff::OutPart), (1, Eff::Order), (2, Eff::Order)], out: Out::New,
+                                dst: DstEff::Unwritten },
+                   call: |b| unsafe { put_model(b, false) },
+                   line: "kda_put p=02000000000010 d=F32[1,1,1,1][4,4,4,4] s0=win s1=state s2=planes s3=conv_in \
+                          s4=desc v=- n=kda_put" },
+            Case { what: "kda_put of two of the model's lanes, restoring", run: Run::Here,
+                   lks: &[Lk::KdaPut { entries: 2, state_len: 1 << 20, restore: true }],
+                   decl: Decl { eff: &[(0, Eff::OutPart), (1, Eff::OutPart)], out: Out::New, dst: DstEff::Unwritten },
+                   call: |b| unsafe { put_model(b, true) },
+                   line: "kda_put p=020000000000100001 d=F32[1,1,1,1][4,4,4,4] s0=win s1=state s2=planes s3=conv_in \
+                          s4=desc v=- n=kda_put" },
+            Case { what: "lid at decode, the model's 32,768 pools", run: Run::Here, lks: &[Lk::Lid(WIDE)],
+                   decl: Decl { eff: &[(4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { indexer(b, 2, 32768, &[1, 2], &[2], false) },
+                   line: "lid p=18000000010000000b000000010000000080 d=I32[24,2,1,1][4,96,192,192] s0=q s1=cache s2=w \
+                          s3=pos s4=leaf:F32[65536,1,1,1] s5=pbase v=- n=lid" },
+            Case { what: "lid at decode, 15 queries", run: Run::Here, lks: &[Lk::Lid(DECODE)],
+                   decl: Decl { eff: &[(4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { indexer(b, 15, 300, &[3, 5], &[5, 3], false) },
+                   line: "lid p=18000000010000000b000000010000002c01 d=I32[24,15,1,1][4,96,1440,1440] s0=q s1=cache \
+                          s2=w s3=pos s4=leaf:F32[4500,1,1,1] s5=pbase v=- n=lid" },
+            Case { what: "lid at prefill, one split", run: Run::Here, lks: &[Lk::Lid(PREFILL)],
+                   decl: Decl { eff: &[(4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { indexer(b, 16, 300, &[2, 8], &[8, 2], false) },
+                   line: "lid p=18000000010000000b000000000000002c01 d=I32[24,16,1,1][4,96,1536,1536] s0=q s1=cache \
+                          s2=w s3=pos s4=leaf:I32[1,1,1,1] s5=pbase v=- n=lid" },
+            Case { what: "lid at prefill, two splits", run: Run::Here, lks: &[Lk::Lid(SPLIT2)],
+                   decl: Decl { eff: &[(4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { indexer(b, 20, 4096, &[4, 5], &[5, 4], false) },
+                   line: "lid p=18000000020000000b000000000000000010 d=I32[24,20,1,1][4,96,1920,1920] s0=q s1=cache \
+                          s2=w s3=pos s4=leaf:I32[1920,1,1,1] s5=pbase v=- n=lid" },
+            Case { what: "lid at prefill, three splits", run: Run::Here, lks: &[Lk::Lid(SPLIT3)],
+                   decl: Decl { eff: &[(4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { indexer(b, 27, 8192, &[3, 9], &[9, 3], false) },
+                   line: "lid p=18000000030000000b000000000000000020 d=I32[24,27,1,1][4,96,2592,2592] s0=q s1=cache \
+                          s2=w s3=pos s4=leaf:I32[3888,1,1,1] s5=pbase v=- n=lid" },
+            Case { what: "lid at prefill, five splits", run: Run::Here, lks: &[Lk::Lid(SPLIT5)],
+                   decl: Decl { eff: &[(4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { indexer(b, 18, 12288, &[3, 6], &[6, 3], false) },
+                   line: "lid p=18000000050000000b000000000000000030 d=I32[24,18,1,1][4,96,1728,1728] s0=q s1=cache \
+                          s2=w s3=pos s4=leaf:I32[4320,1,1,1] s5=pbase v=- n=lid" },
+            Case { what: "lid at prefill, a chunk of the model, one split", run: Run::Here, lks: &[Lk::Lid(MODEL)],
+                   decl: Decl { eff: &[(4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { top(b, 2048, 32768, 512, &[1, 2048], &[2048], false) },
+                   line: "lid p=00020000010000000b000000000000000080 d=I32[512,2048,1,1][4,2048,4194304,4194304] s0=q \
+                          s1=cache s2=w s3=pos s4=leaf:I32[1,1,1,1] s5=pbase v=- n=lid" },
+            Case { what: "lid_wmma at decode, the model's 32,768 pools", run: Run::Here, lks: &[Lk::LidWmma(WIDE)],
+                   decl: Decl { eff: &[(4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { indexer(b, 2, 32768, &[1, 2], &[2], true) },
+                   line: "lid_wmma p=18000000010000000b000000010000000080 d=I32[24,2,1,1][4,96,192,192] s0=q s1=cache \
+                          s2=w s3=pos s4=leaf:F32[65536,1,1,1] s5=pbase v=- n=lid_wmma" },
+            Case { what: "lid_wmma at decode, 15 queries", run: Run::Here, lks: &[Lk::LidWmma(DECODE)],
+                   decl: Decl { eff: &[(4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { indexer(b, 15, 300, &[3, 5], &[5, 3], true) },
+                   line: "lid_wmma p=18000000010000000b000000010000002c01 d=I32[24,15,1,1][4,96,1440,1440] s0=q \
+                          s1=cache s2=w s3=pos s4=leaf:F32[4500,1,1,1] s5=pbase v=- n=lid_wmma" },
+            Case { what: "lid_wmma at prefill", run: Run::Here, lks: &[Lk::LidWmma(PREFILL)],
+                   decl: Decl { eff: &[(4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { indexer(b, 16, 300, &[2, 8], &[8, 2], true) },
+                   line: "lid_wmma p=18000000010000000b000000000000002c01 d=I32[24,16,1,1][4,96,1536,1536] s0=q \
+                          s1=cache s2=w s3=pos s4=leaf:F32[4800,1,1,1] s5=pbase v=- n=lid_wmma" },
+            Case { what: "lid_wmma at prefill past a slab", run: Run::Here, lks: &[Lk::LidWmma(PREFILL)],
+                   decl: Decl { eff: &[(4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { indexer(b, 320, 300, &[5, 64], &[64, 5], true) },
+                   line: "lid_wmma p=18000000010000000b000000000000002c01 d=I32[24,320,1,1][4,96,30720,30720] s0=q \
+                          s1=cache s2=w s3=pos s4=leaf:F32[76800,1,1,1] s5=pbase v=- n=lid_wmma" },
+            Case { what: "lid_wmma at prefill, two slabs of the model's pools", run: Run::Here,
+                   lks: &[Lk::LidWmma(MODEL)], decl: Decl { eff: &[(4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { top(b, 512, 32768, 512, &[1, 512], &[512], true) },
+                   line: "lid_wmma p=00020000010000000b000000000000000080 d=I32[512,512,1,1][4,2048,1048576,1048576] \
+                          s0=q s1=cache s2=w s3=pos s4=leaf:F32[8388608,1,1,1] s5=pbase v=- n=lid_wmma" },
+            Case { what: "lid_wmma at prefill, 1,980 queries of 1,024 pools", run: Run::Here,
+                   lks: &[Lk::LidWmma(LidParams { p_slot: 1024, ..MODEL })],
+                   decl: Decl { eff: &[(4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { top(b, 1980, 1024, 512, &[1, 1980], &[1980], true) },
+                   line: "lid_wmma p=00020000010000000b000000000000000004 d=I32[512,1980,1,1][4,2048,4055040,4055040] \
+                          s0=q s1=cache s2=w s3=pos s4=leaf:F32[262144,1,1,1] s5=pbase v=- n=lid_wmma" },
+        ]
+    }
+
+    /// exl3_linear of `rows` rows through a [16K, n tiles, k tiles] trellis: more counters than the 303 groups of the
+    /// cases' widest need, and scales it does not check of other sizes than they stand for
+    unsafe fn linear(b: &mut Tensors, rows: i64, trellis: [i64; 3]) -> Result<Tn, String> {
+        let (x, trellis) = (b.t("x", F32, &[16 * trellis[2], rows]), b.t("trellis", I16, &trellis));
+        let (suh, svh, counters) = (b.t("suh", F32, &[128]), b.t("svh", F32, &[256]), b.t("counters", I32, &[350]));
+        exl3_linear(&b.r, x, trellis, suh, svh, counters)
+    }
+
+    /// exl3_linear_ids over 6 experts' stacks of 512 inputs and 640 outputs (32 k tiles, 40 n tiles, K 5), 5 used of 3
+    /// tokens, x of `per_token` rows a token (1 or the 5 used); ids padded by a dim the builder does not read, so that
+    /// its count is not the slots', the 30 counters the 15 slots' 2 groups need, and scales it does not check of other
+    /// sizes than they stand for. The part's size sees the k tiles as splits, 4 where the slots would make 1, and the
+    /// n tiles as groups of 32, 2 where 16K, the counters and the ids' count would make 3, 1 and 4
+    unsafe fn linear_ids(b: &mut Tensors, per_token: i64) -> Result<Tn, String> {
+        let (x, ids) = (b.t("x", F32, &[512, per_token, 3]), b.t("ids", I32, &[5, 3, 7]));
+        let (trellis, suh, svh) = (b.t("trellis", I16, &[80, 40, 32, 6]), b.t("suh", F32, &[96, 6]),
+                                   b.t("svh", F32, &[192, 6]));
+        let counters = b.t("counters", I32, &[30]);
+        exl3_linear_ids(&b.r, x, ids, trellis, suh, svh, counters)
+    }
+
+    /// exl3_rot over x of 256 columns in three dims more, `pre` and `post` given or not, f16 out or not
+    unsafe fn rot(b: &mut Tensors, pre: bool, post: bool, f16: bool) -> Result<Tn, String> {
+        let x = b.t("x", F32, &[256, 3, 5, 7]);
+        let pre = if pre { Some(b.t("pre", F32, &[256])) } else { None };
+        let post = if post { Some(b.t("post", F32, &[256])) } else { None };
+        exl3_rot(&b.r, x, pre, post, f16)
+    }
+
+    /// exl3_moe_gemm over 7 experts' stacks of 192 inputs (12 k tiles), `nts` n tiles and `k16` 16K, 5 used of 3
+    /// tokens, x of `per_token` rows a token (1 or the 5 used); ids padded as `linear_ids`'. exl3_moe_gemm2 (`v2`)
+    /// takes K 2 and 3 and n tiles in 16s, exl3_moe_gemm any K and n tiles in 8s
+    unsafe fn moe(b: &mut Tensors, per_token: i64, k16: i64, nts: i64, v2: bool) -> Result<Tn, String> {
+        let (x, ids) = (b.t("x", F32, &[192, per_token, 3]), b.t("ids", I32, &[5, 3, 4]));
+        let (trellis, suh, svh) = (b.t("trellis", I16, &[k16, nts, 12, 7]), b.t("suh", F32, &[192, 7]),
+                                   b.t("svh", F32, &[16 * nts, 7]));
+        exl3_moe_gemm(&b.r, x, ids, trellis, suh, svh, v2)
+    }
+
+    /// hc_mix over `nt` tokens of 4 streams of `d`, its params 1e-6, 2e-5 and 20 iterations; base's 24 over two dims
+    unsafe fn mix(b: &mut Tensors, d: i64, nt: i64) -> Result<Tn, String> {
+        let (x, fnw) = (b.t("x", F32, &[d, 4, nt]), b.t("fn", F16, &[4 * d, 24]));
+        let (scale, base) = (b.t("scale", F32, &[3]), b.t("base", F32, &[12, 2]));
+        hc_mix(&b.r, x, fnw, scale, base, 1e-6, 2e-5, 20)
+    }
+
+    /// sel_expand's tensors for `mode`, a cbase or not: 6 selections a query of 4 cells a pool, 9 pools, 315 queries
+    /// (5 · 7 · 9); the queries' cbase, tails and pos, which the builder checks only by their counts, each over two
+    /// dims of its own
+    unsafe fn sel(b: &mut Tensors, mode: u32, cbase: bool) -> Result<Tn, String> {
+        let (sel, pc_i, pc_f) = (b.t("sel", I32, &[6, 5, 7, 9]), b.t("pc_i", I32, &[36]), b.t("pc_f", F32, &[36]));
+        let cb = if cbase { Some(b.t("cbase", F32, &[21, 15])) } else { None };
+        let (tail_i, tail_f) = (b.t("tail_i", I32, &[45, 21]), b.t("tail_f", F32, &[63, 15]));
+        let pos = b.t("pos", F32, &[15, 21]);
+        sel_expand(&b.r, mode, sel, pc_i, cb, pc_f, tail_i, tail_f, pos, 4)
+    }
+
+    /// sel_expand's tensors at the model's size: 512 pools of 4 cells selected of 600, for each of 1,027 queries
+    unsafe fn sel_model(b: &mut Tensors, mode: u32, cbase: bool) -> Result<Tn, String> {
+        let (sel, pc_i, pc_f) = (b.t("sel", I32, &[512, 1027]), b.t("pc_i", I32, &[2400]), b.t("pc_f", F32, &[2400]));
+        let cb = if cbase { Some(b.t("cbase", F32, &[1027])) } else { None };
+        let (tail_i, tail_f) = (b.t("tail_i", I32, &[3, 1027]), b.t("tail_f", F32, &[3, 1027]));
+        let pos = b.t("pos", F32, &[1027]);
+        sel_expand(&b.r, mode, sel, pc_i, cb, pc_f, tail_i, tail_f, pos, 4)
+    }
+
+    /// A BLAS builder, `of`, over two whole tensors of `ty` shaped `a` and `x`
+    unsafe fn product(b: &mut Tensors, of: unsafe fn(&Rec, Tn, Tn) -> Result<Tn, String>, ty: Ty, a: &[i64],
+                      x: &[i64]) -> Result<Tn, String> {
+        let (a, x) = (b.t("a", ty, a), b.t("b", ty, x));
+        of(&b.r, a, x)
+    }
+
+    /// A BLAS builder's operand, its rows and batches further apart than they are long: a view shaped `ne`, `nb` apart
+    unsafe fn apart(b: &mut Tensors, label: &str, ty: Ty, ne: [i64; 4], nb: [usize; 3]) -> Tn {
+        let of = b.t(&format!("{label}'s"), ty, &[48, 45, 4]);
+        b.strided(label, of, ne, nb)
+    }
+
+    /// dense_gemm_rb's: w [k, n] (TN) or [n, k] (NN) of k 16 and n 8, x of 3 × 5 × 2 rows
+    unsafe fn rb(b: &mut Tensors, nn: bool, f32acc: bool) -> Result<Tn, String> {
+        let w = b.t("w", F16, if nn { &[8, 16] } else { &[16, 8] });
+        let x = b.t("x", F16, &[16, 3, 5, 2]);
+        dense_gemm_rb(&b.r, w, x, nn, f32acc)
+    }
+
+    /// exl3_moe_gu over 6 experts' gate and up stacks of 192 inputs and 768 outputs (12 k tiles, 48 n tiles, K 2), 5
+    /// used of 15 tokens: 75 slots, more than one tile's 64; ids padded as `linear_ids`'
+    unsafe fn gu(b: &mut Tensors) -> Result<Gu, String> {
+        let (x, ids) = (b.t("x", F32, &[192, 1, 15]), b.t("ids", I32, &[5, 15, 4]));
+        let mut stack = |w: &str| [b.t(w, I16, &[32, 48, 12, 6]), b.t(&format!("{w}.suh"), F32, &[192, 6]),
+                                   b.t(&format!("{w}.svh"), F32, &[768, 6])];
+        let (gate, up) = (stack("gate"), stack("up"));
+        exl3_moe_gu(&b.r, x, ids, gate, up)
+    }
+
+    /// exl3_moe_gu at the model's size: 288 experts' gate and up stacks of 4,096 inputs and 2,048 outputs (256 k tiles,
+    /// 128 n tiles, K 2), 8 used of a chunk's 2,048 tokens: 16,384 slots, a whole number of tiles of 64
+    unsafe fn gu_model(b: &mut Tensors) -> Result<Gu, String> {
+        let (x, ids) = (b.t("x", F32, &[4096, 1, 2048]), b.t("ids", I32, &[8, 2048]));
+        let mut stack = |w: &str| [b.t(w, I16, &[32, 128, 256, 288]), b.t(&format!("{w}.suh"), F32, &[4096, 288]),
+                                   b.t(&format!("{w}.svh"), F32, &[2048, 288])];
+        let (gate, up) = (stack("gate"), stack("up"));
+        exl3_moe_gu(&b.r, x, ids, gate, up)
+    }
+
+    /// kda_scan over 2 heads of 3 rows, the 8 entries a descriptor holds, at layer 0, `state` and `planes` given, a
+    /// mutant's `variant` (5, one of `kda_scan_mutant`'s); beta's heads × rows over one dim
+    unsafe fn scan(b: &mut Tensors, state: Tn, planes: Tn, variant: u32) -> Result<Tn, String> {
+        let (q, k, v) = (b.t("q", F32, &[128, 2, 3]), b.t("k", F32, &[128, 2, 3]), b.t("v", F32, &[128, 2, 3]));
+        let (g, beta, desc) = (b.t("g", F32, &[128, 2, 3]), b.t("beta", F32, &[1, 6]), b.t("desc", I32, &[4, 8]));
+        kda_scan(&b.r, q, k, v, g, beta, state, planes, desc, 8, 0, variant)
+    }
+
+    /// kda_put of the 8 entries a descriptor holds, over 2 lanes' windows of 6 channels, a state 16 floats: the state's
+    /// 128 and the planes' 192 hold whole states, which is all the builder checks of them
+    unsafe fn put(b: &mut Tensors, restore: bool) -> Result<Tn, String> {
+        let (win, state, planes) = (b.t("win", F32, &[3, 6, 2]), b.t("state", F32, &[64, 2]),
+                                    b.t("planes", F32, &[64, 3]));
+        let (conv_in, desc) = (b.t("conv_in", F32, &[4, 6, 3]), b.t("desc", I32, &[4, 8]));
+        kda_put(&b.r, win, state, planes, conv_in, desc, 8, 16, restore, None)
+    }
+
+    /// kda_put at the model's size: 2 entries over 2 lanes' windows of 24,576 channels and states of 64 heads, 7 planes
+    unsafe fn put_model(b: &mut Tensors, restore: bool) -> Result<Tn, String> {
+        let (win, state, planes) = (b.t("win", F32, &[3, 24576, 2]), b.t("state", F32, &[1 << 20, 2]),
+                                    b.t("planes", F32, &[1 << 20, 7]));
+        let (conv_in, desc) = (b.t("conv_in", F32, &[4, 24576, 8]), b.t("desc", I32, &[4, 8]));
+        kda_put(&b.r, win, state, planes, conv_in, desc, 2, 1 << 20, restore, None)
+    }
+
+    /// A batched plan's restore, of 3 layers: `entries` entries' windows and states put back from `kept` planes, a
+    /// layer's planes and convolution input imported from the plan it reads (28 bits of offset apart), its window and
+    /// state, the descriptor and the sink persistent
+    fn restore(entries: u32, kept: i64) -> (Rec, Planned) {
+        let (r, from) = (Rec::new(), PlanId::next());
+        let ext = |at: usize, ty: Ty, ne: &[i64]| {
+            let place = DevPtr(NonZeroU64::new(at as u64).expect("a place"));
+            Ext { key: ExtKey(at), d: Desc::new(ty, ne), at: place, name: Name::new("") }
+        };
+        let (sink, desc) = (ext(1 << 38, F32, &[1]), r.external(&ext(1 << 39, I32, &[4, 8])));
+        let put = |l: usize| {
+            let win = r.external(&ext(l << 40, F32, &[3, 24576, 2]));
+            let state = r.external(&ext(l << 40 | 1 << 36, F32, &[1 << 20, 2]));
+            let [planes, conv_in] = [(2 * l, [1 << 20, kept, 1]), (2 * l + 1, [4, 24576, 8])].map(|(k, ne)| {
+                r.import(&Import { from, key: ExtKey(k), d: Desc::new(F32, &ne), offs: k << 28, name: Name::new("") })
+            });
+            unsafe { kda_put(&r, win, state, planes, conv_in, desc, entries, 1 << 20, true, Some(sink)) }
+        };
+        let (puts, mut p) = ([1, 2, 3].map(|l| put(l).expect("a put")), Planned::default());
+        r.finish_ordered(&puts, from, &mut p).expect("an ordered plan");
+        (r, p)
+    }
+
+    /// `top`'s 24, `indexer_splits`' cases
+    unsafe fn indexer(b: &mut Tensors, t: i64, p: i64, pos: &[i64], pbase: &[i64], wmma: bool)
+                      -> Result<Tn, String> {
+        top(b, t, p, 24, pos, pbase, wmma)
+    }
+
+    /// The indexer's tensors for `t` queries over a slot of `p` pools in a cache of three slots (the node's width is
+    /// the slot's, never the cache's: lid's doc), the top `k` of layer 11, through lid or lid_wmma: pos (F32 [1, t] in
+    /// the engine) and pbase (I32 [t]) shaped `pos` and `pbase`, the builders checking only their counts
+    unsafe fn top(b: &mut Tensors, t: i64, p: i64, k: u32, pos: &[i64], pbase: &[i64], wmma: bool)
+                  -> Result<Tn, String> {
+        let (q, w, cache) = (b.t("q", F32, &[4096, t]), b.t("w", F32, &[32, t]), b.t("cache", F16, &[128, 3 * p]));
+        let (pos, pbase) = (b.t("pos", F32, pos), b.t("pbase", I32, pbase));
+        if wmma {
+            lid_wmma(&b.r, q, w, cache, pos, pbase, p, k, 11)
+        } else {
+            lid(&b.r, q, w, cache, pos, pbase, p, k, 11)
+        }
+    }
+
+    /// `v` as `[v0,v1,..]`: a shape's, a stride's
+    fn list<T: Display>(v: &[T]) -> String {
+        format!("[{}]", v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))
+    }
+
+    /// Params in hex to their last byte not 0, `-` for none
+    fn hex(p: &[u8]) -> String {
+        let used = p.iter().rposition(|&x| x != 0).map_or(0, |k| k + 1);
+        if used == 0 { "-".into() } else { p[..used].iter().map(|x| format!("{x:02x}")).collect() }
+    }
+
+    /// `t` as one line, from its node in the Rec: its launch by its Lk's name, its params in hex to their last byte not
+    /// 0 (`-` for none), its type, shape and strides, each source to the last (`-` for an empty slot): a case's tensor
+    /// by its label, a launch the builder made by this line in parentheses, a leaf it made by its type and shape
+    /// (another, a view, by its Op); where its memory is (`v=` its Mem::View's root, by label or by slot, and `+` its
+    /// offset; `-` for its own); and, last, its name
+    fn rec_line(b: &Tensors, t: Tn) -> String {
+        let n = b.r.recorded(t);
+        let (launch, p) = match n.op { Op::Launch(lk) => (lk.name(), hex(&lk.params())), _ => ("?", "-".into()) };
+        let mut s = format!("{launch} p={p} d={:?}{}{}", n.d.ty, list(&n.d.ne), list(&n.d.nb));
+        let source = |src: Tn| match (b.labels.get(&src), b.r.recorded(src).op) {
+            (Some(label), _) => label.clone(),
+            (None, Op::Launch(_)) => format!("({})", rec_line(b, src)),
+            (None, Op::Leaf(_)) => format!("leaf:{:?}{}", b.r.d(src).ty, list(&b.r.d(src).ne)),
+            (None, op) => format!("{op:?}"),
+        };
+        let last = n.src.iter().rposition(Option::is_some).map_or(0, |k| k + 1);
+        for (k, &src) in n.src[..last].iter().enumerate() {
+            let _ = write!(s, " s{k}={}", src.map_or_else(|| "-".into(), source));
+        }
+        let v = match n.mem {
+            Mem::View { root, offs } => {
+                let slot = n.src.iter().position(|&s| s == Some(root)).map(|k| format!("s{k}"));
+                format!("{}+{offs}", b.labels.get(&root).cloned().or(slot).unwrap_or("?".into()))
+            }
+            _ => "-".into(),
+        };
+        let _ = write!(s, " v={v} n={}", n.name);
+        s
+    }
+
+    /// The nodes the builder made, from `t`: the launches no case labelled, each after the ones it reads
+    fn made(b: &Tensors, t: Tn, out: &mut Vec<Tn>) {
+        if b.labels.contains_key(&t) || !matches!(b.r.recorded(t).op, Op::Launch(_)) || out.contains(&t) {
+            return;
+        }
+        for s in (0..MAX_SRC).filter_map(|k| b.r.src(t, k)) {
+            made(b, s, out);
+        }
+        out.push(t);
+    }
+
+    /// The table of effects: what `builder`'s launch `lk` does to each of its `n` sources and to its output. Every
+    /// source and output it does not name is In, and New and Full
+    fn effects_table(builder: &str, lk: &Lk, n: usize) -> (Vec<Eff>, Out, DstEff) {
+        let mut eff = vec![Eff::In; n];
+        let out = match (builder, lk) {
+            ("copy", _) => {
+                eff[1] = Eff::Out;
+                (Out::Alias(1), DstEff::Full)
+            }
+            ("set_rows", _) => {
+                eff[0] = Eff::OutPart;
+                (Out::Alias(0), DstEff::Part)
+            }
+            ("kda_put", &Lk::KdaPut { restore, .. }) => {
+                eff[0] = Eff::OutPart;
+                (eff[1], eff[2]) = if restore { (Eff::OutPart, Eff::In) } else { (Eff::Order, Eff::Order) };
+                (Out::New, DstEff::Unwritten)
+            }
+            ("kda_keep", _) => {
+                eff[2] = Eff::Order;
+                (Out::New, DstEff::Full)
+            }
+            ("exl3_linear" | "exl3_linear_ids", _) => {
+                (eff[4], eff[5]) = (Eff::Restoring, Eff::Scratch);
+                (Out::New, DstEff::Full)
+            }
+            ("exl3_moe_gemm", _) => {
+                (eff[3], eff[4]) = (Eff::Scratch, Eff::Scratch);
+                (Out::New, DstEff::Full)
+            }
+            ("exl3_moe_gu", _) => {
+                (eff[8], eff[9]) = (Eff::Out, Eff::Scratch);
+                (Out::New, DstEff::Full)
+            }
+            ("exl3_moe_down", _) => {
+                (eff[0], eff[6]) = (Eff::InOut, Eff::Scratch);
+                (Out::Within(0), DstEff::Full)
+            }
+            ("kda_scan", _) => {
+                (eff[5], eff[6]) = (Eff::InOut, Eff::OutPart);
+                (Out::New, DstEff::Part)
+            }
+            ("kda_win", _) => (Out::New, DstEff::Part),
+            ("lid" | "lid_wmma", _) => {
+                eff[4] = Eff::Scratch;
+                (Out::New, DstEff::Full)
+            }
+            _ => (Out::New, DstEff::Full),
+        };
+        (eff, out.0, out.1)
+    }
+
+    /// `t` as `r` recorded it against what it declares, `eff` and `decl`: its sources' effects, In past them, its
+    /// output's, and its memory where `decl.out` puts it -- a fresh root (New), source k's memory, a View of it at 0
+    /// where it is a root (Alias), source k at 0 (Within), the sink's External (Into)
+    fn recorded_as(r: &Rec, t: Tn, eff: &[Eff], decl: Decl) -> Result<(), String> {
+        let n = r.recorded(t);
+        let src = |k: u8| n.src[k as usize].ok_or(format!("no source {k}"));
+        let mem = match decl.out {
+            Out::New => Mem::Owned,
+            Out::Alias(k) => match r.mem(src(k)?) {
+                Mem::View { root, offs } => Mem::View { root, offs },
+                _ => Mem::View { root: src(k)?, offs: 0 },
+            },
+            Out::Within(k) => Mem::View { root: src(k)?, offs: 0 },
+            Out::Into(e) if r.ext(t) == Some(e) => n.mem,
+            Out::Into(e) => return Err(format!("not into {}", e.name)),
+        };
+        let mut want = [Eff::In; MAX_SRC];
+        want[..eff.len()].copy_from_slice(eff);
+        if (n.eff, n.dst, n.mem) != (want, decl.dst, mem) {
+            let (got, dst) = (&n.eff[..eff.len()], decl.dst);
+            return Err(format!("{got:?}, {:?} in {:?}; declared {eff:?}, {dst:?} in {mem:?}", n.dst, n.mem));
+        }
+        Ok(())
+    }
+
+    /// A case built on a Rec of its own and held to its line (`rec_line`), and each node the builder made to its Lk,
+    /// `effects_table`'s table, and as recorded to its declarations
+    fn check_case(case: &Case) -> Result<(), String> {
+        let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+        let t = (case.call)(&mut b)?;
+        let mut wrong = Vec::new();
+        let now = rec_line(&b, t);
+        if now != case.line {
+            wrong.push(format!("its line\n  now:    {now}\n  frozen: {}", case.line));
+        }
+        let mut nodes = Vec::new();
+        made(&b, t, &mut nodes);
+        if nodes.len() != case.lks.len() {
+            wrong.push(format!("{} nodes made for {} Lks", nodes.len(), case.lks.len()));
+        }
+        for (&node, &lk) in nodes.iter().zip(case.lks) {
+            let on = format!("{lk:?} on {}", rec_line(&b, node));
+            if b.r.recorded(node).op != Op::Launch(lk) {
+                wrong.push(format!("not as its Lk: {on}"));
+            }
+            // the node the builder returns declares the case's, one it reads first (hc_mix's part, a cast) NEW's
+            let decl = if node == t { case.decl } else { NEW };
+            let n = (0..MAX_SRC).rposition(|k| b.r.src(node, k).is_some()).map_or(0, |k| k + 1);
+            let mut eff = vec![Eff::In; n];
+            for &(k, e) in decl.eff {
+                *eff.get_mut(k).ok_or(format!("an effect for source {k} of {n}"))? = e;
+            }
+            let table = effects_table(builder(case.what), &lk, n);
+            if (&eff, decl.out, decl.dst) != (&table.0, table.1, table.2) {
+                wrong.push(format!("{on} declares {:?}, the table's {table:?}", (&eff, decl.out, decl.dst)));
+            }
+            if let Err(e) = recorded_as(&b.r, node, &eff, decl) {
+                wrong.push(format!("{on}, as recorded: {e}"));
+            }
+        }
+        if wrong.is_empty() { Ok(()) } else { Err(wrong.join("\n  ")) }
+    }
+
+    /// The builder a case's name begins with
+    fn builder(what: &str) -> &str { what.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("") }
+
+    /// A Gu is exl3_moe_gu's node, as exl3_moe_down takes it: its fields are private to ops/moe.rs, whose code makes
+    /// one in exl3_moe_gu alone, a function by function count of its struct expressions
+    #[test]
+    fn gu_made_by_exl3_moe_gu_alone() {
+        let code = include_str!("ops/moe.rs").split("\n#[cfg(test)]").next().unwrap_or_default();
+        let (mut within, mut made) = ("", Vec::new());
+        for l in code.lines().map(str::trim_start).filter(|l| !l.starts_with("//")) {
+            let head = ["pub unsafe fn ", "unsafe fn ", "pub fn ", "fn "].iter().find_map(|p| l.strip_prefix(p));
+            if let Some(f) = head.and_then(|f| f.split(['(', '<']).next()) {
+                within = f;
+            }
+            let ident = |c: char| c.is_alphanumeric() || c == '_';
+            let literal = l.match_indices("Gu {").any(|(at, _)| !l[..at].ends_with(ident));
+            if literal && !["pub struct Gu {", "impl Gu {"].contains(&l) {
+                made.push(within);
+            }
+        }
+        assert_eq!(made, ["exl3_moe_gu"], "the functions that make a Gu");
+    }
+
+    /// exl3_moe_down takes a down stack of its Gu's experts alone: over the table's Gu of 6 experts, a stack of 6
+    /// builds and one of 5 or of 7, every other dim the one the Gu wants, is refused
+    #[test]
+    fn down_refuses_other_experts() {
+        let refused = "moe::exl3_moe_down: gu from exl3_moe_gu, 2·inter = d_model, contiguous stacks";
+        for experts in [6, 5, 7] {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let made = unsafe {
+                gu(&mut b).and_then(|g| {
+                    let trellis = b.t("trellis", I16, &[32, 96, 48, experts]);
+                    let (suh, svh) = (b.t("suh", F32, &[768, experts]), b.t("svh", F32, &[1536, experts]));
+                    let ids = b.t("ids.down", I32, &[4, 7]);
+                    exl3_moe_down(&b.r, g, ids, [trellis, suh, svh], 6.5)
+                })
+            };
+            let want = if experts == 6 { Ok(()) } else { Err(refused.to_string()) };
+            assert_eq!(made.map(|_| ()), want, "a down stack of {experts} experts over a Gu of 6");
+        }
+    }
+
+    /// set_rows refuses an idx empty in dim 1 or 2, whose broadcast over b's dims 2 and 3 would take a remainder by
+    /// zero (a panic), and one with dim 3 other than 1, which ggml asserts against; it builds the same idx with those
+    /// dims at 1
+    #[test]
+    fn set_rows_refuses_empty_or_4d_idx() {
+        let idxs = [(&[3, 1, 1][..], true), (&[3, 0][..], false), (&[3, 1, 0][..], false), (&[3, 1, 1, 2][..], false)];
+        for (ne, builds) in idxs {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let made = unsafe {
+                let (a, rows, idx) = (b.t("a", F32, &[32, 10]), b.t("rows", F32, &[32, 3]), b.t("idx", I32, ne));
+                set_rows(&b.r, a, rows, idx)
+            };
+            let ok = match &made { Ok(_) => builds, Err(e) => !builds && e.starts_with("copy::set_rows:") };
+            assert!(ok, "set_rows at an idx {ne:?}: {made:?}");
+        }
+    }
+
+    /// copy and cast take what the copy kernels take, and set_rows' destination likewise (esize, shape): f32 or f16
+    /// elements at strides of whole elements, no dim empty. Copy from x, copy into x, cast of x and set_rows into x
+    /// each build on an f32 or f16 x, a tensor or a view of rows 8 (f32) or 4 (f16) bytes apart, and each refuses an x
+    /// of every other Ty, a view of rows 6 or 3 bytes apart and an empty x; cast into any type but f32 and f16 is
+    /// refused
+    #[test]
+    fn copies_refuse_what_their_kernels_cannot_take() {
+        let others = [I64, I32, I16, I8, Q8_0];
+        assert_eq!(others, Ty::ALL[2..], "every Ty but f32 and f16, in Ty::ALL's order");
+        let mut xs = vec![
+            ("f32", F32, None, 4, true),
+            ("f16", F16, None, 4, true),
+            ("f32 rows 8 B apart", F32, Some(8), 4, true),
+            ("f16 rows 4 B apart", F16, Some(4), 4, true),
+            ("f32 rows 6 B apart", F32, Some(6), 4, false),
+            ("f16 rows 3 B apart", F16, Some(3), 4, false),
+            ("an empty f32", F32, None, 0, false),
+        ];
+        xs.extend(others.map(|ty| ("another Ty", ty, None, 4, false)));
+        let hows = [("copy from", "copy::copy:"), ("copy into", "copy::copy:"), ("cast", "copy::cast:"),
+                    ("set_rows into", "copy::set_rows:")];
+        for (what, ty, nb1, ne1, builds) in xs {
+            for (k, (how, refused)) in hows.into_iter().enumerate() {
+                let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+                let made = unsafe {
+                    let t = b.t("t", ty, &[32, ne1, 2]);
+                    let x = match nb1 { Some(nb1) => b.rows("x", t, &[1, 4], nb1, 0), None => t };
+                    let d = b.r.d(x);
+                    let y = b.t("y", F32, &[d.nelements()]);
+                    let (rows, idx) = (b.t("rows", F32, &[d.ne[0], 1, d.ne[2], d.ne[3]]), b.t("idx", I32, &[1]));
+                    match k {
+                        0 => copy(&b.r, x, y),
+                        1 => copy(&b.r, y, x),
+                        2 => cast(&b.r, x, Ty::F32),
+                        _ => set_rows(&b.r, x, rows, idx),
+                    }
+                };
+                let ok = match &made { Ok(_) => builds, Err(e) => !builds && e.starts_with(refused) };
+                assert!(ok, "{how} {what} ({ty:?}): {made:?}");
+            }
+        }
+        for ty in Ty::ALL {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let made = unsafe {
+                let x = b.t("x", F32, &[32, 4]);
+                cast(&b.r, x, ty)
+            };
+            let builds = matches!(ty, Ty::F32 | Ty::F16);
+            let ok = match &made { Ok(_) => builds, Err(e) => !builds && e.starts_with("copy::cast:") };
+            assert!(ok, "cast into {ty:?}: {made:?}");
+        }
+    }
+
+    /// `run`'s cases lowered: each case's node sunk and its recording finished, every launch of the tape as its
+    /// steps hold it before any plan is bound, a line a step -- the case, the launch, the step's place, then the kernel
+    /// with its geometry and arguments or the BLAS product with its numbers and operands, each pointer a placeholder
+    /// (the slot from bit 56, 1 the output and k + 2 source k, over an offset in bytes), or what the lowering refused.
+    /// Each launch passes its tensors as its node declares
+    /// them (`passed_as_declared`), and each plan resolves and holds its launches to their tensors, there and after a
+    /// move (`digests`)
+    fn steps(run: Run) -> Vec<String> {
+        let mut lines = Vec::new();
+        for case in cases().iter().filter(|c| c.run == run) {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let t = (case.call)(&mut b).unwrap_or_else(|e| panic!("{}: {e}", case.what));
+            b.r.sink(t);
+            let mut p = Planned::default();
+            let fit = b.r.finish(None, &mut p);
+            for (i, op) in p.tape().ops.iter().enumerate() {
+                let steps = p.tape().step_lines(i);
+                lines.extend(steps.iter().enumerate().map(|(k, step)| {
+                    format!("{}\t{}\t{k}/{}\t{step}", case.what, op.lk.name(), steps.len())
+                }));
+            }
+            passed_as_declared(&b.r, &p).unwrap_or_else(|e| panic!("{}: {e}", case.what));
+            digests(&b.r, &format!("{fit:?}"), &mut p, 1 << 44, None).unwrap_or_else(|e| panic!("{}: {e}", case.what));
+            assert!(p.at().is_some(), "{}: its plan does not resolve", case.what);
+        }
+        lines
+    }
+
+    /// A restore reads its producer where that lies: that one moved alone, as a due relink of a reader finds it, each
+    /// put's planes and convolution input point there, its window, state and descriptor where they always lie
+    #[test]
+    fn a_restore_follows_its_producer() {
+        for (entries, kept) in [(1, 3), (2, 6)] {
+            let (r, mut p) = restore(entries, kept);
+            let held = passed_as_declared(&r, &p).and_then(|_| digests(&r, "", &mut p, 0, Some(1 << 44)));
+            held.unwrap_or_else(|e| panic!("{entries} entries: {e}"));
+            for at in [1 << 45, 1 << 44] {
+                p.resolve(0, Some(at)).expect("linked");
+                let (ran, puts) = tapped(|| unsafe { p.tape().run(null_mut()) });
+                let to = |l: usize| {
+                    vec![l << 40, l << 40 | 1 << 36, at + ((2 * l) << 28), at + ((2 * l + 1) << 28), 1 << 39]
+                };
+                let got: Vec<Vec<usize>> = puts.iter().map(|put| match put {
+                    Step::Kernel(d) => d.pointers().map(|(_, to)| to).collect(),
+                    _ => vec![],
+                }).collect();
+                assert_eq!((ran, got), (Ok(()), [1, 2, 3].map(to).to_vec()), "{entries} at {at:#x}");
+            }
+        }
+    }
+
+    /// The table's lines (`steps`), a part after the other, against goldens/steps.tsv (`golden`): what holds each
+    /// launch's arithmetic, the geometry and arguments its ops fn makes, to the frozen lines
+    #[test]
+    fn lowered_steps_as_frozen() {
+        let lines: Vec<String> = [Run::Here, Run::Defaults, Run::MoeGemm1].into_iter().flat_map(steps).collect();
+        let new = concat!(env!("CARGO_MANIFEST_DIR"), "/target/goldens-new");
+        golden(new, "steps.tsv", include_str!("../goldens/steps.tsv"), &lines).unwrap_or_else(|e| panic!("{e}"));
+        eprintln!("lowered steps: {} lines", lines.len());
+    }
+
+    /// The table, each case held (`check_case`); then what it reaches: every builder of ops/, every ops launch,
+    /// each case by its own name
+    #[test]
+    fn roundtrip() {
+        let all = cases();
+        let mut failed: Vec<String> = all.iter().enumerate()
+            .filter_map(|(i, c)| check_case(c).err().map(|e| format!("case {i}, {}: {e}", c.what))).collect();
+        let builders: BTreeSet<&str> = SOURCES.iter().filter(|(f, _)| f.starts_with("ops/"))
+            .flat_map(|(_, text)| text.lines())
+            .filter_map(|l| l.strip_prefix("pub unsafe fn ")?.split_once("(ctx: ").map(|(f, _)| f)).collect();
+        let reached: BTreeSet<&str> = all.iter().map(|c| builder(c.what)).collect();
+        if reached != builders { failed.push(format!("the builders reached: {reached:?}, of {builders:?}")); }
+        let reached_launches: BTreeSet<&str> = all.iter().flat_map(|c| c.lks).map(|lk| lk.name()).collect();
+        if reached_launches != launches().into_iter().collect() {
+            failed.push(format!("the launches reached: {reached_launches:?}, of ops.rs's"));
+        }
+        if all.iter().map(|c| c.what).collect::<BTreeSet<_>>().len() != all.len() {
+            failed.push("a case named twice".into());
+        }
+        eprintln!("lk table: {} cases, {} builders, {} launches", all.len(), reached.len(), reached_launches.len());
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+}

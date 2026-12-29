@@ -15,31 +15,23 @@ layout, they differ from those of transformers by at most 1e-5 of the largest lo
 codebook `mul1`, agrees with two decoders in PyTorch on tensors of random bits. The reference also reads the model
 from an EXL3 pack of ExLlamaV3; on a small pack of random bits, the same bound holds.
 
-The reference has run the text model of Qwen4-35B-A3B, without the MTP layer, from one such pack
-(`turboderp/Qwen4-35B-A3B-exl3`, branch `4.17bpw_h5_ng8`). On the first 4,096 tokens of the WikiText-2 raw test set its
-perplexity is 6.233; ExLlamaV3 1.7.4 gives 6.225 to 6.248 on the same tokens, in four runs with different precision and
-kernel settings. These were runs by hand, not a test in this repository. The published BF16 weights have not been run.
+The reference has run the text model of **Qwen4-35B-A3B** from a published EXL3 pack, without the MTP layer.
+The published BF16 weights have not been run. The [development history](docs/history.md) covers the comparison
+with ExLlamaV3, experiments with expert precision and the migration from ggml.
 
-The GPU kernels of the runtime are here (`kernels-rs`); the runtime itself follows (see the plan).
+The GPU runtime (`crates/runtime`) and its kernels (`kernels-rs`) are here. No model in this repository runs on them
+yet, and the runtime finds HIP only in a process that has already loaded it (see the plan).
 
 ## Plan
 
-The first model is **Qwen4-35B-A3B**. The work is done in this order:
+The runtime and kernels first ran GLM-5.3-Flash in a separate engine. To run Qwen4 here, the runtime needs to load
+HIP itself and accept kernels from a model crate. The Qwen4 crate then needs a GPU graph and kernels for its
+operations, each checked against the CPU reference.
 
-1. A CPU reference implementation, one component at a time: Gated DeltaNet, the sparse attention with its block
-   indexer, the gated residual, the n-gram embedding and the MoE router. Each component is checked against the
-   outputs of Hugging Face transformers on small random configurations, so the tests need no weights. The
-   reference is written from the model's published description and configuration; transformers is used as a test
-   oracle only. The MTP layer waits until a reference implementation runs it.
-2. The tokenizer.
-3. A safetensors loader, and later a GGUF loader.
-4. GPU kernels for the parts that are new in Qwen4, each with a standalone test against the CPU reference.
-5. A reader for EXL3, the quantized format of [ExLlamaV3](https://github.com/turboderp-org/exllamav3), so that the
-   reference and then the runtime can run the packs that are published in it. A converter in Rust may follow.
-
-The GPU runtime (the HIP executor, memory management, the recorder and the kernels it serves) was developed
-separately, for GLM-5.3-Flash. Its kernels are in `kernels-rs`; the runtime crate moves into this repository when its
-current refactoring is complete. Qwen4's Gated DeltaNet and MoE on the GPU wait for that move.
+The CPU reference follows the published model description and configuration. Hugging Face transformers is used
+only as a test oracle: it supplies outputs for small random models. The MTP layer waits for a reference
+implementation that runs it. A GGUF loader and a Rust converter for EXL3, the quantized format of
+[ExLlamaV3](https://github.com/turboderp-org/exllamav3), may follow.
 
 ## Layout
 
@@ -50,11 +42,23 @@ current refactoring is complete. Qwen4's Gated DeltaNet and MoE on the GPU wait 
 | `crates/mix`       | `inspiral-mix`: writes a pack in which some experts have more bits                |
 | `crates/qwen4`     | `inspiral-qwen4`: the CPU reference for Qwen4                                     |
 | `crates/replay`    | `inspiral-replay`: runs token sequences with experts of two precisions            |
+| `crates/runtime`   | `inspiral-runtime`: the GPU runtime: recorder, plans, executor, memory, libraries |
 | `crates/tokenizer` | `inspiral-tokenizer`: the tokenizer of Qwen4                                      |
 | `kernels-rs/gpu`   | `inspiral-kernels`: the runtime's GPU kernels for gfx1151, in Rust                |
 | `kernels-rs/abi`   | `inspiral-kernel-abi`: the launch geometry that the kernels and launchers share   |
 | `kernels-rs/check` | `inspiral-kernel-check`: runs EXL3 kernels and compares them with the CPU         |
 | `oracle`           | Python scripts that write the test fixtures                                       |
+
+### Local experiments
+
+Keep inputs, replay outputs and diagnostic dumps outside the repository or under the ignored `runs/` directory
+at its root. Replay files include the input token IDs, which can be decoded back into text. Runtime dumps include
+caller-supplied labels and tensor names. Use synthetic inputs for test fixtures and record aggregate results in
+[the development history](docs/history.md).
+
+`inspiral-mix` copies extra files from the input pack and creates an absolute symlink to the n-gram table.
+Before sharing a pack, check the copied files and replace the link with a copy of the table to keep local paths
+out of the archive.
 
 ## Building
 
@@ -100,12 +104,12 @@ check their hashes and run them.
 ```sh
 cargo test --manifest-path kernels-rs/abi/Cargo.toml
 RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path kernels-rs/abi/Cargo.toml --no-deps
-cd kernels-rs/gpu && cargo build --release
+(cd kernels-rs/gpu && cargo build --release)
 ```
 
 The last command writes the code object for gfx1151, `inspiral_kernels.elf`, into
-`kernels-rs/gpu/target/amdgcn-amd-amdhsa/release`. The runtime's build script, which comes with the runtime crate,
-builds it the same way, holds it to the rules the kernels keep (no static LDS, no scratch, no spills) and checks the
+`kernels-rs/gpu/target/amdgcn-amd-amdhsa/release`. The runtime's build script (`crates/runtime/build.rs`) builds it
+the same way, holds it to the rules the kernels keep (no static LDS, no scratch, no spills) and checks the
 arguments of each kernel on the kernel list (`kernels-rs/abi`): their number, offsets, sizes and kinds.
 
 `kernels-rs/check` launches the kernels that decode EXL3 linear layers and compares the results with a model of them on
@@ -117,6 +121,20 @@ cargo test --manifest-path kernels-rs/check/Cargo.toml
 cargo run --release --manifest-path kernels-rs/check/Cargo.toml -- \
     kernels-rs/gpu/target/amdgcn-amd-amdhsa/release/inspiral_kernels.elf
 ```
+
+### The runtime
+
+`crates/runtime` is outside the workspace too, because it embeds the GPU kernels. Its build needs the pinned nightly
+above, a C++ compiler and the headers of HIP and hipBLASLt (on Debian, `libhipblaslt-dev` and `libhipblas-common-dev`).
+It looks for them in `/opt/rocm/include` and `/usr/include`; `INSPIRAL_ROCM_INCLUDE` names another directory. The tests
+need no GPU, and `HIP_VISIBLE_DEVICES=-1` keeps them off one:
+
+```sh
+HIP_VISIBLE_DEVICES=-1 cargo test --manifest-path crates/runtime/Cargo.toml
+```
+
+The crate links to no ROCm library. It uses the HIP library that the process has already loaded, and opens the BLAS
+libraries from the same directory when it needs them.
 
 ## License
 
@@ -136,5 +154,6 @@ Version 2.0, as its own licence file there states.
 
 Parts of `kernels-rs` are derived from ggml, Piotr Wilkin's fork of llama.cpp, ExLlamaV3 and Kyojin, all under the
 MIT license. `kernels-rs/ORIGINS.md` lists them file by file, and `kernels-rs/licenses` holds their notices.
-`crates/exl3` follows the source of ExLlamaV3, and `crates/exl3/licenses` holds its notice. The derived parts also
-remain under the MIT license, so a copy of them must keep the notices.
+Parts of `crates/runtime` follow ggml and Kyojin; `crates/runtime/ORIGINS.md` lists them, and `crates/runtime/licenses`
+holds the notices. `crates/exl3` follows the source of ExLlamaV3, and `crates/exl3/licenses` holds its notice. The
+derived parts also remain under the MIT license, so a copy of them must keep the notices.

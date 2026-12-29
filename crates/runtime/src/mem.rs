@@ -1,0 +1,696 @@
+//! Device memory of the runtime's own: a plan's region (`Region`), made by the allocation funnel (`hip::alloc`); a
+//! persistent owner's memory (`Packed`), placed by `pack`, which re-implements ggml's placement of tensors in a buffer
+//! of ggml-cuda's type; the copies of a persistent tensor's bytes on the executor's stream (`h2d`, `d2h`, `fill`,
+//! `d2d`); and the region table, against which the effect checks (`ExecOpts::effects`) hold every persistent tensor
+//! outside the live regions and every arena entry, a weight's too, inside one live owner.
+
+use std::ffi::c_void;
+use std::fmt::Arguments;
+use std::num::NonZeroU64;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use super::funnel::Stream;
+use super::hip::{self, DevBuf, Hip, HipError};
+use super::rec::{Desc, DevPtr, Ext, ExtKey, Name, Rec, ALIGN};
+use crate::registry;
+
+/// A plan's home: one plan's own, an arena several plans take turns in, the prefill's scratch or a one-off's, `size`
+/// bytes from the funnel (`hip::alloc`, counted), slack included, or in the tests host memory (`host`); named
+/// `region:<what>` in a dump's registry while it lives, and in the region table where it was made under the effect
+/// checks (`tabled`). Its drop leaves both and frees it.
+pub struct Region {
+    bytes: Bytes,
+    size: usize,
+    tabled: bool,
+}
+
+/// A region's or a persistent owner's bytes: device memory, or in the tests host memory in lines of ALIGN
+/// (`Region::host`, `Packed::host`) or a fake's address, none of its own (`Packed::fake`)
+enum Bytes {
+    Dev(DevBuf),
+    #[cfg(any(test, feature = "test-support"))]
+    Host(Vec<Line>),
+    #[cfg(any(test, feature = "test-support"))]
+    At(usize),
+}
+
+impl Bytes {
+    /// Where they begin
+    fn base(&self) -> usize {
+        match self {
+            Bytes::Dev(b) => b.ptr() as usize,
+            #[cfg(any(test, feature = "test-support"))]
+            Bytes::Host(v) => v.as_ptr() as usize,
+            #[cfg(any(test, feature = "test-support"))]
+            Bytes::At(at) => *at,
+        }
+    }
+}
+
+/// ALIGN bytes, aligned to ALIGN: a host region's unit, so that its base is aligned as hipMalloc's is
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy)]
+#[repr(align(128))]
+struct Line {
+    _bytes: [u8; ALIGN],
+}
+
+#[cfg(any(test, feature = "test-support"))]
+const _: () = assert!(align_of::<Line>() == ALIGN, "a host region's base aligned as the recorder aligns");
+
+impl Region {
+    /// `size` bytes of device memory, `region:<what>` to a dump's registry, entered in the region table where `tabled`
+    /// (a Backend with the effect checks on). Err for 0 bytes (ggml gives a dummy buffer with no base there), for a
+    /// base that is no multiple of ALIGN (the recorder's layouts start at it) and for a table with no free entry; and
+    /// `refused`, the caller's text, where hipMalloc fails.
+    pub fn new(size: usize, what: &str, tabled: bool, refused: Arguments) -> Result<Region, String> {
+        let dev = || hip::alloc(size, "hipMalloc").map(Bytes::Dev).map_err(|_| refused.to_string());
+        Region::made(size, what, tabled, dev)
+    }
+
+    /// `new`'s host arm, the tests' alone (the seam's: a Backend with no stream): `size` bytes of host memory, its
+    /// base aligned to ALIGN, refused and entered as `new`'s are (`made`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn host(size: usize, what: &str, tabled: bool) -> Result<Region, String> {
+        Region::made(size, what, tabled, || Ok(Bytes::Host(vec![Line { _bytes: [0; ALIGN] }; size.div_ceil(ALIGN)])))
+    }
+
+    /// `size` bytes from `bytes` as a region, both arms': 0 refused before any is made, its base held to ALIGN, entered
+    /// in the table where `tabled`, then in a dump's registry.
+    fn made(size: usize, what: &str, tabled: bool, bytes: impl FnOnce() -> Result<Bytes, String>)
+            -> Result<Region, String> {
+        if size == 0 { return Err(format!("region:{what}: 0 bytes, which no allocation holds")); }
+        let mut r = Region { bytes: bytes()?, size, tabled: false };
+        let base = r.base();
+        if !base.is_multiple_of(ALIGN) {
+            return Err(format!("region:{what}: its base {base:#x} is not a multiple of {ALIGN}"));
+        }
+        if tabled {
+            table().enter(base, size, what)?;
+            r.tabled = true;
+        }
+        registry::add(format_args!("region:{what}"), base, size);
+        Ok(r)
+    }
+
+    /// Where its bytes begin
+    pub fn base(&self) -> usize { self.bytes.base() }
+
+    /// Its bytes, slack included: what it was made with
+    pub fn size(&self) -> usize { self.size }
+}
+
+impl Drop for Region {
+    fn drop(&mut self) {
+        let base = self.base();
+        registry::remove(base, self.size);
+        if self.tabled { table().leave(base); }
+    }
+}
+
+/// A persistent owner's memory: one allocation from the funnel (`hip::alloc`, counted), or in the tests host memory
+/// (`host`), of `pack`'s total over the owner's entries in creation order -- the size of the one buffer
+/// ggml_backend_alloc_ctx_tensors makes for them (ggml-alloc.c:1182-1225) -- its base held to ALIGN; each entry an Ext
+/// at its offset with a key of its own (`ext`, `exts`); named in a dump's registry by its owner (`register`), and in
+/// the region table's owners where made under the effect checks (`tabled`). Its drop leaves both and frees it, as
+/// ggml_backend_buffer_free does.
+pub struct Packed {
+    bytes: Bytes,
+    size: usize,
+    tabled: bool,
+}
+
+impl Packed {
+    /// Room for `entries`, an owner's in creation order, of device memory; `what` the owner (the KDA state, the DSA
+    /// cache, ..): Err `could not allocate {what}`, ggml's text where it made no buffer, for 0 bytes and where
+    /// hipMalloc fails, and Err for a base off ALIGN and for a table with no free owner's entry (`made`).
+    pub fn new(entries: impl IntoIterator<Item = Desc>, what: &str, tabled: bool) -> Result<Packed, String> {
+        let refused = |_| format!("could not allocate {what}");
+        Packed::made(entries, what, tabled, |size| hip::alloc(size, "hipMalloc").map(Bytes::Dev).map_err(refused))
+    }
+
+    /// `new`'s host arm, the tests' alone (a Backend with no stream): host memory, its base aligned to ALIGN, every
+    /// byte 0xA5, as hipMalloc zeroes none, so that a host test sees what an owner's maker zeroes
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn host(entries: impl IntoIterator<Item = Desc>, what: &str, tabled: bool) -> Result<Packed, String> {
+        let host = |size: usize| Bytes::Host(vec![Line { _bytes: [0xA5; ALIGN] }; size.div_ceil(ALIGN)]);
+        Packed::made(entries, what, tabled, |size| Ok(host(size)))
+    }
+
+    /// A fake's, for test fixtures: `size` bytes at `at`, none of its own, in no table
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fake(at: usize, size: usize) -> Packed { Packed { bytes: Bytes::At(at), size, tabled: false } }
+
+    /// Room for `entries` from `bytes`, both arms': `pack`'s total over them in creation order, the one fold that sizes
+    /// either arm, 0 refused before any is made, its base held to ALIGN, entered in the table's owners where `tabled`.
+    fn made(entries: impl IntoIterator<Item = Desc>, what: &str, tabled: bool,
+            bytes: impl FnOnce(usize) -> Result<Bytes, String>) -> Result<Packed, String> {
+        let size = entries.into_iter().fold(0, |at, d| pack(at, &d));
+        if size == 0 { return Err(format!("could not allocate {what}")); }
+        let mut p = Packed { bytes: bytes(size)?, size, tabled: false };
+        let base = p.bytes.base();
+        if !base.is_multiple_of(ALIGN) {
+            return Err(format!("{what}: its base {base:#x} is not a multiple of {ALIGN}"));
+        }
+        if tabled {
+            table().enter_owner(base, size, what)?;
+            p.tabled = true;
+        }
+        Ok(p)
+    }
+
+    /// Its bytes: `pack`'s total over the owner's entries, the size of ggml's buffer for them
+    pub fn size(&self) -> usize { self.size }
+
+    /// The entry of `d` at `off`, as the recorder sees it: at the base plus `off`, unnamed (as the entries of the
+    /// caches and the tables stay), its key `ExtKey::fresh`'s. Its bytes past the owner's are a panic, as
+    /// ggml_tallocr_alloc aborts where a tensor does not fit its buffer (ggml-alloc.c:80-83)
+    pub fn ext(&self, off: usize, d: Desc) -> Ext {
+        let (base, size) = (self.bytes.base(), self.size);
+        if d.checked_nbytes().and_then(|n| off.checked_add(n)).is_none_or(|end| end > size) {
+            panic!("an entry out of bounds: {} B at {off} of the owner at {base:#x}, its {size} B", d.nbytes());
+        }
+        let at = NonZeroU64::new((base + off) as u64).expect("an entry's address, past a base");
+        Ext { key: ExtKey::fresh(), d, at: DevPtr(at), name: Name::default() }
+    }
+
+    /// The entries of `ds`, in creation order from the base, each where `pack` places it (`ext`)
+    pub fn exts<const N: usize>(&self, ds: [Desc; N]) -> [Ext; N] {
+        let mut at = 0;
+        ds.map(|d| { let e = self.ext(at, d); at = pack(at, &d); e })
+    }
+
+    /// Its bytes are `name`'s in a dump's registry: `kda[il]`, `pool_tables` and the rest
+    pub fn register(&self, name: Arguments) { registry::add(name, self.bytes.base(), self.size) }
+}
+
+impl Drop for Packed {
+    fn drop(&mut self) {
+        let base = self.bytes.base();
+        registry::remove(base, self.size);
+        if self.tabled { table().leave_owner(base); }
+    }
+}
+
+/// ggml's placement, an entry at a time: an entry of `d` at `at` ends at `at` plus its alloc_size (`Desc::alloc_size`,
+/// the HIP buffer type's) rounded up to ALIGN, where the next entry begins. So ggml_backend_alloc_ctx_tensors sizes a
+/// context's tensors (ggml-alloc.c:1198) and ggml_tallocr_alloc places them back to back in creation order (:76-92), in
+/// one buffer of the sum.
+pub fn pack(at: usize, d: &Desc) -> usize { at + d.alloc_size().next_multiple_of(ALIGN) }
+
+// The copies: a persistent tensor's bytes set from the host (`h2d`), read back (`d2h`), filled (`fill`) or copied to
+// another's (`d2d`), each by one hipMemcpyAsync or hipMemsetAsync on `s`, the executor's stream (its owner's, taken
+// from the Backend at its making), then a wait for that stream before the call returns, after its Err too, so that no
+// host byte is left to a copy in flight: ggml's set, get and memset copy the same bytes on HIP's per-thread stream and
+// wait for each (ggml-cuda.cu:895-917). `n` bytes from `off` past the entry's bytes (`Desc::nbytes`, ggml_nbytes' port)
+// are a panic naming the entry, the offset and the size, as ggml's asserts abort (ggml-backend.cpp:345, :360, :419); 0
+// bytes copy nothing, as there. With no stream, the tests' host memory (`stream`).
+
+/// `src` into `e`'s bytes from `off`
+pub fn h2d(s: Option<Stream>, e: &Ext, off: usize, src: &[u8]) -> Result<(), String> {
+    if src.is_empty() { return Ok(()); }
+    let at = bounded(e, off, src.len(), "write");
+    let Some(s) = stream(s, cfg!(any(test, feature = "test-support")), e)? else {
+        #[cfg(any(test, feature = "test-support"))]
+        unsafe { (at as *mut u8).copy_from_nonoverlapping(src.as_ptr(), src.len()) }
+        return Ok(());
+    };
+    let hip = hip::get()?;
+    let kind = hip::MEMCPY_HOST_TO_DEVICE;
+    let copied = unsafe { (hip.memcpy_async)(at as *mut c_void, src.as_ptr().cast(), src.len(), kind, s.as_ptr()) };
+    waited(hip, s, copied, "hipMemcpyAsync (a persistent tensor's write)")
+}
+
+/// `e`'s bytes from `off` into `dst`
+pub fn d2h(s: Option<Stream>, e: &Ext, off: usize, dst: &mut [u8]) -> Result<(), String> {
+    if dst.is_empty() { return Ok(()); }
+    let at = bounded(e, off, dst.len(), "read");
+    let Some(s) = stream(s, cfg!(any(test, feature = "test-support")), e)? else {
+        #[cfg(any(test, feature = "test-support"))]
+        unsafe { dst.as_mut_ptr().copy_from_nonoverlapping(at as *const u8, dst.len()) }
+        return Ok(());
+    };
+    let (hip, n) = (hip::get()?, dst.len());
+    let kind = hip::MEMCPY_DEVICE_TO_HOST;
+    let copied = unsafe { (hip.memcpy_async)(dst.as_mut_ptr().cast(), at as *const c_void, n, kind, s.as_ptr()) };
+    waited(hip, s, copied, "hipMemcpyAsync (a persistent tensor's read)")
+}
+
+/// `n` bytes of `e` from `off` set to `byte`
+pub fn fill(s: Option<Stream>, e: &Ext, off: usize, n: usize, byte: u8) -> Result<(), String> {
+    if n == 0 { return Ok(()); }
+    let at = bounded(e, off, n, "write");
+    let Some(s) = stream(s, cfg!(any(test, feature = "test-support")), e)? else {
+        #[cfg(any(test, feature = "test-support"))]
+        unsafe { (at as *mut u8).write_bytes(byte, n) }
+        return Ok(());
+    };
+    let hip = hip::get()?;
+    let set = unsafe { (hip.memset_async)(at as *mut c_void, byte.into(), n, s.as_ptr()) };
+    waited(hip, s, set, "hipMemsetAsync (a persistent tensor's fill)")
+}
+
+/// `n` bytes of `src` from its offset into `dst` from its offset, each range held to its entry's bytes as ggml's view
+/// assert holds a view to its source (a prefix's rows, a snapshot's lanes)
+pub fn d2d(s: Option<Stream>, (src, so): (&Ext, usize), (dst, off): (&Ext, usize), n: usize) -> Result<(), String> {
+    if n == 0 { return Ok(()); }
+    let (from, at) = (bounded(src, so, n, "read"), bounded(dst, off, n, "write"));
+    let Some(s) = stream(s, cfg!(any(test, feature = "test-support")), dst)? else {
+        #[cfg(any(test, feature = "test-support"))]
+        unsafe { (at as *mut u8).copy_from(from as *const u8, n) }
+        return Ok(());
+    };
+    let hip = hip::get()?;
+    let kind = hip::MEMCPY_DEVICE_TO_DEVICE;
+    let copied = unsafe { (hip.memcpy_async)(at as *mut c_void, from as *const c_void, n, kind, s.as_ptr()) };
+    waited(hip, s, copied, "hipMemcpyAsync (a persistent tensor's copy)")
+}
+
+/// Where `n` bytes from `off` of `e` begin: a panic past its bytes, as ggml's "tensor {what} out of bounds" assert
+fn bounded(e: &Ext, off: usize, n: usize, what: &str) -> usize {
+    let (at, bytes) = (e.at.0.get() as usize, e.d.nbytes());
+    if off.checked_add(n).is_none_or(|end| end > bytes) {
+        panic!("tensor {what} out of bounds: {n} B at {off} of '{}' at {at:#x}, its {bytes} B", e.name);
+    }
+    at + off
+}
+
+/// The stream a copy of `e` goes on: `s`; with none, host memory (None) where `host` (the tests: a CPU backend's owner,
+/// a fake), else an Err
+fn stream(s: Option<Stream>, host: bool, e: &Ext) -> Result<Option<Stream>, String> {
+    match s {
+        Some(s) => Ok(Some(s)),
+        None if host => Ok(None),
+        None => Err(format!("'{}' at {:#x}: a copy with no stream, which only the tests' host memory takes", e.name,
+                            e.at.0.get())),
+    }
+}
+
+/// `copied`, a copy's call on `s`, then `s` waited for, after its Err too; `what` names the copy in its Err
+fn waited(hip: &Hip, s: Stream, copied: HipError, what: &str) -> Result<(), String> {
+    let synced = unsafe { (hip.stream_synchronize)(s.as_ptr()) };
+    hip.check(copied, what).and(hip.check(synced, "hipStreamSynchronize (a persistent tensor's copy)"))
+}
+
+/// The live plan regions the table holds at once at most: a region more under the effect checks is refused
+const LIVE: usize = 64;
+
+/// Maximum number of live persistent owners in the table. With effect checks enabled, a full table refuses
+/// new owners. Only owners whose tensors a plan reads need an entry.
+const OWNERS: usize = 256;
+
+/// The region table, for the rule that no external write overlaps scratch, held against every region: each live region
+/// made under the effect checks (`ExecOpts::effects`), its base and size, in no order, and its counts -- regions
+/// entered, the most live at once, and the finishes and moves that held a plan outside them (`outside`) where one or
+/// more was live, so that checks against an empty table count none. Fixed, so that a region made under the checks in a
+/// request (a one-off's) grows nothing. Each live persistent owner that plans read, made under the checks, is in it too
+/// (`Backend::packed`'s `read`), an entry of the other kind (`owned`), and its counts apart -- owners entered, the most
+/// live at once, and the finishes and moves that held one arena entry or more inside them -- so that neither kind
+/// changes the other's numbers.
+struct Table {
+    n: usize,
+    live: [(usize, usize); LIVE],
+    counts: [u64; 3],
+    owners: usize,
+    owned: [(usize, usize); OWNERS],
+    owner_counts: [u64; 3],
+}
+
+impl Table {
+    const fn new() -> Table {
+        Table { n: 0, live: [(0, 0); LIVE], counts: [0; 3], owners: 0, owned: [(0, 0); OWNERS], owner_counts: [0; 3] }
+    }
+
+    /// `size` bytes at `base` live, counted; Err naming `what` where every entry is taken.
+    fn enter(&mut self, base: usize, size: usize, what: &str) -> Result<(), String> {
+        if self.n == LIVE { return Err(format!("region:{what}: the region table's {LIVE} entries are all live")); }
+        self.live[self.n] = (base, size);
+        self.n += 1;
+        self.counts[0] += 1;
+        self.counts[1] = self.counts[1].max(self.n as u64);
+        Ok(())
+    }
+
+    /// The region at `base` freed.
+    fn leave(&mut self, base: usize) {
+        if let Some(k) = self.live[..self.n].iter().position(|&(b, _)| b == base) {
+            self.n -= 1;
+            self.live[k] = self.live[self.n];
+        }
+    }
+
+    /// `enter` for a persistent owner, `what`: Err naming it where every owner's entry is taken.
+    fn enter_owner(&mut self, base: usize, size: usize, what: &str) -> Result<(), String> {
+        if self.owners == OWNERS { return Err(format!("{what}: the region table's {OWNERS} owners are all live")); }
+        self.owned[self.owners] = (base, size);
+        self.owners += 1;
+        self.owner_counts[0] += 1;
+        self.owner_counts[1] = self.owner_counts[1].max(self.owners as u64);
+        Ok(())
+    }
+
+    /// The owner at `base` freed.
+    fn leave_owner(&mut self, base: usize) {
+        if let Some(k) = self.owned[..self.owners].iter().position(|&(b, _)| b == base) {
+            self.owners -= 1;
+            self.owned[k] = self.owned[self.owners];
+        }
+    }
+}
+
+static TABLE: Mutex<Table> = Mutex::new(Table::new());
+
+fn table() -> MutexGuard<'static, Table> { TABLE.lock().unwrap_or_else(PoisonError::into_inner) }
+
+/// The regions' counts: entered, the most live at once, and the finishes and moves held outside one or more (`Table`)
+pub fn regions() -> [u64; 3] { table().counts }
+
+/// The owners' counts: entered, the most live at once, and the finishes and moves that held one arena entry or more
+/// inside them (`Table`)
+pub fn owners() -> [u64; 3] { table().owner_counts }
+
+/// The effect checks' rule against every region: each persistent tensor `r` interned outside every live plan region of
+/// the table (`Rec::clear_of`), counted where one or more is live: at each finish (`ours`, `ordered`) and each move
+/// (`Backend::moved`), against the regions live then. And each arena entry it interned whole inside exactly one live
+/// persistent owner (`Rec::held_in`), counted where it interned one or more. Allocates nothing.
+pub fn outside(r: &Rec) -> Result<(), String> {
+    let mut t = table();
+    r.clear_of(&t.live[..t.n])?;
+    let held = r.held_in(&t.owned[..t.owners])?;
+    if t.n > 0 { t.counts[2] += 1; }
+    if held > 0 { t.owner_counts[2] += 1; }
+    Ok(())
+}
+
+/// The live regions the table holds now: the tests' read of a region's leave (`place`'s, a drop's)
+#[cfg(test)]
+pub fn in_table() -> usize { table().n }
+
+#[cfg(test)]
+mod tests {
+    use std::array::from_fn;
+    use std::num::NonZeroU64;
+
+    use super::{d2d, d2h, fill, h2d, stream, Packed, Region, Table, LIVE, OWNERS};
+    use crate::mem::pack;
+    use crate::rec::{Desc, DevPtr, Ext, ExtKey, Name, Rec, ALIGN};
+    use crate::tensor::Ty;
+    use crate::tests::non_test;
+
+    /// The host arm makes a region of the size asked, its base aligned to ALIGN, and refuses 0 bytes as `new` does; the
+    /// table takes LIVE regions, counted, refuses one more by name, and a region's leave frees its entry, the last
+    /// entry's too. Held by their source lines: the base's check, the registry's removal and the device arm's
+    /// allocation of the size the host arm takes, each twice (a Region's and a Packed's), and the registry's name, once
+    /// (a Region's): no host arm makes a base off ALIGN or calls hipMalloc, and no test process turns a dump's registry
+    /// on
+    #[test]
+    fn a_region_is_aligned_and_tabled() {
+        let code = non_test(include_str!("mem.rs")).expect("mem.rs's code");
+        for (pin, n) in [("if !base.is_multiple_of(ALIGN) {", 2), ("registry::remove(base, self.size);", 2),
+                         ("registry::add(format_args!(\"region:{what}\"), base, size);", 1),
+                         ("hip::alloc(size, \"hipMalloc\").map(Bytes::Dev)", 2)] {
+            assert_eq!(code.matches(pin).count(), n, "{pin}");
+        }
+        let r = Region::host(ALIGN + 1, "test", false).expect("a host region");
+        assert_eq!((r.size(), r.base() % ALIGN), (ALIGN + 1, 0), "its size, its base aligned");
+        let zero = Some("region:zero: 0 bytes, which no allocation holds");
+        assert_eq!(Region::host(0, "zero", false).err().as_deref(), zero, "0 bytes");
+        let mut t = Table::new();
+        for k in 0..LIVE { t.enter(k * ALIGN, ALIGN, "test").expect("a free entry"); }
+        let full = format!("region:more: the region table's {LIVE} entries are all live");
+        assert_eq!(t.enter(LIVE * ALIGN, ALIGN, "more"), Err(full), "one past LIVE");
+        assert_eq!(t.counts, [LIVE as u64, LIVE as u64, 0], "entered and live, the refused one not counted");
+        t.leave(0);
+        assert_eq!((t.n, t.live[0]), (LIVE - 1, ((LIVE - 1) * ALIGN, ALIGN)), "the last entry in the freed one");
+        t.leave(1);
+        assert_eq!(t.n, LIVE - 1, "a base not in the table leaves nothing");
+        t.leave((LIVE - 2) * ALIGN);
+        assert_eq!(t.n, LIVE - 2, "the last entry's leave");
+    }
+
+    /// Check `pack` against ggml's offsets for a two-lane KDA state
+    /// (windows of 0x48000 B, states of 0x400000, sixteen descriptors of 128 B), the
+    /// pool tables and the batched plans' tables -- with an entry of 4 B taking 128 and a Q8_0 row of 96 elements
+    /// padded to 512 (16 blocks of 34 B, 640 in all)
+    #[test]
+    fn pack_is_ggmls_placement() {
+        let offsets = |ds: &[Desc]| -> (Vec<usize>, usize) {
+            let mut end = 0;
+            let offs = ds.iter().map(|d| { let at = end; end = pack(at, d); at }).collect();
+            (offs, end)
+        };
+        let lane = [Desc::new(Ty::F32, &[3, 3 * 8192, 1]), Desc::new(Ty::F32, &[128, 128, 64, 1])];
+        let kda = [vec![lane[0]; 2], vec![lane[1]; 2], vec![Desc::new(Ty::I32, &[4, 8]); 16]].concat();
+        let (offs, total) = offsets(&kda);
+        assert_eq!((&offs[..5], offs[19], total), (&[0, 0x48000, 0x90000, 0x490000, 0x890000][..], 0x890780, 0x890800));
+        let pool = [Desc::new(Ty::I32, &[4 * 32768]), Desc::new(Ty::F32, &[4 * 32768])];
+        assert_eq!(offsets(&pool), (vec![0, 0x80000], 0x100000), "the pool tables");
+        let desc = Desc::new(Ty::I32, &[4, 8]);
+        let batch = [Desc::new(Ty::I32, &[4 * 32768]), desc, desc, Desc::new(Ty::F32, &[1])];
+        assert_eq!(offsets(&batch), (vec![0, 0x80000, 0x80080, 0x80100], 0x80180), "the batched plans' tables");
+        let padded = [Desc::new(Ty::F32, &[1]), Desc::new(Ty::Q8_0, &[96]), Desc::new(Ty::F32, &[33])];
+        assert_eq!(offsets(&padded), (vec![0, 128, 768], 1024), "4 B in 128, a Q8_0 row padded");
+    }
+
+    /// A recording's persistent tensors held outside the live regions (`Rec::clear_of`): a tensor of 256 B ending at a
+    /// region's base or starting at its end meets none, a byte inside it is refused naming the tensor and the region,
+    /// as is a tensor around the region; 0 bytes meet nothing, nor does an empty table; a tensor inside the second of
+    /// two regions is refused naming that one
+    #[test]
+    fn a_persistent_tensor_inside_a_region_is_refused() {
+        let ext = |key: usize, at: u64, ne: i64| Ext { key: ExtKey(key), d: Desc::new(Ty::F32, &[ne]),
+                                                      at: DevPtr(NonZeroU64::new(at).expect("an address")),
+                                                      name: Name::new("w") };
+        let held = |at: u64, ne: i64| {
+            let r = Rec::new();
+            r.external(&ext(0x40, at, ne));
+            r.clear_of(&[(0x1000, 0x200)])
+        };
+        assert_eq!((held(0xf00, 64), held(0x1200, 64), held(0x1000, 0)), (Ok(()), Ok(()), Ok(())), "outside");
+        let inside = |at: u64| format!("regions: a persistent tensor's 256 B at {at:#x} ('w'), inside a live plan \
+                                        region 0x1000..0x1200");
+        assert_eq!(held(0xf01, 64), Err(inside(0xf01)), "its last byte the region's first");
+        assert_eq!(held(0x11ff, 64), Err(inside(0x11ff)), "its first byte the region's last");
+        let around = "regions: a persistent tensor's 4096 B at 0x800 ('w'), inside a live plan region 0x1000..0x1200";
+        assert_eq!(held(0x800, 1024), Err(around.to_string()), "around the region");
+        let r = Rec::new();
+        r.external(&ext(0x40, 0x1000, 64));
+        assert_eq!(r.clear_of(&[]), Ok(()), "no live region");
+        let second = r.clear_of(&[(0x4000, 0x100), (0x1000, 0x200)]);
+        assert_eq!(second, Err(inside(0x1000)), "the second of two live regions");
+        let r = Rec::new();
+        r.external(&Ext { d: Desc { nb: [usize::MAX, 0, 0, 0], ..Desc::new(Ty::F32, &[2]) }, ..ext(0x40, 0x800, 2) });
+        let wraps = "regions: a persistent tensor's an extent ggml_nbytes wraps at 0x800 ('w'), inside a live plan \
+                     region 0x1000..0x1200";
+        assert_eq!(r.clear_of(&[(0x1000, 0x200)]), Err(wraps.into()), "an extent that wraps, below it");
+    }
+
+    /// A Packed's host arm makes room for its entries, `pack`'s total, its base aligned to ALIGN, and hands out each
+    /// entry at its offset (`exts` in creation order from the base: 4 B taking 128, 64 F16 rows past it), a key of its
+    /// own each time, `ExtKey::fresh`'s (bit 62, no import's bit 63), unnamed; 0 bytes refused in ggml's words; the
+    /// table takes OWNERS owners, counted apart from the regions, refuses one more naming it, and an owner's leave
+    /// frees its entry, a middle one's
+    #[test]
+    fn a_packed_owner_is_placed_and_tabled() {
+        let ds = [Desc::new(Ty::I32, &[1]), Desc::new(Ty::F16, &[64, 3]), Desc::new(Ty::F32, &[33])];
+        let p = Packed::host(ds, "the test owner", false).expect("a host owner");
+        assert_eq!((p.size(), p.ext(0, ds[0]).at.0.get() as usize % ALIGN), (128 + 384 + 256, 0), "pack's, aligned");
+        let [a, b, c] = p.exts(ds);
+        let off = |e: &Ext| e.at.0.get() - a.at.0.get();
+        assert_eq!(([a.d, b.d, c.d], off(&b), off(&c)), (ds, 128, 512), "each where pack places it");
+        let again = p.exts(ds);
+        let keys = [a, b, c].iter().chain(&again).map(|e| e.key.0).collect::<Vec<_>>();
+        assert!(keys.iter().all(|&k| k >> 62 == 1 && ExtKey(k).entry()), "bit 62 alone of the top two: {keys:x?}");
+        assert!(keys.iter().enumerate().all(|(i, k)| !keys[..i].contains(k)), "a key of its own each");
+        assert!(!ExtKey(3 << 62).entry() && !ExtKey(0x40).entry(), "an import's of a plan past 2^30, a test's");
+        assert_eq!((a.name.as_bytes(), again[0].at), (&b""[..], a.at), "unnamed, the same address");
+        let zero = Packed::host([Desc::new(Ty::F32, &[0])], "the empty owner", false).map(drop).err();
+        assert_eq!(zero.as_deref(), Some("could not allocate the empty owner"), "0 bytes");
+        let mut t = Table::new();
+        for k in 0..OWNERS { t.enter_owner(k * ALIGN, ALIGN, "test").expect("a free owner's entry"); }
+        let full = format!("the KDA state: the region table's {OWNERS} owners are all live");
+        assert_eq!(t.enter_owner(OWNERS * ALIGN, ALIGN, "the KDA state"), Err(full), "one past OWNERS");
+        assert_eq!((t.owner_counts, t.counts, t.n), ([OWNERS as u64, OWNERS as u64, 0], [0; 3], 0), "apart");
+        t.leave_owner(5 * ALIGN);
+        assert_eq!((t.owners, t.owned[5]), (OWNERS - 1, ((OWNERS - 1) * ALIGN, ALIGN)), "the last in the freed one");
+    }
+
+    /// An entry past its owner's bytes, a panic, as ggml_tallocr_alloc aborts: an owner of 128 B (32 F32s) refuses an
+    /// entry of them at 64
+    #[test]
+    #[should_panic(expected = "an entry out of bounds: 128 B at 64 of the owner at 0x")]
+    fn an_entry_past_its_owner_panics() {
+        let d = Desc::new(Ty::F32, &[32]);
+        let _ = Packed::host([d], "the test owner", false).expect("a host owner").ext(64, d);
+    }
+
+    /// The containment rule (`Rec::held_in`) against owners each a base and a size: an arena entry whole inside one is
+    /// held, counted, as is an alias over two lanes inside it and one ending at the first of two adjacent owners' end,
+    /// and every entry of a recording, the second of two too; refused, naming the entry and how many owners hold it,
+    /// are an entry past its owner's end (a recording's second after one held), an alias one lane too wide, one across
+    /// two adjacent owners, one in a plan region and in no owner (which `clear_of` refuses too), one in an owner the
+    /// table holds twice, and one whose extent wraps; an Ext made outside an arena, a tool's (no bit 62; the weights'
+    /// are entries), is not an entry, held nowhere and counted nowhere
+    #[test]
+    fn an_arena_entry_lies_inside_one_owner() {
+        let ext = |key: ExtKey, at: u64, ne: &[i64]| Ext { key, d: Desc::new(Ty::F32, ne), name: Name::new("e"),
+                                                         at: DevPtr(NonZeroU64::new(at).expect("an address")) };
+        let held = |e: Ext, owners: &[(usize, usize)]| { let r = Rec::new(); r.external(&e); r.held_in(owners) };
+        let owners = [(0x1000, 0x400), (0x1400, 0x400)];
+        let entry = |at: u64, ne: &[i64]| ext(ExtKey::fresh(), at, ne);
+        assert_eq!(held(entry(0x1100, &[64]), &owners), Ok(1), "inside the first");
+        assert_eq!(held(entry(0x1000, &[64, 2]), &owners), Ok(1), "an alias over two lanes");
+        assert_eq!(held(entry(0x1300, &[64]), &owners), Ok(1), "ending at the first's end, the second's start");
+        let not = |at: u64, k: usize| format!("owners: an arena entry's 256 B at {at:#x} ('e') lies whole inside {k} \
+                                               live persistent owners, not one");
+        assert_eq!(held(entry(0x1780, &[64]), &owners[1..]), Err(not(0x1780, 0)), "past its owner's end");
+        let two = |last: u64| {
+            let r = Rec::new();
+            for at in [0x1100, last] { r.external(&entry(at, &[64])); }
+            r.held_in(&owners)
+        };
+        assert_eq!((two(0x1400), two(0x1780)), (Ok(2), Err(not(0x1780, 0))), "a recording's two, the second past");
+        let wide = "owners: an arena entry's 1280 B at 0x1000 ('e') lies whole inside 0 live persistent owners, not \
+                    one";
+        assert_eq!(held(entry(0x1000, &[64, 5]), &owners[..1]), Err(wide.into()), "an alias a lane too wide");
+        assert_eq!(held(entry(0x1380, &[64]), &owners), Err(not(0x1380, 0)), "across two adjacent owners");
+        let in_region = entry(0x8100, &[64]);
+        assert_eq!(held(in_region, &owners), Err(not(0x8100, 0)), "in a plan region, in no owner");
+        let r = Rec::new();
+        r.external(&in_region);
+        assert!(r.clear_of(&[(0x8000, 0x1000)]).is_err(), "which the regions' rule refuses too");
+        assert_eq!(held(entry(0x1100, &[64]), &[owners[0], owners[0]]), Err(not(0x1100, 2)), "an owner held twice");
+        let wraps = Ext { d: Desc { nb: [usize::MAX, 0, 0, 0], ..Desc::new(Ty::F32, &[2]) }, ..entry(0x1000, &[2]) };
+        let wrapped = "owners: an arena entry's an extent ggml_nbytes wraps at 0x1000 ('e') lies whole inside 0 live \
+                       persistent owners, not one";
+        assert_eq!(held(wraps, &owners), Err(wrapped.into()), "an extent that wraps");
+        assert_eq!(held(ext(ExtKey(0x9000), 0x9000, &[64]), &owners), Ok(0), "a tool's, not an entry");
+    }
+
+    /// An entry 'w' of 256 B over `bytes`, host memory as a CPU backend's owner's or a fake's is
+    fn host(bytes: &mut [u8; 256]) -> Ext {
+        Ext { key: ExtKey(1), d: Desc::new(Ty::F32, &[64]), name: Name::new("w"),
+              at: DevPtr(NonZeroU64::new(bytes.as_mut_ptr() as u64).expect("an address")) }
+    }
+
+    /// The copies on the tests' host memory (no stream): `h2d` writes from an offset up to the entry's last byte,
+    /// `fill` sets, `d2h` reads back, and 0 bytes are nothing even past the end, as ggml's set, get and memset return
+    /// before their asserts; with no stream outside the tests an Err naming the entry (`stream`, which each copy calls
+    /// with the cfg of the tests and of the test-support feature); and the device arm, which no host test runs, held by
+    /// its source lines in order, so that a line changed or put among them fails here: each copy's lines after its
+    /// let-else (its call with its kind on the stream, then the wait) and its body's count, `stream`'s arms and
+    /// `waited`'s wait after the copy, after its Err too
+    #[test]
+    fn copies_keep_to_their_entry() {
+        let mut bytes = [0u8; 256];
+        let e = host(&mut bytes);
+        assert_eq!(h2d(None, &e, 250, &[1, 2, 3, 4, 5, 6]), Ok(()), "its last 6 bytes");
+        assert_eq!(fill(None, &e, 1, 2, 0xA5), Ok(()), "bytes 1 and 2");
+        let (mut head, mut tail) = ([9u8; 4], [9u8; 8]);
+        assert_eq!((d2h(None, &e, 0, &mut head), d2h(None, &e, 248, &mut tail)), (Ok(()), Ok(())));
+        assert_eq!((head, tail), ([0, 0xA5, 0xA5, 0], [0, 0, 1, 2, 3, 4, 5, 6]), "read back");
+        let none = (h2d(None, &e, 300, &[]), d2h(None, &e, 300, &mut []), fill(None, &e, 300, 0, 0xFF));
+        assert_eq!(none, (Ok(()), Ok(()), Ok(())), "0 bytes past the end");
+        let err = format!("'w' at {:#x}: a copy with no stream, which only the tests' host memory takes", e.at.0.get());
+        assert_eq!(stream(None, false, &e).map(drop), Err(err), "no stream outside the tests");
+        assert!(matches!(stream(None, true, &e), Ok(None)), "the tests' host memory");
+        let code = non_test(include_str!("mem.rs")).expect("mem.rs's code");
+        let pin = "let Some(s) = stream(s, cfg!(any(test, feature = \"test-support\")), e)? else {";
+        assert_eq!(code.matches(pin).count(), 3, "{pin}");
+        let pin = "let Some(s) = stream(s, cfg!(any(test, feature = \"test-support\")), dst)? else {";
+        assert_eq!(code.matches(pin).count(), 1, "{pin}");
+        // a function's code lines, trimmed, after its signature to its closing brace
+        fn body<'a>(code: &'a str, sig: &str) -> Vec<&'a str> {
+            code.lines().skip_while(|l| !l.starts_with(sig)).skip(1).take_while(|l| *l != "}").map(str::trim).collect()
+        }
+        let arms: [(&str, usize, &[&str]); 4] = [
+            ("pub fn h2d(", 11, &["let hip = hip::get()?;", "let kind = hip::MEMCPY_HOST_TO_DEVICE;",
+                concat!("let copied = unsafe { (hip.memcpy_async)(at as *mut c_void, src.as_ptr().cast(), src.len(), ",
+                        "kind, s.as_ptr()) };"),
+                "waited(hip, s, copied, \"hipMemcpyAsync (a persistent tensor's write)\")"]),
+            ("pub fn d2h(", 11, &["let (hip, n) = (hip::get()?, dst.len());", "let kind = hip::MEMCPY_DEVICE_TO_HOST;",
+                concat!("let copied = unsafe { (hip.memcpy_async)(dst.as_mut_ptr().cast(), at as *const c_void, n, ",
+                        "kind, s.as_ptr()) };"),
+                "waited(hip, s, copied, \"hipMemcpyAsync (a persistent tensor's read)\")"]),
+            ("pub fn fill(", 10, &["let hip = hip::get()?;",
+                "let set = unsafe { (hip.memset_async)(at as *mut c_void, byte.into(), n, s.as_ptr()) };",
+                "waited(hip, s, set, \"hipMemsetAsync (a persistent tensor's fill)\")"]),
+            ("pub fn d2d(", 11, &["let hip = hip::get()?;", "let kind = hip::MEMCPY_DEVICE_TO_DEVICE;",
+                concat!("let copied = unsafe { (hip.memcpy_async)(at as *mut c_void, from as *const c_void, n, kind, ",
+                        "s.as_ptr()) };"),
+                "waited(hip, s, copied, \"hipMemcpyAsync (a persistent tensor's copy)\")"]),
+        ];
+        for (sig, n, arm) in arms {
+            let b = body(&code, sig);
+            assert_eq!((b.len(), &b[b.len().saturating_sub(arm.len())..]), (n, arm), "{sig}'s lines, its device arm");
+        }
+        let none = concat!("None => Err(format!(\"'{}' at {:#x}: a copy with no stream, which only the tests' host ",
+                           "memory takes\", e.name,");
+        let arms = ["match s {", "Some(s) => Ok(Some(s)),", "None if host => Ok(None),", none, "e.at.0.get())),", "}"];
+        assert_eq!(body(&code, "fn stream("), arms, "stream's arms");
+        assert_eq!(body(&code, "fn waited("), ["let synced = unsafe { (hip.stream_synchronize)(s.as_ptr()) };",
+                   concat!("hip.check(copied, what).and(hip.check(synced, \"hipStreamSynchronize (a persistent ",
+                           "tensor's copy)\"))")], "the wait, after the copy's Err too");
+    }
+
+    /// The bound is the entry's bytes, not its buffer's: an entry of 252 B (63 F32s, which a buffer pads to 256 at
+    /// ALIGN) refuses a write of its 253rd byte
+    #[test]
+    #[should_panic(expected = "tensor write out of bounds: 1 B at 252 of 'w' at 0x")]
+    fn a_write_past_an_unaligned_entry_panics() {
+        let mut bytes = [0u8; 256];
+        let _ = h2d(None, &Ext { d: Desc::new(Ty::F32, &[63]), ..host(&mut bytes) }, 252, &[0]);
+    }
+
+    /// d2d between two entries' host bytes, one's tail into the other from byte 100, each offset held; 0 bytes nothing
+    #[test]
+    fn a_copy_keeps_to_both_entries() {
+        let (mut a, mut b) = (from_fn(|i| i as u8), [0u8; 256]);
+        let (ea, eb) = (host(&mut a), host(&mut b));
+        assert_eq!(d2d(None, (&ea, 250), (&eb, 100), 6), Ok(()), "a's last 6 into b from 100");
+        let mut got = [9u8; 8];
+        assert_eq!(d2h(None, &eb, 98, &mut got), Ok(()));
+        assert_eq!(got, [0, 0, 250, 251, 252, 253, 254, 255], "read back");
+        assert_eq!(d2d(None, (&ea, 300), (&eb, 300), 0), Ok(()), "0 bytes past both ends");
+    }
+
+    /// d2d's source range past its entry, a panic
+    #[test]
+    #[should_panic(expected = "tensor read out of bounds: 7 B at 250 of 'w' at 0x")]
+    fn a_copy_from_past_its_entry_panics() {
+        let (mut a, mut b) = ([0u8; 256], [0u8; 256]);
+        let _ = d2d(None, (&host(&mut a), 250), (&host(&mut b), 0), 7);
+    }
+
+    /// d2d's destination range past its entry, a panic
+    #[test]
+    #[should_panic(expected = "tensor write out of bounds: 7 B at 250 of 'w' at 0x")]
+    fn a_copy_into_past_its_entry_panics() {
+        let (mut a, mut b) = ([0u8; 256], [0u8; 256]);
+        let _ = d2d(None, (&host(&mut a), 0), (&host(&mut b), 250), 7);
+    }
+
+    /// A write past its entry, its last byte one past, a panic as ggml's assert
+    #[test]
+    #[should_panic(expected = "tensor write out of bounds: 6 B at 251 of 'w' at 0x")]
+    fn a_write_past_its_entry_panics() {
+        let mut bytes = [0u8; 256];
+        let _ = h2d(None, &host(&mut bytes), 251, &[0; 6]);
+    }
+
+    /// A read longer than its entry, a panic as ggml's assert
+    #[test]
+    #[should_panic(expected = "tensor read out of bounds: 257 B at 0 of 'w' at 0x")]
+    fn a_read_past_its_entry_panics() {
+        let mut bytes = [0u8; 256];
+        let _ = d2h(None, &host(&mut bytes), 0, &mut [0; 257]);
+    }
+
+    /// A fill whose end wraps past the address space, a panic as ggml's assert, not a fill of a few bytes
+    #[test]
+    #[should_panic(expected = "tensor write out of bounds: 2 B at 18446744073709551615 of 'w' at 0x")]
+    fn a_fill_past_its_entry_panics() {
+        let mut bytes = [0u8; 256];
+        let _ = fill(None, &host(&mut bytes), usize::MAX, 2, 0);
+    }
+}

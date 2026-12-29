@@ -1,0 +1,547 @@
+//! inspiral's GPU runtime. It records a forward pass as a graph of launches, finishes the recording into a plan, and
+//! runs the plan's launches on a stream of the HIP runtime that the process has mapped. It depends on no ggml crate.
+//!
+//! # Modules
+//!
+//! From a kernel to its launch:
+//! - `hip`: the HIP runtime's entry points, the device, and the one place that allocates device memory (`hip::alloc`).
+//! - `kernels`: the code object that build.rs builds from `kernels-rs/gpu`, embedded and loaded once, and a launcher
+//!   per listed kernel. A launcher checks its arguments and returns the launch as a `Dispatch`; it issues nothing.
+//! - `funnel`: the one place that issues a `Dispatch`, and hands a product to its BLAS library.
+//! - `legacy`: the kernels outside the list (abi's `LEGACY`: probes, controls and test-only kernels), launched by hand.
+//!   They serve per-operation tests, which hold one operation's result on the device to its reference. No such test is
+//!   in this crate: its own tests need no device.
+//! - `hipblas`, `blaslt`, `rocblas`: the BLAS libraries, each opened from the HIP runtime's directory, and their GEMMs.
+//!
+//! From a graph to its run:
+//! - `tensor`: a device tensor as a launch sees it.
+//! - `lk`: a launch with its typed params, and what it does to each of its sources and to its output.
+//! - `rec`: the recorder. It holds a graph's nodes, and finishes them into a `Planned`: their order, the lives and
+//!   offsets of the tensors the plan owns, and the tape.
+//! - `ops`: the launches behind the nodes, and in ops/ the builders that record them. A launch is lowered where its
+//!   plan is finished: to its dispatches, or to one product of a BLAS library.
+//! - `layout`: where each tensor a plan owns goes in the plan's memory.
+//! - `mem`: device memory: the plans' regions, the persistent tensors' memory, and the copies to and from it.
+//! - `exec`: the tape, a plan's lowered launches in order, and its run.
+//! - `plan`, `backend`: the plans, and the `Backend` that makes and runs them, with its device, stream and switches
+//!   (`ExecOpts`).
+//!
+//! The instruments, off until the caller turns them on: `capture` writes each launch and BLAS call, `corpus` a record
+//! of each plan's layout and tape, and `registry` gives both a name for each device address, so that the dumps of two
+//! runs can be compared.
+//!
+//! # Rules
+//!
+//! The tests below read the crate's sources as text and hold these rules:
+//! - No source file names ggml-sys, and the code names no ggml module (`runtime_names_no_ggml`).
+//! - Launches have one funnel (`one_funnel`). hipModuleLaunchKernel's table entry is named in hip.rs, funnel.rs and
+//!   legacy.rs only; its type, and the capture's hand-out of it, in hip.rs and capture.rs only. A `LegacyFn` is made in
+//!   `Legacy::by_name` only. The BLAS libraries' GEMM entries are read in their wrappers only.
+//! - Device memory has one funnel (`one_allocation_funnel`): `hip::alloc` and `DevBuf`'s drop, which count every
+//!   hipMalloc and hipFree.
+//! - The launchers in kernels.rs issue nothing (`kernels_issue_nothing`), and a launch that is lowered reads no
+//!   tensor's address, which is a placeholder until the plan is bound (`lowerings_read_no_address`).
+//! - The sources read no environment (`env_ban`). A flag the crate needs is handed to it, as `ExecOpts` to
+//!   `Backend::new` and rocBLAS's launch log to `rocblas::set_log`. The caller also opens the dumps, and then sets the
+//!   flag that `registry::on` returns; no code of the crate outside its tests does either (registry.rs's test holds
+//!   this).
+
+pub mod hip;
+pub mod mem;
+pub mod kernels;
+pub mod funnel;
+pub mod legacy;
+pub mod ops;
+mod exec;
+mod layout;
+pub mod tensor;
+pub mod lk;
+pub mod rec;
+pub mod plan;
+pub mod backend;
+mod hipblas;
+pub mod blaslt;
+pub mod rocblas;
+pub mod capture;
+pub mod corpus;
+pub mod registry;
+
+/// The runtime's sources, this file first: the instruments' (capture.rs, corpus.rs, registry.rs) are read apart.
+#[cfg(test)]
+pub(crate) const SOURCES: [(&str, &str); 27] = [
+    ("lib.rs", include_str!("lib.rs")), ("hip.rs", include_str!("hip.rs")), ("mem.rs", include_str!("mem.rs")),
+    ("kernels.rs", include_str!("kernels.rs")),
+    ("funnel.rs", include_str!("funnel.rs")), ("legacy.rs", include_str!("legacy.rs")),
+    ("ops.rs", include_str!("ops.rs")), ("exec.rs", include_str!("exec.rs")),
+    ("layout.rs", include_str!("layout.rs")), ("tensor.rs", include_str!("tensor.rs")),
+    ("lk.rs", include_str!("lk.rs")), ("rec.rs", include_str!("rec.rs")),
+    ("plan.rs", include_str!("plan.rs")), ("backend.rs", include_str!("backend.rs")),
+    ("hipblas.rs", include_str!("hipblas.rs")), ("blaslt.rs", include_str!("blaslt.rs")),
+    ("rocblas.rs", include_str!("rocblas.rs")),
+    ("ops/elem.rs", include_str!("ops/elem.rs")), ("ops/norm.rs", include_str!("ops/norm.rs")),
+    ("ops/copy.rs", include_str!("ops/copy.rs")), ("ops/exl3.rs", include_str!("ops/exl3.rs")),
+    ("ops/moe.rs", include_str!("ops/moe.rs")), ("ops/kda.rs", include_str!("ops/kda.rs")),
+    ("ops/lid.rs", include_str!("ops/lid.rs")), ("ops/dsa.rs", include_str!("ops/dsa.rs")),
+    ("ops/hc.rs", include_str!("ops/hc.rs")), ("ops/blas.rs", include_str!("ops/blas.rs")),
+];
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::fs::{read_dir, read_to_string};
+    use std::path::Path;
+
+    use super::SOURCES;
+
+    /// The modules a path in `text` names first: after `crate::`, or after the last `super::` of a chain, a group's
+    /// top-level paths included. No module of the crate, at any level, has a name the test below looks for, so a
+    /// `super::` path's head of one of them is a finding as a `crate::` path's is.
+    fn heads(text: &str) -> Vec<&str> {
+        fn ident(s: &str) -> &str {
+            let s = s.trim_start();
+            s.strip_prefix("r#").unwrap_or(s).split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("")
+        }
+        let mut starts: Vec<usize> = ["crate::", "super::"].iter()
+            .flat_map(|p| text.match_indices(p).map(move |(at, _)| at + p.len())).collect();
+        starts.sort_unstable();
+        let mut heads = Vec::new();
+        for rest in starts.into_iter().map(|at| &text[at..]).filter(|rest| !rest.starts_with("super::")) {
+            let Some(group) = rest.strip_prefix('{') else { heads.push(ident(rest)); continue };
+            heads.push(ident(group));
+            let mut depth = 0;
+            for (i, c) in group.char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' if depth == 0 => break,
+                    '}' => depth -= 1,
+                    ',' if depth == 0 => heads.push(ident(&group[i + 1..])),
+                    _ => {}
+                }
+            }
+        }
+        heads.retain(|&h| h != "super");
+        heads
+    }
+
+    /// `text`'s code outside its test modules -- each `#[cfg(test)]` mod, from the attribute to the `}` that closes
+    /// it: the first line after it not indented past it -- its comment lines left out. Err where that line is not the
+    /// mod's `}` alone, or there is none, rather than read the code after it as the module's.
+    pub(crate) fn non_test(text: &str) -> Result<String, String> {
+        let lines: Vec<&str> = text.lines().collect();
+        let indent = |l: &str| l.len() - l.trim_start().len();
+        let (mut out, mut i) = (String::new(), 0);
+        while i < lines.len() {
+            let next = lines.get(i + 1).copied().unwrap_or_default();
+            let opens = next.split_whitespace().any(|w| w == "mod") && next.trim_end().ends_with('{');
+            if lines[i].trim() == "#[cfg(test)]" && opens {
+                let end = lines[i + 2..].iter().position(|l| !l.trim().is_empty() && indent(l) <= indent(next))
+                    .map(|k| i + 2 + k).ok_or_else(|| format!("line {}: a test module with no end", i + 2))?;
+                if lines[end] != format!("{}}}", &next[..indent(next)]) {
+                    return Err(format!("line {}: {:?} ends the test module of line {}", end + 1, lines[end], i + 2));
+                }
+                i = end;
+            } else if !lines[i].trim_start().starts_with("//") {
+                out.extend([lines[i], "\n"]);
+            }
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    /// The ggml boundary. No source file of the crate names ggml-sys (its name as Rust code spells it), in its tests
+    /// and its comments too. The code names no ggml module: no path's head is `ggml` or `ext` (`crate::ggml`, or a
+    /// `super::` chain to it), the names this test takes for a binding to ggml. The compiler refuses such a path while
+    /// the crate has no such module; this holds the words, in a `#[cfg(test)]` item outside a test module too. Paths,
+    /// not the letters: hipblas.rs's `*_like_ggml` names none, `r#ggml` does; nor does it see a blank or a comment
+    /// inside a path, or a macro's expansion. And by its letters: `ggml_backend` nowhere in the code, a declaration of
+    /// its own included (ggml's backend API, which the crate never calls).
+    #[test]
+    fn runtime_names_no_ggml() {
+        let sys = concat!("ggml", "_sys");
+        // the reader, on a probe spelled so that this file does not hold it: the code before, between and after two
+        // test modules (one with a test module in it, one a `pub(super) mod`), a comment, a group naming both; and an
+        // Err for a test module that a stray line or the file's end closes
+        let spell = |lines: &[&str]| lines.join("\n").replace("SYS", sys).replace("CRATE", "crate");
+        let probe = spell(&["use SYS::X;", "#[cfg(test)]", "mod tests {", "    use SYS::Y;", "    #[cfg(test)]",
+                            "    mod deep {", "    }", "    use CRATE::ggml::Z;", "}", "use CRATE::{ext, ggml::C};",
+                            "// CRATE::ggml", "#[cfg(test)]", "pub(super) mod readers {", "    use CRATE::ext::W;", "}",
+                            "fn f() { SYS::g() }"]);
+        let kept = non_test(&probe).expect("the probe's test modules close");
+        assert_eq!(kept, spell(&["use SYS::X;", "use CRATE::{ext, ggml::C};", "fn f() { SYS::g() }", ""]));
+        for open in [&["#[cfg(test)]", "mod tests {", "    use SYS::Y;", "} // closed", "use SYS::X;"][..],
+                     &["#[cfg(test)]", "mod tests {", "use SYS::X;", "}"], &["#[cfg(test)]", "mod tests {", "    x"]] {
+            assert!(non_test(&spell(open)).is_err(), "{open:?}");
+        }
+        // what code names: ggml-sys as a word, `ggml` and `ext` as the heads of paths, `super::` chains' too
+        let names = |code: &str| -> Vec<String> {
+            let crates = code.lines().any(|l| words(l, sys).next().is_some()).then_some(sys);
+            let mut names: Vec<String> = heads(code).into_iter().filter(|h| ["ggml", "ext"].contains(h))
+                .chain(crates).map(String::from).collect();
+            names.sort();
+            names.dedup();
+            names
+        };
+        assert_eq!(names(&kept), ["ext", "ggml", sys]);
+        assert_eq!(names("use super::super::ext::E;\nuse super::super::{ggml::D};"), ["ext", "ggml"]);
+        let sources = crate_sources();
+        let code: Vec<(&str, String)> = sources.iter()
+            .map(|(f, text)| (f.as_str(), non_test(text).unwrap_or_else(|e| panic!("{f}: {e}")))).collect();
+        let named: Vec<(&str, Vec<String>)> = code.iter().map(|(f, c)| (*f, names(c))).filter(|(_, n)| !n.is_empty())
+            .collect();
+        assert!(named.is_empty(), "the crate's code naming ggml: {named:?}");
+        let backends: Vec<&str> = code.iter().filter(|(_, c)| c.contains("ggml_backend")).map(|(f, _)| *f).collect();
+        assert!(backends.is_empty(), "the crate's code naming ggml's backend API: {backends:?}");
+        let tests: Vec<&str> = sources.iter().filter(|(_, t)| t.lines().any(|l| words(l, sys).next().is_some()))
+            .map(|(f, _)| f.as_str()).collect();
+        assert!(tests.is_empty(), "the files naming {sys}: {tests:?}");
+    }
+
+    /// Every source file of the crate, by its path under src/.
+    pub(crate) fn crate_sources() -> Vec<(String, String)> {
+        fn walk(dir: &Path, under: &str, out: &mut Vec<(String, String)>) {
+            for e in read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+                let path = e.expect("a directory entry").path();
+                let name = format!("{under}{}", path.file_name().unwrap_or_default().to_string_lossy());
+                if path.is_dir() {
+                    walk(&path, &format!("{name}/"), out);
+                } else if name.ends_with(".rs") {
+                    out.push((name, read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), "", &mut out);
+        out.sort();
+        out
+    }
+
+    /// `text`'s code: its lines but the comment lines.
+    fn code(text: &str) -> impl Iterator<Item = &str> { text.lines().filter(|l| !l.trim_start().starts_with("//")) }
+
+    /// Where `line` holds `probe` outside a longer identifier.
+    fn words<'a>(line: &'a str, probe: &'a str) -> impl Iterator<Item = usize> + 'a {
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        line.match_indices(probe).map(|(at, _)| at)
+            .filter(move |&at| !(probe.starts_with(ident) && line[..at].ends_with(ident)))
+            .filter(move |&at| !line[at + probe.len()..].starts_with(ident))
+    }
+
+    /// One funnel, file by file. The crate's sources whose code names hipModuleLaunchKernel's table
+    /// entry are hip.rs (the entry, and where it is resolved), funnel.rs (`issue`, every listed kernel's) and
+    /// legacy.rs (LEGACY's five launchers), each as many times as that; the entry's type (a second entry, a resolved
+    /// pointer) and the capture's `launcher` (it hands out the trampoline) are named in hip.rs and capture.rs alone, as
+    /// often as counted here. A launch anywhere else, or a second one in those files, fails here unless its handle
+    /// names none of them (a function type spelled out, a `transmute`). The BLAS libraries' GEMM entries, private to
+    /// their wrappers, are read in those wrappers alone. legacy.rs's launches take a `LegacyFn`, whose field is
+    /// private; no other file names the type, and legacy.rs makes one in `Legacy::by_name` alone, from a name on abi's
+    /// `LEGACY` (its test).
+    #[test]
+    fn one_funnel() {
+        // the probes, spelled so that this file does not hold them
+        let entry = concat!("module_launch", "_kernel");
+        let entry_type = concat!("Launch", "Kernel");
+        let hand_out = concat!("launch", "er");
+        let legacy_fn = concat!("Legacy", "Fn");
+        let gemms = [concat!(".", "sgemm"), concat!(".", "gemm_ex"), concat!(".", "gemm_strided_batched_ex"),
+                     concat!(".", "matmul")];
+        let sources = crate_sources();
+        // the files whose code holds one of `probes`, and how many times
+        let holding = |probes: &[&str]| -> Vec<(&str, usize)> {
+            sources.iter().map(|(f, text)| {
+                (f.as_str(), code(text).map(|l| probes.iter().map(|p| words(l, p).count()).sum::<usize>()).sum())
+            }).filter(|&(_, n)| n > 0).collect()
+        };
+        let files = |probes: &[&str]| -> Vec<&str> { holding(probes).into_iter().map(|(f, _)| f).collect() };
+        assert_eq!(holding(&[entry]), [("funnel.rs", 1), ("hip.rs", 2), ("legacy.rs", 5)],
+                   "hipModuleLaunchKernel's callers");
+        assert_eq!(holding(&[entry_type]), [("capture.rs", 6), ("hip.rs", 3)], "{entry_type}'s holders");
+        assert_eq!(holding(&[hand_out]), [("capture.rs", 3), ("hip.rs", 1)], "{hand_out}'s holders");
+        assert_eq!(files(&gemms), ["blaslt.rs", "hipblas.rs", "rocblas.rs"],
+                   "the GEMM entries' readers");
+        // legacy.rs's code names the type as a field's or a parameter's (`: LegacyFn`), and otherwise only in its
+        // definition, its impl and by_name's constructor; `Self` would be a second constructor's, and is not written
+        assert_eq!(files(&[legacy_fn]), ["legacy.rs"], "{legacy_fn}'s holders");
+        let legacy = sources.iter().find(|(f, _)| f == "legacy.rs").map_or("", |(_, t)| t.as_str());
+        let made: Vec<&str> = code(legacy)
+            .filter(|l| words(l, legacy_fn).any(|at| !l[..at].ends_with(": ")) || words(l, "Self").next().is_some())
+            .map(str::trim).collect();
+        assert_eq!(made.len(), 3, "legacy.rs's {legacy_fn} outside a field's or a parameter's type: {made:#?}");
+    }
+
+    /// One allocation funnel. hipMalloc's and hipFree's table entries, private to hip.rs,
+    /// are read there alone, once each, and named there three times each (the field, its lookup, its read): in
+    /// `alloc`, whose code is held line for line (hipMalloc checked, then its two counts: a failed one counts nothing),
+    /// and in `DevBuf`'s drop, held the same (hipFree, then its count). The three counters are named three times each
+    /// (the static, that write, `allocated`'s load, whose line is held too). hip.rs's code names `DevBuf` five times
+    /// (its declaration, `alloc`'s return type and literal, the two impl headers) and `Self` never, so that no other
+    /// line of hip.rs makes a `DevBuf` or implements a trait for one, however it is spaced. All of this is read as
+    /// text, not as what a name is bound to: `nm -D` shows what a linked program imports. No code line of the crate's
+    /// Rust sources or of native/'s C++ names another of HIP's allocation entry points, nor hipMalloc or hipFree but
+    /// hip.rs's two lookups and the Err label a caller hands the funnel (`hip::alloc(.., "hipMalloc ..")`). Not seen
+    /// here: an entry's name made at run time (`concat!`, `format!`) and handed to `dlsym`, a derived trait, a `DevBuf`
+    /// copied or made by `unsafe` code outside hip.rs (`ptr::read`, `transmute`), and other crates.
+    #[test]
+    fn one_allocation_funnel() {
+        // the probes, spelled so that this file does not hold them
+        let (malloc, free) = (concat!(".", "malloc"), concat!(".", "free"));
+        let (malloc_name, free_name) = (concat!("hip", "Malloc"), concat!("hip", "Free"));
+        let sources = crate_sources();
+        let holding = |probe: &str| -> Vec<(&str, usize)> {
+            sources.iter().map(|(f, text)| (f.as_str(), code(text).map(|l| words(l, probe).count()).sum()))
+                .filter(|&(_, n)| n > 0).collect()
+        };
+        assert_eq!(holding(malloc), [("hip.rs", 1)], "{malloc_name}'s callers");
+        assert_eq!(holding(free), [("hip.rs", 1)], "{free_name}'s callers");
+        let text = |f: &str| sources.iter().find(|(g, _)| g == f).map_or("", |(_, t)| t.as_str());
+        let hip = text("hip.rs");
+        for (probe, n) in [(&malloc[1..], 3), (&free[1..], 3), ("ALLOCS", 3), ("ALLOC_BYTES", 3), ("FREES", 3),
+                           ("DevBuf", 5), ("Self", 0)] {
+            assert_eq!(code(hip).map(|l| words(l, probe).count()).sum::<usize>(), n, "hip.rs names {probe}");
+        }
+        // a function's code lines, trimmed: those after its signature's line, to the closing brace at that indent
+        fn body<'a>(text: &'a str, sig: &str) -> Vec<&'a str> {
+            let mut lines = text.lines().skip_while(|l| !l.contains(sig));
+            let Some(first) = lines.next() else { return Vec::new() };
+            let end = format!("{}}}", &first[..first.len() - first.trim_start().len()]);
+            lines.take_while(|l| *l != end).map(str::trim).filter(|l| !l.starts_with("//")).collect()
+        }
+        assert_eq!(body(hip, "pub fn alloc("), ["let hip = get()?;", "let mut ptr = null_mut();",
+                   concat!("hip.check(unsafe { (hip.", "malloc)(&mut ptr, bytes) }, what)?;"),
+                   "ALLOCS.fetch_add(1, Relaxed);", "ALLOC_BYTES.fetch_add(bytes as u64, Relaxed);",
+                   "Ok(DevBuf { ptr })"]);
+        assert_eq!(body(hip, "fn drop(&mut self)"),
+                   [concat!("if let Ok(hip) = get() { unsafe { (hip.", "free)(self.ptr) }; }"),
+                    "FREES.fetch_add(1, Relaxed);"]);
+        let made: Vec<&str> = code(hip).map(str::trim).filter(|l| l.contains("DevBuf {") || l.contains("Self {"))
+            .collect();
+        assert_eq!(made, ["pub struct DevBuf {", "Ok(DevBuf { ptr })", "impl DevBuf {", "impl Drop for DevBuf {"]);
+        let read = concat!("pub fn allocated() -> [u64; 3] { ",
+                           "[ALLOCS.load(Relaxed), ALLOC_BYTES.load(Relaxed), FREES.load(Relaxed)] }");
+        assert!(code(hip).any(|l| l == read), "hip.rs's allocated(): {read}");
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        // HIP's allocation entry points by name, each line's, in src/ and in native/'s C++ (built into the crate)
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("native");
+        let native: Vec<(String, String)> = read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+            .map(|e| e.expect("a directory entry").path())
+            .map(|p| (p.display().to_string(), read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))))
+            .collect();
+        assert!(!native.is_empty(), "{} read as empty", dir.display());
+        let entry = |t: &&str| t.starts_with("hip") && ["Malloc", "Alloc", "Free", "MemCreate", "MemRelease",
+            "ArrayCreate", "Array3DCreate", "ArrayDestroy", "ExternalMemory", "IpcOpenMemHandle"]
+            .iter().any(|w| t.contains(w));
+        let named: Vec<(&str, Vec<&str>, &str)> = sources.iter().chain(&native).flat_map(|(f, text)| {
+            code(text).filter_map(move |l| {
+                let names: Vec<&str> = l.split(|c: char| !ident(c)).filter(entry).collect();
+                (!names.is_empty()).then(|| (f.as_str(), names, l.trim()))
+            })
+        }).collect();
+        let lookups: Vec<&(&str, Vec<&str>, &str)> = named.iter().filter(|(f, ..)| *f == "hip.rs").collect();
+        assert!(matches!(lookups[..], [(_, a, la), (_, b, lb)] if a[..] == [malloc_name] && b[..] == [free_name]
+                         && la.contains("sym(") && lb.contains("sym(")), "hip.rs's lookups: {lookups:#?}");
+        let label = format!("\"{malloc_name}");
+        let labels = named.iter().filter(|(f, ..)| *f != "hip.rs").collect::<Vec<_>>();
+        let funnel = |names: &[&str], l: &str| names.iter().all(|n| *n == malloc_name) && l.contains("hip::alloc(")
+            && l.contains(&label);
+        let stray: Vec<_> = labels.iter().filter(|(_, names, l)| !funnel(names, l)).collect();
+        assert!(labels.len() > 5 && stray.is_empty(), "outside the funnel: {stray:#?} (of {} labels)", labels.len());
+    }
+
+    /// kernels.rs issues nothing: its launchers are pure functions that return dispatches, which their
+    /// callers issue through the funnel. Its code reads no HIP entry point but the table load's two (hip.rs's `Hip`
+    /// fields), takes from the crate the names its `use` lines below give and no others (no other `crate::` or
+    /// `super::` path), names none of the ways to issue: the funnel's `issue`, `Issuer`, `issue_on`,
+    /// `ready` and `Stream`, LEGACY's `launch_raw`, and names the loaded state (`Gpu`, `GPU`, `gpu`,
+    /// `load`, `hip::get`, `Hip`) only in the lines that make and load it, so no launcher reaches for the GPU, which
+    /// a lowering does not have. A launch planted in kernels.rs fails here, or in `one_funnel`.
+    #[test]
+    fn kernels_issue_nothing() {
+        let source = |name: &str| SOURCES.iter().find(|&&(f, _)| f == name).map_or("", |&(_, t)| t);
+        let (kernels, hip) = (source("kernels.rs"), source("hip.rs"));
+        // hip.rs's `Hip`: its fields, the entry points
+        let fields: Vec<&str> = hip.lines().skip_while(|l| !l.starts_with("pub struct Hip {")).skip(1)
+            .take_while(|l| !l.starts_with('}')).map(str::trim).filter(|l| l.starts_with("pub"))
+            .filter_map(|l| l.split_once(':')).filter_map(|(head, _)| head.split_whitespace().last()).collect();
+        assert!(fields.len() > 10 && fields.contains(&"memcpy_async"), "hip.rs's Hip read as {fields:?}");
+        let read: Vec<&str> = fields.into_iter()
+            .filter(|f| code(kernels).any(|l| words(l, &format!(".{f}")).next().is_some())).collect();
+        assert_eq!(read, ["module_load_data", "module_get_function"], "the HIP entry points kernels.rs reads");
+        // a path's head, `crate::` or `super::`, after no identifier
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        let head = |l: &str, p: &str| l.match_indices(p).any(|(at, _)| !l[..at].ends_with(ident));
+        let paths: Vec<&str> = code(kernels).map(str::trim).filter(|l| head(l, "crate::") || head(l, "super::"))
+            .collect();
+        assert_eq!(paths, ["use crate::capture;", "use super::funnel::{Dispatch, Dispatches, Function, Geom};",
+                           "use super::hip::{self, Hip};", "use super::legacy::Legacy;"], "what kernels.rs takes");
+        let issuing: Vec<&str> = code(kernels).map(str::trim)
+            .filter(|l| ["issue", "Issuer", "issue_on", "ready", "Stream", "launch_raw"]
+                .iter().any(|p| words(l, p).next().is_some())).collect();
+        assert!(issuing.is_empty(), "kernels.rs issues: {issuing:#?}");
+        let loading: Vec<&str> = code(kernels).map(str::trim)
+            .filter(|l| ["Gpu", "GPU", "gpu", "load", "get", "Hip"].iter().any(|p| words(l, p).next().is_some()))
+            .collect();
+        assert_eq!(loading, ["use super::hip::{self, Hip};", "pub struct Gpu {", "pub hip: &'static Hip,",
+                             "fn load(hip: &Hip) -> Result<Table, String> {",
+                             "legacy: unsafe { Legacy::load(hip, module)? },",
+                             "pub(super) unsafe fn lookup(hip: &Hip, module: *mut c_void, name: &[u8]) \
+                              -> Result<Function, String> {",
+                             "static GPU: OnceLock<Result<Gpu, String>> = OnceLock::new();",
+                             "pub fn load() -> Result<&'static Gpu, String> {", "GPU.get_or_init(|| {",
+                             "let hip = hip::get()?;", "let table = Table::load(hip)?;", "Ok(Gpu { hip, table })",
+                             "pub fn gpu() -> Result<&'static Gpu, String> {",
+                             "let loaded = GPU.get().ok_or(\"the kernels are not loaded: the GPU backend loads them \
+                              (Backend::new) before any \\"], "where kernels.rs names the loaded state");
+    }
+
+    /// A lowered launch computes on placeholders (exec.rs): ops.rs's lowered fns and kernels.rs's launchers may offset
+    /// a tensor's address within its tensor and pass it on, and nothing else. Held as text: no `unsafe` in a lowered
+    /// fn (a `pub fn` over a sink) nor in kernels.rs past the code that loads the module, so that neither
+    /// dereferences an address nor offsets one by a pointer's `add`; an address tested for null in kernels.rs's three
+    /// lines alone (an absent source is null, which a placeholder never is) and nowhere in ops.rs's code, which reads
+    /// an absent source through `f32_or_null`; and no alignment or address read in either. Not seen here: two
+    /// addresses compared, or one cast to an integer by `as`, which the test builds' check at every resolve
+    /// (`Tape::relowered`) meets wherever a launch's arguments depend on it.
+    #[test]
+    fn lowerings_read_no_address() {
+        let code_of = |name: &str| {
+            let text = SOURCES.iter().find(|&&(f, _)| f == name).map_or("", |&(_, t)| t);
+            non_test(text).unwrap_or_else(|e| panic!("{name}: {e}"))
+        };
+        let (ops, kernels) = (code_of("ops.rs"), code_of("kernels.rs"));
+        let holding = |text: &str, probe: &str| -> Vec<String> {
+            text.lines().filter(|l| words(l, probe).next().is_some()).map(|l| l.trim().to_string()).collect()
+        };
+        // each lowered fn of ops.rs, from its name to its closing brace
+        let lowered: Vec<&str> = ops.split("\npub fn ").skip(1)
+            .filter(|f| f.split_once('(').is_some_and(|(_, args)| args.starts_with("sink: Sink, ")))
+            .map(|f| f.split("\n}\n").next().unwrap_or(f)).collect();
+        assert_eq!(lowered.len(), 51, "ops.rs's launches");
+        for f in &lowered {
+            let lowers = ["lower_into(sink, ", "lower_noted(sink, ", "lower_blas(sink, "].iter().any(|l| f.contains(l));
+            assert!(holding(f, "unsafe").is_empty() && lowers, "a lowered launch: {f}");
+        }
+        assert_eq!(holding(&kernels, "unsafe"),
+                   ["hip.check(unsafe { (hip.module_load_data)(&mut module, ELF.0.as_ptr() as *const c_void) },",
+                    "let function = |name: &[u8]| unsafe { lookup(hip, module, name) };",
+                    "legacy: unsafe { Legacy::load(hip, module)? },",
+                    "pub(super) unsafe fn lookup(hip: &Hip, module: *mut c_void, name: &[u8]) -> Result<Function, \
+                     String> {"],
+                   "kernels.rs's unsafe code: the module's load");
+        let nulls: Vec<String> = holding(&kernels, ".is_null()").iter()
+            .map(|l| l.split(".is_null()").next().unwrap_or_default().to_string()).collect();
+        assert_eq!(nulls, ["if splits == 0 || splits > MAX_SPLITS || (splits > 1 && cand",
+                           "if splits == 0 || splits > MAX_SPLITS || (splits > 1 && cand", "if gate"],
+                   "kernels.rs's null tests");
+        for probe in [".is_null()", ".is_none()", "is_aligned", "align_offset", ".addr()", "expose_provenance"] {
+            let ops = holding(&ops, probe);
+            assert!(ops.is_empty(), "ops.rs's code holds {probe}: {ops:#?}");
+            // kernels.rs tests no tensor for absence (its `is_none` is an Option's), and null in the lines above
+            let found = holding(&kernels, probe);
+            assert!(probe.starts_with(".is_n") || found.is_empty(), "kernels.rs's code holds {probe}: {found:#?}");
+        }
+    }
+
+    /// The word env_ban looks for, spelled so that this file, which it reads whole, does not hold it
+    const ENV: &str = concat!("en", "v");
+
+    /// Whether `line` names the environment: a word ending in `env` that is no macro -- std's module however it is
+    /// imported or renamed, libc's `getenv`, `setenv`, `unsetenv` and `putenv` -- but not the build's `env!`
+    fn names_environment(line: &str) -> bool {
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        let mut rest = line;
+        while let Some(i) = rest.find(ident) {
+            let word = &rest[i..];
+            let (word, after) = word.split_at(word.find(|c: char| !ident(c)).unwrap_or(word.len()));
+            if word.ends_with(ENV) && !after.starts_with('!') { return true; }
+            rest = after;
+        }
+        false
+    }
+
+    /// The crate's sources, every module this file declares but the instruments, and every module ops.rs declares, read
+    /// whole, their tests too, name no environment, to read it or to write it: what the crate needs from it, its caller
+    /// reads and hands over. So the children that plan.rs's tests run get their switches as values, their test binary
+    /// is read from /proc, and their corpus's directory is made by a function of corpus.rs's tests; and this file's
+    /// tests spell the probes so that it does not hold them. The instruments' code names none either, a dump's
+    /// directory handed to its `open`; their tests name it for their temporary directories alone (`use std::env;`,
+    /// `env::temp_dir()`).
+    #[test]
+    fn env_ban() {
+        let spell = |l: &str| l.replace("ENV", ENV);
+        for l in ["std::ENV::var(k)", "use std::ENV::{self, var};", "use std::ENV as e;", "use std::{ENV, fs};",
+                  "let v = libc::getENV(k);", "libc::unsetENV(k);", "cmd.ENV(k, v);"] {
+            assert!(names_environment(&spell(l)), "{l}");
+        }
+        for l in ["include_bytes!(ENV!(\"X\"))", "option_ENV!(\"X\")", "let ENVironment = ENVelope;"] {
+            assert!(!names_environment(&spell(l)), "{l}");
+        }
+        // every module this file declares is read but the instruments, and every module ops.rs declares, in its order
+        let mods: Vec<String> = SOURCES[0].1.lines()
+            .filter_map(|l| l.strip_prefix("pub mod ").or_else(|| l.strip_prefix("mod ")))
+            .filter_map(|m| m.strip_suffix(';')).filter(|m| !["capture", "corpus", "registry"].contains(m))
+            .map(|m| format!("{m}.rs")).collect();
+        assert_eq!(mods, SOURCES[1..].iter().map(|&(f, _)| f).filter(|f| !f.contains('/')).collect::<Vec<_>>());
+        let ops = SOURCES.iter().find(|&&(f, _)| f == "ops.rs").map_or("", |&(_, t)| t);
+        let children: Vec<String> = ops.lines().filter_map(|l| l.strip_prefix("pub mod ")?.strip_suffix(';'))
+            .map(|m| format!("ops/{m}.rs")).collect();
+        assert_eq!(children, SOURCES.iter().map(|&(f, _)| f).filter(|f| f.starts_with("ops/")).collect::<Vec<_>>());
+        let mut found = Vec::new();
+        for (f, text) in SOURCES {
+            let code = text.lines().filter(|l| !l.trim_start().starts_with("//"));
+            found.extend(code.filter(|l| names_environment(l)).map(|l| (f, l.trim())));
+        }
+        assert!(found.is_empty(), "the environment read or written: {found:#?}");
+        let whole = concat!(include_str!("capture.rs"), include_str!("corpus.rs"), include_str!("registry.rs"));
+        let instruments = non_test(whole).expect("the instruments' code");
+        for item in ["pub fn open(dir: PathBuf) -> Result<(), String> {",
+                     "pub fn open(dir: PathBuf, full: bool) -> Result<(), String> {", "pub fn set_on(on: bool) {"] {
+            assert!(instruments.contains(item), "the instruments' code read, each file: {item}");
+        }
+        let read: Vec<&str> = instruments.lines().filter(|l| names_environment(l)).map(str::trim).collect();
+        assert!(read.is_empty(), "the instruments' code names the environment: {read:#?}");
+        let (import, temp) = (format!("use std::{ENV};"), format!("{ENV}::temp_dir()"));
+        let tests: Vec<&str> = code(whole).map(str::trim)
+            .filter(|l| *l != import && names_environment(&l.replace(&temp, ""))).collect();
+        assert!(tests.is_empty(), "the instruments' tests name the environment, not a temporary directory: {tests:#?}");
+    }
+
+    /// The tests' counting allocator: the system's, counting what a thread marked by `engine_thread` asks for, its
+    /// blocks of 64 KiB or more apart (plan.rs's tests read the counts)
+    struct Counting;
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    thread_local! {
+        // const-initialized and without Drop: readable from the allocator without allocating
+        static ON: Cell<bool> = const { Cell::new(false) };
+        static TALLY: Cell<u64> = const { Cell::new(0) };
+        static MID_TALLY: Cell<u64> = const { Cell::new(0) };
+    }
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 { note(l.size()); System.alloc(l) }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 { note(l.size()); System.alloc_zeroed(l) }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) { System.dealloc(p, l) }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            if n > l.size() { note(n); }
+            System.realloc(p, l, n)
+        }
+    }
+
+    fn note(bytes: usize) {
+        if ON.try_with(|e| e.get()).unwrap_or(false) {
+            if bytes >= 64 << 10 { let _ = MID_TALLY.try_with(|t| t.set(t.get() + 1)); }
+            let _ = TALLY.try_with(|t| t.set(t.get() + 1));
+        }
+    }
+
+    /// Mark the calling thread as the engine's (its host allocations are counted).
+    pub(crate) fn engine_thread() { let _ = ON.try_with(|e| e.set(true)); }
+
+    /// The calling thread's allocation count, for counting what a region of code allocates.
+    pub(crate) fn tally() -> u64 { TALLY.try_with(|t| t.get()).unwrap_or(0) }
+
+    /// ... of its allocations of 64 KiB or more.
+    pub(crate) fn mid_tally() -> u64 { MID_TALLY.try_with(|t| t.get()).unwrap_or(0) }
+}
