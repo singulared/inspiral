@@ -12,6 +12,7 @@
 //!
 //! A plan's tensors hold its values only until another plan runs. So a plan that reads another plan's tensors runs
 //! right after it (`Plan::reads`), which `run_into` checks against the stamp of the last run (`Backend::last_plan`).
+//! `Backend::read` checks it too, and refuses a plan that is neither the last nor in the region made for it.
 //!
 //! The tests at the end are backend.rs's too.
 
@@ -555,8 +556,14 @@ impl Backend {
     /// The f32s of `t`, a tensor of `plan`'s Rec, read whole at its place: a debug read, as of a rollback's snapshot
     /// view, or of a root it imports from the plan it reads. Its place (`Rec::place`: an import's at the producer's
     /// base its link took, a view's plus its offset) under a read's rule, a contiguous f32's (`Io::Read`), then read
-    /// there by `d2h` and a wait, before which no Err returns.
+    /// there by `d2h` and a wait, before which no Err returns. Err where another plan may have written since `plan`
+    /// ran: only one in the region made for it is read whatever ran since; one in an arena or a scratch, and one that
+    /// reads another plan's tensors, must be the last that ran, and where it ran. Whether a plan in its own region ran
+    /// at all, or its last run failed, is not checked: its bytes are then not a run's.
     pub fn read(&self, plan: &Plan, t: Tn) -> Result<Vec<f32>, String> {
+        if plan.buf.is_none() && self.last_plan.get() != Some((plan.id, plan.base())) {
+            return Err(format!("read '{}': not the last plan that ran: its tensors may be overwritten", plan.label));
+        }
         unsafe {
             let (at, d) = plan.ctx.place(&plan.planned.borrow(), t)?;
             Io::Read.holds(&d, d.nelements() as usize * 4).map_err(|e| format!("read '{}': {e}", plan.label))?;
@@ -2920,6 +2927,56 @@ mod tests {
     /// `v`'s f32s or i32s set at `at`, a slot in host memory, as a run's launch would leave them
     unsafe fn lay<E: Copy>(at: usize, v: &[E]) { (at as *mut E).copy_from_nonoverlapping(v.as_ptr(), v.len()) }
 
+    /// `plan` as the last that ran on `be`, for a test that lays its bytes by hand
+    fn ran_last(be: &Backend, plan: &Plan) { be.last_plan.set(Some((plan.id, plan.planned.borrow().base()))) }
+
+    /// Backend::read after a plan ran gives that run's bytes or an Err, not those of a plan that ran since: a plan in
+    /// the region made for it is read whatever ran since; in an arena it must be the last that ran, not one moved there
+    /// and not run yet, by this Backend or by another, nor one with another plan or a one-off after it; and so must a
+    /// plan that reads another's tensors
+    #[test]
+    fn a_read_is_never_another_plans() {
+        let be = Backend::new(false, ExecOpts::default()).expect("a CPU backend");
+        let recorded = || {
+            let r = Rec::new();
+            let x = r.input(Ty::F32, &[64]).expect("x");
+            r.out(r.view_1d(x, 64, 0).expect("x whole"));
+            (r, x)
+        };
+        let plan = || { let (r, x) = recorded(); (be.plan_with(r).expect("a plan"), x) };
+        let run = |(p, x): &(Plan, Tn), v: f32| be.run(p, &[(*x, bytes(&[v; 64]))]).map(|_| ()).expect("a run");
+        let read = |(p, x): &(Plan, Tn)| be.read(p, *x).map(|v| v[0]);
+        let stale = || Err("read '': not the last plan that ran: its tensors may be overwritten".to_string());
+        let (mut a, mut b) = (plan(), plan());
+        run(&a, 1.0);
+        run(&b, 2.0);
+        assert_eq!((read(&a), read(&b)), (Ok(1.0), Ok(2.0)), "each in its own region");
+        let _arena = be.share(&mut [&mut a.0, &mut b.0], "x").expect("an arena");
+        assert_eq!((read(&a), read(&b)), (stale(), stale()), "moved, not run");
+        run(&a, 3.0);
+        assert_eq!((read(&a), read(&b)), (Ok(3.0), stale()), "a ran");
+        run(&b, 4.0);
+        assert_eq!((read(&a), read(&b)), (stale(), Ok(4.0)), "b ran over it");
+        let r = Rec::new();
+        let row = r.view_1d(r.import(&a.0.export(a.1).expect("x's Import")), 16, 64).expect("a row of x");
+        let c = (be.plan_nodes(r, &[row], &a.0).expect("a reader"), row);
+        run(&a, 5.0);
+        assert_eq!(read(&c), stale(), "the reader, not run");
+        be.run(&c.0, &[]).expect("the reader's run");
+        assert_eq!(read(&c), Ok(5.0), "the reader ran");
+        run(&b, 6.0);
+        assert_eq!(read(&c), stale(), "its producer's bytes gone");
+        let (one, x) = recorded();
+        be.compute_full_with(&one, &[(x, bytes(&[7.0; 64]))]).expect("a one-off");
+        assert_eq!(read(&b), stale(), "a one-off since");
+        let (mut d, other) = (plan(), Backend::new(false, ExecOpts::default()).expect("another Backend"));
+        let _first = be.share(&mut [&mut d.0], "d").expect("d's arena");
+        run(&d, 8.0);
+        assert_eq!(read(&d), Ok(8.0), "d ran");
+        let _second = other.share(&mut [&mut d.0], "d again").expect("d's next arena");
+        assert_eq!(read(&d), stale(), "moved by another Backend");
+    }
+
     /// The copies at their slots, through the seam, in two regions: held_dag's plan placed in one, then moved by
     /// `place` to another: x and y fed and the output read as a run's (`feeds`, `copy_out`), and x and the output by
     /// Backend::read (`d2h`), before and after the move; a one-off's plan in the Backend's `held`, whose input pos no
@@ -2946,6 +3003,7 @@ mod tests {
                 }
                 let p = plan.planned.borrow();
                 be.feeds(&p, &[(x, bytes(&xs)), (y, bytes(&ys))]).expect("fed at their slots");
+                ran_last(&be, &plan);
                 assert_eq!(be.read(&plan, x), Ok(xs.clone()), "x by Backend::read, before the output may reuse it");
                 lay(p.slot(Io::Read, out, 256).expect("the output's slot"), &outs);
                 be.copy_out(&p, Io::Read, &mut [&mut o]).expect("read at its slot");
@@ -3004,6 +3062,7 @@ mod tests {
             p.resolve(0, Some(region_of(&producer).base())).expect("linked");
             let mut plan = bare(r, Some(producer.id));
             plan.planned = p.into();
+            ran_last(&be, &plan);
             let want = (Ok(at.clone()), Ok(at[16..32].to_vec()));
             assert_eq!((be.read(&plan, import), be.read(&plan, nodes[0])), want, "the import, its row");
         }
@@ -3039,6 +3098,7 @@ mod tests {
             lay(q.slot(Io::ReadI32, ids, 32).expect("the ids' slot"), &[1; 8]);
             let mut plan = bare(r, None);
             plan.planned = p.into();
+            ran_last(&be, &plan);
             assert_eq!(be.read(&plan, x), Ok(xs.to_vec()), "Backend::read, at x's slot");
             assert_eq!(be.copies::<i32>(&routed, &q, Io::ReadI32), Ok(vec![vec![1; 8]]), "the ids, at their slot");
             drop(bufs);
@@ -3383,6 +3443,7 @@ mod tests {
         assert_eq!(b.planned.borrow().base(), Some(other.base()), "where it moved");
         let xs: Vec<f32> = (0..64).map(|i| i as f32).collect();
         unsafe { be.feeds(&b.planned.borrow(), &[(x, bytes(&xs))]) }.expect("fed at its slot");
+        ran_last(&be, &b);
         assert_eq!(be.read(&b, x), Ok(xs.clone()), "read back at its place");
         let (mut o, mut q) = ([0.0f32; 64], [0.0f32; 64]);
         let looped = be.run_into(&b, &[(x, bytes(&xs))], &mut [&mut o, &mut q]);
@@ -3414,6 +3475,7 @@ mod tests {
         drop(tape);
         // the planes' bytes written where b placed them, as its run would: the row read below is theirs from 16
         unsafe { slice::from_raw_parts_mut((other.base() + offs) as *mut f32, 64) }.copy_from_slice(&xs);
+        ran_last(&be, &c);
         assert_eq!(be.read(&c, nodes[0]), Ok(xs[16..32].to_vec()),
                    "a debug read of the row, an import's view, there");
         // ordered's refusals: a node whose root is its plan's own, finish_ordered's Err; and a producer not linked,

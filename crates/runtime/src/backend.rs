@@ -66,12 +66,12 @@ pub struct ExecOpts {
 pub struct Backend {
     /// `DEVICE`, or the tests' "CPU" (`Backend::new(false)`)
     pub(super) name: String,
-    /// the plan that ran last, the stamp a reader's guard compares: None from a one-off's first statement and from a
-    /// plan's run on until it ran, so after any other graph and after a run whose tape failed; a read back's Err after
-    /// the stamp leaves it set: the tape ran and was waited for, so the plan's tensors are whole; None before a move
-    /// too (`share`, `join`, `place_in`), which leaves no plan's bytes where a reader reads them; and the base it ran
-    /// at (`Planned::base`, read after its run; None for an ordered one), where a reader that passes the guard finds
-    /// its producer's bytes, and so links its imports at (`Plan::relink`)
+    /// the plan that ran last, the stamp a reader's guard and `Backend::read` compare: None from a one-off's first
+    /// statement and from a plan's run on until it ran, so after any other graph and after a run whose tape failed; a
+    /// read back's Err after the stamp leaves it set: the tape ran and was waited for, so the plan's tensors are whole;
+    /// None before a move too (`share`, `join`, `place_in`), which leaves no plan's bytes where a reader reads them;
+    /// and the base it ran at (`Planned::base`, read after its run; None for an ordered one), where a reader that
+    /// passes the guard finds its producer's bytes, and so links its imports at (`Plan::relink`)
     pub(super) last_plan: Cell<Option<(PlanId, Option<usize>)>>,
     /// the executor's own stream, null on a CPU backend, the tests' alone (their seam: `feeds`, `d2h`, `synced`,
     /// `vacate`, `run_tape`)
