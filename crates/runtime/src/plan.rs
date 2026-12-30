@@ -10,22 +10,27 @@
 //! - instruments: `Laps` (a chunk's host times), the census line, the counts of relinks, poison mode's fill, and shift
 //!   mode, which moves every region one step between runs
 //!
-//! A plan's tensors hold its values only until another plan runs. So a plan that reads another plan's tensors runs
-//! right after it (`Plan::reads`), which `run_into` checks against the stamp of the last run (`Backend::last_plan`).
-//! `Backend::read` checks it too, and refuses a plan that is neither the last nor in the region made for it.
+//! A plan's tensors hold its values only until another plan runs in the same region. The region notes which plan ran in
+//! it last (`Region::ran`). So a plan that reads another plan's tensors (`Home::Of`) runs only where that plan ran
+//! last, and `Backend::read` reads only the plan that did.
+//!
+//! Who owns the memory: a plan with bytes of its own, an `Arena` and a `Scratch` each hold their region by an `Rc`, so
+//! that no order of drops frees a region under a plan. `release` ends an arena or a scratch and says so if a plan still
+//! holds it.
 //!
 //! The tests at the end are backend.rs's too.
 
 use std::array::from_fn;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::{c_int, c_void};
 use std::fmt::{self, Arguments, Display, Formatter};
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::backend::{mem_available, Backend, ExecOpts, Shift};
 use super::rec::{graph_name, Desc, ExtKey, Fit, Import, Io, Mem, PlanId, Planned, Rec, Tn, ALIGN};
-use super::{hip, mem::{self, Region}};
+use super::{hip, mem::{self, Region, Unreleased}};
 use crate::{capture, corpus, registry};
 
 impl ExecOpts {
@@ -45,11 +50,9 @@ impl Backend {
     /// The plan goes into the Backend's `held` (`ours`), in a region of its need (`alloc`), and its tape, resolved
     /// there, runs. In shift mode the plan is linked at the mode's offset in its region, 0 and one step in turn
     /// (`toggle`, `within`), as for every run that reads no plan's bytes. The region is freed at the call's end, after
-    /// an Err too.
+    /// an Err too. No plan's bytes are in it, so a reader of the plan that ran before may still follow.
     pub fn compute_full_with(&self, ctx: &Rec, inputs: &[(Tn, &[u8])])
                              -> Result<(Vec<Vec<f32>>, Vec<Vec<i32>>), String> {
-        // no plan's id from here on, whether the run fails or not: no reader may follow a one-off
-        self.last_plan.set(None);
         unsafe {
             let label = corpus::take_label();
 
@@ -180,8 +183,8 @@ impl Backend {
     /// tests, with no stream, it is host memory.
     fn region(&self, size: usize, what: &str, refused: Arguments) -> Result<Region, String> {
         #[cfg(any(test, feature = "test-support"))]
-        if self.stream.is_null() { return Region::host(size, what, self.effects.is_some()); }
-        Region::new(size, what, self.effects.is_some(), refused)
+        if self.stream.is_null() { return Region::host(size, what, self.effects.is_some(), self.id); }
+        Region::new(size, what, self.effects.is_some(), self.id, refused)
     }
 }
 
@@ -192,7 +195,7 @@ impl Backend {
     unsafe fn poison_plan(&self, plan: &Plan) -> Result<(), String> {
         // a rollback or restore reads another plan's tensors -- views of them, or the tensors themselves -- and owns
         // none
-        if plan.reads.is_some() { return Ok(()); }
+        if plan.reads().is_some() { return Ok(()); }
         let mut owned = plan.owned.borrow_mut();
         if owned.is_none() {
             *owned = Some(ranges(&plan.ctx, &plan.planned.borrow())?);
@@ -210,13 +213,13 @@ fn ranges(r: &Rec, p: &Planned) -> Result<Vec<(usize, usize)>, String> {
 }
 
 /// Poison mode's fill: 0xFF, NaN in f32 and f16. Waited for, since the executor's stream, which the feeds go on, does
-/// not wait for the null stream's work (STREAM_NON_BLOCKING). Only poison mode pays for this wait.
+/// not wait for the null stream's work (STREAM_NON_BLOCKING), and after a fill's Err too, so that none is left in
+/// flight. Only poison mode pays for this wait.
 unsafe fn poison(ranges: &[(usize, usize)]) -> Result<(), String> {
     let hip = hip::get()?;
-    for &(p, n) in ranges {
-        hip.check((hip.memset)(p as *mut c_void, 0xFF, n), "hipMemset (poison)")?;
-    }
-    hip.check((hip.device_synchronize)(), "hipDeviceSynchronize (poison)")
+    let fill = |&(p, n): &(usize, usize)| hip.check((hip.memset)(p as *mut c_void, 0xFF, n), "hipMemset (poison)");
+    let filled = ranges.iter().try_for_each(fill);
+    filled.and(hip.check((hip.device_synchronize)(), "hipDeviceSynchronize (poison)"))
 }
 
 /// census's line for a plan, printed where `on` (`ExecOpts::census`): its `n` nodes, each a view or a launch. The nodes
@@ -332,10 +335,9 @@ impl Backend {
     }
 
     /// Shift mode's poison: of `n` bytes at `old`, a plan's place before its relink, the part that `n` at `new` do not
-    /// cover, set to 0xFF -- NaN in f32 and f16 -- by hipMemsetAsync on the executor's stream, so that it lands before
-    /// the run's launches and the feeds' or the run's wait covers it, with no wait of its own: a reader still linked
-    /// there reads NaN, not its producer's last bytes, which a repeated step leaves equal. In the tests, with no
-    /// stream, host memory's bytes.
+    /// cover, set to 0xFF -- NaN in f32 and f16 -- by hipMemsetAsync on the executor's stream, then a wait, so that a
+    /// run that fails before its own wait leaves no fill in flight: a reader still linked there reads NaN, not its
+    /// producer's last bytes, which a repeated step leaves equal. In the tests, with no stream, host memory's bytes.
     unsafe fn vacate(&self, old: usize, new: usize, n: usize) -> Result<(), String> {
         let gap = old.abs_diff(new).min(n);
         let at = if new > old { old } else { old + n - gap };
@@ -346,7 +348,9 @@ impl Backend {
             return Ok(());
         }
         let hip = hip::get()?;
-        hip.check((hip.memset_async)(at as *mut c_void, 0xFF, gap, self.stream), "hipMemsetAsync (a vacated window)")
+        let filled = hip.check((hip.memset_async)(at as *mut c_void, 0xFF, gap, self.stream),
+                               "hipMemsetAsync (a vacated window)");
+        filled.and(self.synced("hipStreamSynchronize (a vacated window)"))
     }
 }
 
@@ -363,31 +367,39 @@ impl<'a> Feeds<'a> {
     pub fn as_slice(&self) -> &[(Tn, &'a [u8])] { &self.f[..self.n] }
 }
 
+/// Where a plan's bytes are
+enum Home {
+    /// Its layout lies at this region's base: the region made for it, or an arena's or a scratch's, whose plans take
+    /// turns there. The plan keeps it alive.
+    Own(Rc<Region>),
+    /// It owns no byte and reads `producer`'s, in the region `at`. It keeps nothing alive: once the region is gone,
+    /// with the last plan, arena or scratch that keeps it, it is refused. `_counted` counts it on its producer while it
+    /// lives (`Plan::readers`).
+    Of { producer: PlanId, at: Weak<Region>, _counted: Rc<()> },
+}
+
 /// A graph built once and run many times, as in the decode loop. The plan keeps its recording and reuses the
 /// same tape for each set of inputs. If the plan moves, `relink` updates the addresses before the next run.
 pub struct Plan {
     /// the Rec it was recorded in, owned; its plan is its Planned alone
     ctx: Rec,
-    buf: Option<Region>, // the region made for its layout; None once moved, or ordered
+    /// where its bytes are, set where it is made and by each move (`place`). run_into links the plan there, shift
+    /// mode's step along, or a reader where its producer ran, if its Planned was linked elsewhere (`relink`)
+    home: Home,
     bytes: usize,       // its layout's bytes, wherever it lives now
     id: PlanId,
-    reads: Option<PlanId>, // the plan whose tensors this one reads: it has to be the last to have run
     /// the recording's plan, its tape resolved where its bytes are: plan_with's and plan_within's, and plan_nodes'
     /// ordered one, linked at its producer's base. Behind a RefCell, so that run_into relinks it through the `&Plan` it
     /// runs (`relink`), its one mutable borrow, taken only there and only where a base differs; every other borrow
     /// shared and scoped to its statement or its fn
     planned: RefCell<Planned>,
-    /// where its bytes begin now: its own buffer's base, or the arena's or the scratch's it moved to, set where `taped`
-    /// and `place` resolve it, so that with no base shifted it is its Planned's linked base; None for an ordered plan,
-    /// whose imports lie at its producer's base. run_into links a plan here, plus shift mode's offset, where its
-    /// Planned was linked elsewhere (`relink`)
-    home: Option<usize>,
     /// the byte ranges it owns where it lives now (poison mode), made at its first poison since it moved; moved with a
     /// relink
     owned: RefCell<Option<Vec<(usize, usize)>>>,
     label: String,      // a corpus's label for its records: empty, and never allocated, without one
     dumped: Cell<bool>, // its tape is in the corpus since it was made, last moved or relinked
-    readers: Cell<u32>, // how many ordered plans read it (`plan_nodes`), each moving with it (`place`)
+    /// shared with each ordered plan that reads it (`plan_nodes`), and made with the first: it moves with all that live
+    readers: OnceCell<Rc<()>>,
 }
 
 /// `compute_in_into`'s refusal of a graph larger than the reserved scratch, `need` bytes against the `have` reserved:
@@ -411,14 +423,21 @@ impl Display for Short {
 /// are read back, and the decode loop runs one plan at a time, so the plans need not each keep a
 /// buffer: they can all live at one base, each in its own layout, in a buffer the size
 /// of the largest. What that gives up: a plan's tensors hold its values only until the next plan
-/// runs — hence `Plan::reads`, checked by `run`.
+/// runs there — hence the region's note of the last one, checked by `run` and `read`. Its memory lives until the arena
+/// and every plan in it are gone; `release` ends it with a word if one is not.
 pub struct Arena {
-    buf: Region,
+    buf: Rc<Region>,
     /// the slack its region was made with: shift mode's, by its Backend's switch
     slack: usize,
 }
 
 impl Arena {
+    /// Free its memory now. While a plan lives in it this is an Err that names the arena and gives it back.
+    pub fn release(self) -> Result<(), Unreleased<Arena>> {
+        let slack = self.slack;
+        Region::release(self.buf).map_err(|e| e.map(|buf| Arena { buf, slack }))
+    }
+
     /// What its plans may take: its region's bytes, shift mode's slack left out
     pub fn bytes(&self) -> usize { self.buf.size().saturating_sub(self.slack) }
 }
@@ -426,14 +445,22 @@ impl Arena {
 /// The prefill's buffer, kept from startup on instead of one per chunk.
 /// `reserve` sizes it once for the worst chunk, at startup; every chunk after is planned into the
 /// same buffer, and the decode plans live there too — prefill and decode never run together.
+/// Its memory lives as an `Arena`'s does.
 pub struct Scratch {
-    buf: Option<Region>, // None until `reserve` makes it
-    slack: usize,        // the slack `reserve` makes it with, its Backend's; 0 until then
+    buf: Rc<Region>,
+    /// the slack `reserve` made it with, its Backend's
+    slack: usize,
 }
 
 impl Scratch {
+    /// Free its memory now, as `Arena::release` does
+    pub fn release(self) -> Result<(), Unreleased<Scratch>> {
+        let slack = self.slack;
+        Region::release(self.buf).map_err(|e| e.map(|buf| Scratch { buf, slack }))
+    }
+
     /// What a chunk or a plan placed in it may take: its region's bytes, shift mode's slack left out
-    pub fn bytes(&self) -> usize { self.buf.as_ref().map_or(0, |b| b.size().saturating_sub(self.slack)) }
+    pub fn bytes(&self) -> usize { self.buf.size().saturating_sub(self.slack) }
 }
 
 impl Backend {
@@ -463,16 +490,17 @@ impl Backend {
 
     /// `plan` with its tape where the executor runs it (`place` makes it again after a move): the recording's resolved
     /// at its buffer's base, or, for an ordered plan, which owns nothing, with its imports at `producer`, the base of
-    /// the plan it reads. So no run reads a tape for the first time, which may come inside a request. A made plan's
-    /// home is its buffer's base, set before it is resolved there.
+    /// the plan it reads. So no run reads a tape for the first time, which may come inside a request.
     unsafe fn taped(&self, mut plan: Plan, producer: Option<usize>) -> Result<Plan, String> {
-        let (p, own) = (plan.planned.get_mut(), plan.buf.as_ref().map_or((0, 0), |b| (b.base(), b.size())));
-        let base = producer.map_or(own.0, |_| 0);
-        // a made plan's need and shift mode's slack within its region, where relink may link it a step along
-        if producer.is_none() {
-            within(p.need(), self.opts.slack(), own.1, format_args!("plan '{}'", plan.label))?;
-        }
-        plan.home = producer.is_none().then_some(base);
+        let p = plan.planned.get_mut();
+        let base = match &plan.home {
+            Home::Own(region) => {
+                // its need and shift mode's slack within its region, where relink may link it a step along
+                within(p.need(), self.opts.slack(), region.size(), format_args!("plan '{}'", plan.label))?;
+                region.base()
+            }
+            Home::Of { .. } => 0,
+        };
         p.resolve(base, producer)?;
         // a corpus records every plan as it was made, run or not
         if corpus::on() { corpus::plan(&plan.label, p.tape()); }
@@ -480,11 +508,11 @@ impl Backend {
     }
 
     /// A plan of the nodes given, in order, with nothing allocated: every node's memory is already someone's -- views
-    /// of `reads`'s tensors, and copies into cache tensors -- which is what a rollback is. It can run only right after
-    /// `reads` has: any other plan in between may have overwritten what it reads. And every tensor of another plan it
-    /// reads must be `reads`'s, imported from it (`Rec::imports_from`): `run`'s guard sees `reads` alone. The plan is
-    /// the Rec's ordered plan of `nodes` (`finish_ordered`, in `ordered`), its tape linked at `reads`' base
-    /// (`Plan::base`); it moves with `reads` from here (`place`).
+    /// of `reads`'s tensors, and copies into cache tensors -- which is what a rollback is. It can run only where
+    /// `reads` is the last plan that ran in its region: any other there may have overwritten what it reads. And every
+    /// tensor of another plan it reads must be `reads`'s, imported from it (`Rec::imports_from`): `run`'s guard sees
+    /// `reads` alone. The plan is the Rec's ordered plan of `nodes` (`finish_ordered`, in `ordered`), its tape linked
+    /// at `reads`' base (`Plan::base`); it moves with `reads` from here (`place`).
     pub fn plan_nodes(&self, ctx: Rec, nodes: &[Tn], reads: &Plan) -> Result<Plan, String> {
         unsafe {
             let label = corpus::take_label();
@@ -512,16 +540,20 @@ impl Backend {
         }
         r.release_finish();
         let (bytes, id) = (p.need(), p.id);
-        let plan = Plan { ctx: r, buf: Some(buf), bytes, id, reads: None, planned: RefCell::new(p), home: None,
-                          owned: RefCell::new(None), label, dumped: Cell::new(false), readers: Cell::new(0) };
+        let plan = Plan { ctx: r, home: Home::Own(Rc::new(buf)), bytes, id, planned: RefCell::new(p),
+                          owned: RefCell::new(None), label, dumped: Cell::new(false), readers: OnceCell::new() };
         self.taped(plan, None).map(Ok)
     }
 
     /// plan_nodes' plan of `r`: finish_ordered's, its Errs the plan's; the allocation log's count and census's line its
     /// nodes'; linked at the producer's base (`Plan::base`): an import's place is its producer Planned's own
-    /// (`export`). An Err for a producer placed nowhere (one not linked, an ordered one). Counted on its producer
-    /// (`readers`).
+    /// (`export`). An Err for a producer that is an ordered plan itself, another Backend's, or not linked. Counted on
+    /// its producer (`readers`).
     unsafe fn ordered(&self, r: Rec, nodes: &[Tn], reads: &Plan, label: String) -> Result<Plan, String> {
+        let Home::Own(region) = &reads.home else {
+            return Err("plan_nodes: its producer owns no bytes: it reads another plan's".into());
+        };
+        region.made_by(self.id, format_args!("plan_nodes"))?;
         let mut p = Planned::default();
         let fit = r.finish_ordered(nodes, reads.id, &mut p);
         if self.opts.alloc_log { eprintln!("  plan_nodes: {} nodes placed", nodes.len()); }
@@ -536,13 +568,12 @@ impl Backend {
         }
         r.release_finish();
         let base = reads.base().ok_or("plan_nodes: its producer is placed nowhere")?;
+        let home = Home::Of { producer: reads.id, at: Rc::downgrade(region),
+                              _counted: Rc::clone(reads.readers.get_or_init(Rc::default)) };
         let id = p.id;
-        let plan = Plan { ctx: r, buf: None, bytes: 0, id, reads: Some(reads.id), planned: RefCell::new(p),
-                          home: None, owned: RefCell::new(None), label, dumped: Cell::new(false),
-                          readers: Cell::new(0) };
-        let plan = self.taped(plan, Some(base))?;
-        reads.readers.set(reads.readers.get() + 1);
-        Ok(plan)
+        let plan = Plan { ctx: r, home, bytes: 0, id, planned: RefCell::new(p), owned: RefCell::new(None), label,
+                          dumped: Cell::new(false), readers: OnceCell::new() };
+        self.taped(plan, Some(base))
     }
 
     /// Write the inputs, compute, read the outputs back as f32.
@@ -556,12 +587,12 @@ impl Backend {
     /// The f32s of `t`, a tensor of `plan`'s Rec, read whole at its place: a debug read, as of a rollback's snapshot
     /// view, or of a root it imports from the plan it reads. Its place (`Rec::place`: an import's at the producer's
     /// base its link took, a view's plus its offset) under a read's rule, a contiguous f32's (`Io::Read`), then read
-    /// there by `d2h` and a wait, before which no Err returns. Err where another plan may have written since `plan`
-    /// ran: only one in the region made for it is read whatever ran since; one in an arena or a scratch, and one that
-    /// reads another plan's tensors, must be the last that ran, and where it ran. Whether a plan in its own region ran
-    /// at all, or its last run failed, is not checked: its bytes are then not a run's.
+    /// there by `d2h` and a wait, before which no Err returns. Err unless `plan` is the last that ran in the region its
+    /// tensors are in: one that never ran, whose run failed, that moved since, or after which another plan, a chunk or
+    /// its own reader ran there has no bytes, or not certainly its own.
     pub fn read(&self, plan: &Plan, t: Tn) -> Result<Vec<f32>, String> {
-        if plan.buf.is_none() && self.last_plan.get() != Some((plan.id, plan.base())) {
+        let region = plan.region(self, "read")?;
+        if region.ran().map(|(id, _)| id) != Some(plan.id) {
             return Err(format!("read '{}': not the last plan that ran: its tensors may be overwritten", plan.label));
         }
         unsafe {
@@ -577,10 +608,10 @@ impl Backend {
     /// Vecs: how a decode step runs, so that it allocates nothing. The device never knew where the host copy goes, so
     /// the bytes are the same.
     ///
-    /// After the guard and the stamp's clear its Planned is linked again where its bytes are, a reader's where its
-    /// producer ran (the stamp's base, read before the clear; `relink`), before anything reads a place of it. After the
-    /// run the stamp is its id and the base it ran at. In shift mode a plan that reads none moves every region one step
-    /// along first (`toggle`), and its relink links it there.
+    /// A reader runs only where its producer is the last plan that ran, which the region of its tensors notes with the
+    /// base it ran at. The region names no plan during the run (`Region::begin`), and this one after it. Its Planned is
+    /// linked again where its bytes are, a reader's at that base (`relink`), before anything reads a place of it. In
+    /// shift mode a plan that reads none moves every region one step along first (`toggle`), and is linked there.
     pub fn run_into(&self, plan: &Plan, feeds: &[(Tn, &[u8])], outs: &mut [&mut [f32]]) -> Result<(), String> {
         let n = plan.ctx.outs().len();
         if outs.len() != n || outs.iter().enumerate().any(|(i, o)| o.len() != plan.out_len(i)) {
@@ -588,20 +619,20 @@ impl Backend {
                                outs.iter().map(|o| o.len()).collect::<Vec<_>>(),
                                (0..n).map(|i| plan.out_len(i)).collect::<Vec<_>>()));
         }
-        // shift mode: every region one step along before a run that reads no plan's bytes, never before a reader's,
-        // whose producer ran last
-        if plan.reads.is_none() { self.toggle(); }
-        let last = self.last_plan.get();
-        if let Some(r) = plan.reads {
-            if last.map(|(id, _)| id) != Some(r) {
-                return Err("a plan that reads another plan's tensors ran after a third graph: they may be overwritten".into());
-            }
-        }
-        // no plan's id while this one runs: a run that fails part way leaves none to pass the guard by, and its own id
-        // is set after it ran
-        self.last_plan.set(None);
+        // held until the run is over: a reader keeps no region alive, and its producer may go
+        let region = plan.region(self, "run_into")?;
+        let at = match plan.reads() {
+            // never a step along: its producer ran last, and it links where that ran
+            Some(producer) => match region.ran() {
+                Some((id, base)) if id == producer => (0, Some(base)),
+                _ => return Err("a plan that reads another plan's tensors ran after a third graph: they may be overwritten".into()),
+            },
+            None => (region.base() + self.toggle(), None),
+        };
+        // no plan from here to `done`: a run that fails part way leaves none to pass the guard by
+        let run = region.begin();
         // linked where its bytes are now, before its dumps, its poison and its feeds read its places
-        plan.relink(self, last.and_then(|(_, base)| base))?;
+        plan.relink(self, at)?;
         unsafe {
             // the dumps, behind one check: a corpus records the plan's tape at its first run since it was made, moved
             // or relinked, and the launch capture puts this run's launches in a unit under its label
@@ -610,21 +641,18 @@ impl Backend {
             self.feeds(&plan.planned.borrow(), feeds)?;
             // the recording's tape, resolved where the plan was made and after each move
             self.run_tape(&plan.ctx, &plan.planned.borrow(), &plan.label)?;
-            self.last_plan.set(Some((plan.id, plan.planned.borrow().base())));
-            // the reads at the plan's slots, after the stamp
+            run.done(plan.id, at.1.unwrap_or(at.0));
+            // the reads at the plan's slots: an Err of theirs leaves the plan the last, its tensors whole
             self.copy_out(&plan.planned.borrow(), Io::Read, outs)
         }
     }
 
-    /// Move `plans` into one Arena the size of the largest (see `place`): `region:<what>` to a dump's registry. Each
-    /// move clears the stamp before it moves, `join` and `place_in` too. In shift mode its region is larger by the
-    /// mode's slack.
+    /// Move `plans` into one Arena the size of the largest (see `place`): `region:<what>` to a dump's registry. In
+    /// shift mode its region is larger by the mode's slack.
     pub fn share(&self, plans: &mut [&mut Plan], what: &str) -> Result<Arena, String> {
         let size = plans.iter().map(|p| p.bytes).max().unwrap_or(0);
         let buf = self.region(size + self.opts.slack(), what, format_args!("share: no buffer of {} MiB", size >> 20))?;
-        let arena = Arena { buf, slack: self.opts.slack() };
-        // no plan's bytes where its reader would read them after a move: no reader may follow one
-        self.last_plan.set(None);
+        let arena = Arena { buf: Rc::new(buf), slack: self.opts.slack() };
         unsafe { self.moved(plans, &arena.buf)? };
         Ok(arena)
     }
@@ -637,48 +665,43 @@ impl Backend {
         if need > arena.bytes() {
             return Err(format!("join: a plan of {} MiB in an arena of {} MiB", need >> 20, arena.bytes() >> 20));
         }
-        self.last_plan.set(None);
         unsafe { self.moved(plans, &arena.buf) }
     }
 
     /// Move `plans` into a reserved Scratch: the prefill and the decode plans never run together.
     pub fn place_in(&self, s: &Scratch, plans: &mut [&mut Plan]) -> Result<(), String> {
         let need = plans.iter().map(|p| p.bytes).max().unwrap_or(0);
-        let Some(buf) = s.buf.as_ref().filter(|_| need <= s.bytes()) else {
+        if need > s.bytes() {
             return Err(format!("place_in: a plan of {} MiB in a scratch of {} MiB", need >> 20, s.bytes() >> 20));
-        };
-        self.last_plan.set(None);
-        unsafe { self.moved(plans, buf) }
+        }
+        unsafe { self.moved(plans, &s.buf) }
     }
 
-    /// `place`, for share, join and place_in. Where the effect checks are on, each plan's persistent tensors are first
+    /// `place`, for share, join and place_in, of plans and into a region that this Backend made: another's has its own
+    /// slack and checks. Where the effect checks are on, each plan's persistent tensors are first
     /// held outside every live plan region (mem.rs's `outside`), `buf` among them: the decode plans, finished before
     /// the arenas and the scratch, are held so against the region they move to. A refusal moves nothing.
-    unsafe fn moved(&self, plans: &mut [&mut Plan], buf: &Region) -> Result<(), String> {
+    unsafe fn moved(&self, plans: &mut [&mut Plan], buf: &Rc<Region>) -> Result<(), String> {
+        buf.made_by(self.id, format_args!("place"))?;
+        for p in plans.iter() { p.region(self, "place")?; }
         if self.effects.is_some() {
             for p in plans.iter() { mem::outside(&p.ctx).map_err(|e| format!("place '{}': {e}", p.label))?; }
         }
         place(plans, buf, self.opts)
     }
 
-    /// An empty Scratch; `reserve` sizes it.
-    pub fn scratch(&self) -> Scratch { Scratch { buf: None, slack: 0 } }
-
-    /// Size `s` for this recording — the worst one it will be given: planned and allocated now, not computed, so a
+    /// A Scratch for this recording — the worst one it will be given: planned and allocated now, not computed, so a
     /// configuration whose worst chunk does not fit fails here, at startup. The plan is the recording's (`ours` into
     /// the Backend's `held`). In shift mode the region is larger than the need by the mode's slack.
-    pub fn reserve(&self, s: &mut Scratch, ctx: &Rec) -> Result<(), String> {
+    pub fn reserve(&self, ctx: &Rec) -> Result<Scratch, String> {
         let label = corpus::take_label();
-        if s.buf.is_some() { return Err("reserve: this scratch is reserved already".into()); }
         // the recording's need for this graph, the worst, and a region of it; chunks are placed in it later
         let mut held = self.held.borrow_mut();
         let _ = self.ours(ctx, None, Fin::Reserve, &label, &mut held)?;
         let need = held.need();
         let buf = self.region(need.max(1) + self.opts.slack(), "scratch",
                               format_args!("reserve: no buffer of {} MiB", need >> 20))?;
-        s.buf = Some(buf);
-        s.slack = self.opts.slack();
-        Ok(())
+        Ok(Scratch { buf: Rc::new(buf), slack: self.opts.slack() })
     }
 
     /// What `reserve` would allocate for this graph: the recording's need (`ours` into the Backend's `held`, its one
@@ -712,13 +735,13 @@ impl Backend {
     /// `within`); a Short moves none.
     pub fn compute_in_into(&self, s: &Scratch, ctx: &Rec, inputs: &[(Tn, &[u8])], dst: &mut [&mut [f32]])
                            -> Result<Result<(), Short>, String> {
-        // as a one-off's, the scratch holding the decode plans' tensors too
-        self.last_plan.set(None);
+        s.buf.made_by(self.id, format_args!("compute_in_into"))?;
+        // the decode plans' tensors are in the scratch too: none is whole after a chunk
+        s.buf.overwritten();
         unsafe {
             let mut laps = Laps::start(self.opts.exec_time);
             let label = corpus::take_label();
-            let Some(buf) = &s.buf else { return Err("compute_in: the scratch is not reserved".into()) };
-            let (t_alloc, mut base) = (Instant::now(), buf.base());
+            let (t_alloc, mut base) = (Instant::now(), s.buf.base());
             let need = {
                 // the recording's plan of the chunk, placed in the reserved buffer and its tape resolved at its base
                 let (have, mut held) = (s.bytes(), self.held.borrow_mut());
@@ -731,7 +754,7 @@ impl Backend {
                 laps.lap(Stage::Plan);
                 // shift mode: linked one step along, which the scratch's slack holds
                 let shift = self.toggle();
-                within(need, shift, buf.size(), format_args!("compute_in_into '{label}'"))?;
+                within(need, shift, s.buf.size(), format_args!("compute_in_into '{label}'"))?;
                 base += shift;
                 held.resolve(base, None)?;
                 laps.lap(Stage::Place);
@@ -754,9 +777,9 @@ impl Backend {
     }
 }
 
-/// Move `plans` to `buf` and free the regions they had. Every tensor keeps its offset, from `buf`'s base instead of its
-/// old region's, and every view is re-derived from its moved source, so no plan's arithmetic changes. Each plan's tape
-/// follows it: its home is the new base, set before the recording's tape is resolved again there.
+/// Move `plans` to `buf` and leave the regions they had, each freed with its last holder. Every tensor keeps its
+/// offset, from `buf`'s base instead of its old region's, and every view is re-derived from its moved source, so no
+/// plan's arithmetic changes. Each plan's tape follows it, resolved again at the new base.
 ///
 /// A view made into these plans' tensors *before* this would still point into the old buffer, so each plan's readers
 /// (plan_nodes' ordered plans over it: a rollback, a restore) are in `plans` too, each linked again at the new base,
@@ -765,18 +788,19 @@ impl Backend {
 /// An Err before anything moves: a producer whose readers are not all in `plans`; a reader whose producer is not; a
 /// plan with nothing to move, by its own facts -- one of no bytes, or with no output; and a plan whose Planned's need
 /// and shift mode's slack do not fit in `buf` (`within`). The slack and the allocation log's line are `opts`', the
-/// moving Backend's switches.
-unsafe fn place(plans: &mut [&mut Plan], buf: &Region, opts: ExecOpts) -> Result<(), String> {
+/// moving Backend's switches. A resolve's Err comes after the move: every plan is in `buf` then, and one that is not
+/// linked is linked at its next run, or that run has the Err.
+unsafe fn place(plans: &mut [&mut Plan], buf: &Rc<Region>, opts: ExecOpts) -> Result<(), String> {
     for plan in plans.iter() {
-        if let Some(r) = plan.reads {
-            if !plans.iter().any(|p| p.id == r && p.reads.is_none()) {
+        if let Some(r) = plan.reads() {
+            if !plans.iter().any(|p| p.id == r && p.reads().is_none()) {
                 return Err(format!("place: plan {:?} ('{}'), an ordered plan, moves only with the plan it reads",
                                    plan.id, plan.label));
             }
             continue;
         }
-        let (k, n) = (plans.iter().filter(|p| p.reads == Some(plan.id)).count(), plan.readers.get());
-        if k != n as usize {
+        let (k, n) = (plans.iter().filter(|p| p.reads() == Some(plan.id)).count(), plan.readers());
+        if k != n {
             return Err(format!("place: plan {:?} ('{}') moves with {k} of the {n} ordered plans that read it",
                                plan.id, plan.label));
         }
@@ -789,22 +813,24 @@ unsafe fn place(plans: &mut [&mut Plan], buf: &Region, opts: ExecOpts) -> Result
         within(need, opts.slack(), buf.size(), format_args!("place '{}'", plan.label))?;
     }
     let base = buf.base();
-    for plan in plans.iter_mut().filter(|p| p.reads.is_none()) {
-        // its own region, if it has one, freed
-        plan.buf = None;
-        // its bytes moved: the recording's tape resolved at the new base
-        plan.home = Some(base);
-        plan.planned.get_mut().resolve(base, None)?;
+    // no plan ran where these are now: no reader may follow, and none is read, before it did
+    buf.overwritten();
+    // all of them, after one's Err too: each is at home here from now on, and linked here or, after its own Err,
+    // nowhere. One left linked in the region it had would have shift mode's fill written there at its next run
+    let mut linked = Ok(());
+    for plan in plans.iter_mut() {
+        let at = match &mut plan.home {
+            Home::Own(region) => { *region = Rc::clone(buf); (base, None) }
+            // every producer here lands at `base`
+            Home::Of { at, .. } => { *at = Rc::downgrade(buf); (0, Some(base)) }
+        };
+        linked = linked.and(plan.planned.get_mut().resolve(at.0, at.1));
         *plan.owned.get_mut() = None;
         *plan.dumped.get_mut() = false;
     }
-    // its readers with it: every producer here lands at `base`
-    for plan in plans.iter_mut().filter(|p| p.reads.is_some()) {
-        plan.planned.get_mut().resolve(0, Some(base))?;
-        *plan.dumped.get_mut() = false;
-    }
+    linked?;
     // the producers alone: a reader owns no bytes
-    let producers = || plans.iter().filter(|p| p.reads.is_none());
+    let producers = || plans.iter().filter(|p| p.reads().is_none());
     if corpus::on() {
         let moved: Vec<_> = producers().map(|p| (p.label.as_str(), p.bytes)).collect();
         corpus::moved(base, buf.size(), &moved);
@@ -817,6 +843,24 @@ unsafe fn place(plans: &mut [&mut Plan], buf: &Region, opts: ExecOpts) -> Result
 }
 
 impl Plan {
+    /// The plan whose tensors this one reads; None for one that owns its bytes
+    fn reads(&self) -> Option<PlanId> {
+        match self.home { Home::Own(_) => None, Home::Of { producer, .. } => Some(producer) }
+    }
+
+    /// How many ordered plans that read it live now, each moving with it (`place`)
+    fn readers(&self) -> usize { self.readers.get().map_or(0, |r| Rc::strong_count(r) - 1) }
+
+    /// The region its tensors are in, alive while the caller holds it. Err, for `what`, for a reader whose producer's
+    /// region is gone and for a region that `be` did not make.
+    fn region(&self, be: &Backend, what: &str) -> Result<Rc<Region>, String> {
+        let region = match &self.home { Home::Own(r) => Some(Rc::clone(r)), Home::Of { at, .. } => at.upgrade() };
+        let gone = || format!("{what} '{}': the plan it reads is gone, and its memory", self.label);
+        let region = region.ok_or_else(gone)?;
+        region.made_by(be.id, format_args!("{what} '{}'", self.label))?;
+        Ok(region)
+    }
+
     /// The number of f32 in output `i`.
     pub fn out_len(&self, i: usize) -> usize { self.ctx.d(self.ctx.outs()[i]).nelements() as usize }
 
@@ -851,32 +895,27 @@ impl Plan {
     /// which no plan links.
     fn base(&self) -> Option<usize> { self.planned.borrow().base() }
 
-    /// Its Planned linked again where its bytes are now, before its run reads a place of it: at its home, or a reader's
-    /// imports at `producer`, the base its producer ran at (the stamp's), where `resolve` last linked it elsewhere. Its
-    /// corpus record is renewed as after a move. Each run is counted by its kind, and each relink (`RELINKS`).
+    /// Its Planned linked again at `at`, where its run needs it, before the run reads a place of it: the base of its
+    /// own bytes, or 0 and the base its producer ran at for a reader's imports, where `resolve` last linked it
+    /// elsewhere. Its corpus record is renewed as after a move. Each run is counted by its kind, and each relink
+    /// (`RELINKS`).
     ///
-    /// Linking is eager where a plan is made, moved or ordered, a reader with its producer's move, and every move
-    /// clears the stamp, so that nothing differs unless a base moves with no move, as in shift mode. The bases are
-    /// compared under a shared borrow, so that a run borrows its Planned mutably only to relink it.
+    /// Linking is eager where a plan is made, moved or ordered, a reader with its producer's move, so that nothing
+    /// differs unless a base moves with no move, as in shift mode. The bases are compared under a shared borrow, so
+    /// that a run borrows its Planned mutably only to relink it.
     ///
     /// In shift mode a plan is linked one step along from its home where the mode moved `be`'s regions, held within its
     /// region's slack (`shifted`). The place it leaves is poisoned before resolve (`vacate`, whose Err too links
     /// nothing again). Its poison's ranges move with it and are not made again, so that a due relink allocates nothing,
     /// under the planted fault too. That fault (`Shift::On`'s `fault`) leaves a due reader relink undone, counted.
     ///
-    /// Err, nothing linked again: no base to link at (a reader whose producer ran with no base of its own), its Planned
-    /// borrowed elsewhere (a Ref held across its run), and resolve's.
-    fn relink(&self, be: &Backend, producer: Option<usize>) -> Result<(), String> {
-        let (reader, step) = (self.reads.is_some(), be.shift.get());
-        let want = {
-            let planned = self.planned.borrow();
-            RELINKS[reader as usize][1].fetch_add(1, Ordering::Relaxed);
-            let want = if reader { producer.map(|b| (0, Some(b))) } else { self.home.map(|b| (b + step, None)) };
-            if want.is_some() && want == planned.at() { return Ok(()); }
-            want
-        };
+    /// Err, nothing linked again: its Planned borrowed elsewhere (a Ref held across its run), and resolve's.
+    fn relink(&self, be: &Backend, at: (usize, Option<usize>)) -> Result<(), String> {
+        let ((base, producer), step) = (at, be.shift.get());
+        let reader = producer.is_some();
+        RELINKS[reader as usize][1].fetch_add(1, Ordering::Relaxed);
+        if self.planned.borrow().at() == Some(at) { return Ok(()); }
         let unit = || format!("run_into '{}': relink", self.label);
-        let Some((base, producer)) = want else { return Err(format!("{}: no base to link it at", unit())) };
         // the planted fault: the reader left where its producer ran before
         if reader && be.opts.shift == (Shift::On { fault: true }) {
             SHIFTS[1].fetch_add(1, Ordering::Relaxed);
@@ -904,7 +943,8 @@ impl Plan {
         Ok(())
     }
 
-    /// The bytes of this plan's layout, its need: a region's slack is not in it. 0 for an ordered plan, which owns none.
+    /// The bytes of this plan's layout, its need: a region's slack is not in it. 0 for an ordered plan, which owns
+    /// none.
     pub fn bytes(&self) -> usize { self.bytes }
 }
 
@@ -934,24 +974,26 @@ fn dump_run(plan: &Plan) -> Option<capture::Unit> {
 #[cfg(test)]
 mod tests {
     use std::array;
-    use std::cell::{Cell, RefCell};
-    use std::collections::HashSet;
+    use std::cell::{Cell, OnceCell, RefCell};
+    use std::collections::{BTreeMap, HashSet};
     use std::ffi::{c_void, CStr};
     use std::fs::{read_link, read_to_string, remove_dir_all};
     use std::iter::once;
-    use std::mem::take;
+    use std::mem::{replace, take};
     use std::num::NonZeroU64;
     use std::os::unix::process::parent_id;
     use std::process::{self, Command};
     use std::ptr::null_mut;
+    use std::rc::{Rc, Weak};
     use std::slice;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread::{sleep, Builder};
     use std::time::{Duration, Instant};
 
 
-    use super::{effects, place, ranges, relinks, shifts, Arena, Fin, Laps, Plan, Scratch, Short, Stage, FIN, SHIFT};
-    use crate::backend::{audits, fold, Audit, Backend, Checks, ExecOpts, Shift, HELD, STAGE};
+    use super::{effects, place, ranges, relinks, shifts, Arena, Fin, Home, Laps, Plan, Scratch, Short, Stage,
+                Unreleased, FIN, SHIFT};
+    use crate::backend::{audits, fold, Audit, Backend, BackendId, Checks, ExecOpts, Shift, HELD, STAGE};
     use crate::corpus::tests::corpus_dir;
     use crate::{corpus, registry};
     use crate::exec::{Tape, NONE};
@@ -1761,16 +1803,28 @@ mod tests {
         assert_eq!(q.tape().names[0], [0; 32], "an ordered plan names no launch, as ggml_graph_add_node named none");
     }
 
-    /// A hand-made Plan over `r`: an empty Planned, no buffer, a new id, reading `reads`; Drop frees nothing
-    fn bare(r: Rec, reads: Option<PlanId>) -> Plan {
-        Plan { ctx: r, buf: None, bytes: 0, home: None, id: PlanId::next(), reads, planned: RefCell::default(),
-               owned: RefCell::default(), label: String::new(), dumped: Cell::default(), readers: Cell::default() }
+    /// A hand-made Plan over `r`: an empty Planned, a new id, at home in `home`
+    fn plan_at(r: Rec, home: Home) -> Plan {
+        Plan { ctx: r, home, bytes: 0, id: PlanId::next(), planned: RefCell::default(), owned: RefCell::default(),
+               label: String::new(), dumped: Cell::default(), readers: OnceCell::new() }
     }
+
+    /// ... in a host region of its own, by `no_device`'s id
+    fn bare(r: Rec) -> Plan { plan_at(r, Home::Own(cpu(ALIGN))) }
+
+    /// ... which reads `producer`, by its home alone: not counted on it
+    fn reading(producer: &Plan) -> Home {
+        Home::Of { producer: producer.id, at: Rc::downgrade(region_of(producer)), _counted: Rc::default() }
+    }
+
+    /// `plan` noted in its region as the last that ran there, at `base`: on the host no run of a plan with a launch
+    /// ends
+    fn noted(plan: &Plan, base: usize) { region_of(plan).begin().done(plan.id, base) }
 
     /// A Backend with no device and so no stream, whose plan_nodes and run_into are tested where they refuse before
     /// reaching one; its copies are the seam's, in host memory
     fn no_device() -> Backend {
-        Backend { name: String::new(), last_plan: Cell::new(None), stream: null_mut(), held: RefCell::default(),
+        Backend { name: String::new(), id: BackendId::HAND, stream: null_mut(), held: RefCell::default(),
                   opts: ExecOpts::default(), shift: Cell::new(0), effects: None, audit: None }
     }
 
@@ -1794,7 +1848,7 @@ mod tests {
         r.out(t);
         let mut planned = Planned::default();
         assert_eq!(r.finish(None, &mut planned), Ok(Fit::Fits));
-        let (mut p, nowhere) = (bare(r, None), unsafe { cpu(ALIGN) });
+        let (mut p, nowhere) = (bare(r), cpu(ALIGN));
         let moved = |p: &mut Plan| unsafe { place(&mut [p], &nowhere, ExecOpts::default()) };
         let nothing = Err("place: a hand-placed plan has nothing to move".to_string());
         assert_eq!(moved(&mut p), nothing, "unexported, its Planned's need 0");
@@ -1802,7 +1856,9 @@ mod tests {
         assert_eq!(p.export(w), Err("export: w is not a root this plan owns".to_string()), "a persistent tensor's");
         assert_eq!(moved(&mut p), nothing, "after exports that failed");
         let offs = planned.offsets()[planned.owned().iter().position(|&o| o == t).expect("t")];
-        (p.planned, p.reads) = (planned.into(), Some(p.id));
+        let own = reading(&p);
+        let own = replace(&mut p.home, own);
+        p.planned = planned.into();
         // these refusals name the plan by its PlanId, the process's: held by their prefix and the rest
         let refused = |r: Result<(), String>, rest: &str, what: &str| {
             let e = r.expect_err(what);
@@ -1810,7 +1866,7 @@ mod tests {
         };
         let alone = ") (''), an ordered plan, moves only with the plan it reads";
         refused(moved(&mut p), alone, "an ordered plan's, alone");
-        p.reads = None;
+        p.home = own;
         let i = p.export(t).expect("the root's Import");
         let key = ExtKey::import(p.id, t);
         assert_eq!(i, Import { from: p.id, key, d: Desc::new(Ty::F32, &[4]), offs, name: Name::new("t") });
@@ -1820,10 +1876,10 @@ mod tests {
         assert_eq!((c.mem(it), c.mem(row)), (Mem::Import(0), Mem::View { root: it, offs: 8 }));
         // a producer in host memory and its reader, joining an arena together or not at all
         let (be, (mut b, planes)) = (no_device(), planned_producer());
-        let (lane, arena) = (weight(), Arena { buf: unsafe { cpu(b.bytes()) }, slack: 0 });
+        let (lane, arena) = (weight(), Arena { buf: cpu(b.bytes()), slack: 0 });
         let (r, nodes) = consumer(&b, planes, lane, |i| i).expect("the consumer");
         let mut c = be.plan_nodes(r, &nodes, &b).expect("a reader");
-        assert_eq!(b.readers.get(), 1, "counted on its producer");
+        assert_eq!(b.readers(), 1, "counted on its producer");
         let short = ") ('') moves with 0 of the 1 ordered plans that read it";
         refused(be.join(&arena, &mut [&mut b]), short, "a producer without its reader");
         refused(be.join(&arena, &mut [&mut c]), alone, "a reader without its producer");
@@ -1885,12 +1941,9 @@ mod tests {
         let e = be.plan_nodes(r, &nodes, &b).err().expect("the copy left out");
         assert!(e.starts_with("layout: plan_nodes '': effects: plan PlanId(") && e.contains("launch 'lost'"), "{e}");
         let tabled = regions();
-        let (mut s, mut second, (chain, _)) = (be.scratch(), be.scratch(), copies(64, 1));
-        be.reserve(&mut s, &held_dag(w).0).expect("a scratch reserved under the switch");
-        let again = be.reserve(&mut s, &chain).err();
-        assert_eq!(again.as_deref(), Some("reserve: this scratch is reserved already"), "its region kept");
-        be.reserve(&mut second, &chain).expect("a second region, tabled after it");
-        let (at, size) = s.buf.as_ref().map(|b| (b.base(), b.size())).expect("reserved");
+        let s = be.reserve(&held_dag(w).0).expect("a scratch reserved under the switch");
+        let second = be.reserve(&copies(64, 1).0).expect("a second region, tabled after it");
+        let (at, size) = (s.buf.base(), s.buf.size());
         w.at = addr(at + size - 1);
         let last = format!("layout: measure '': regions: a persistent tensor's 256 B at {:#x} (''), inside a live plan \
                             region {at:#x}..{:#x}", at + size - 1, at + size);
@@ -1912,12 +1965,14 @@ mod tests {
         let mut late = be.plan_with(held_dag(w).0).expect("a plan made under the switch");
         let e = be.place_in(&s, &mut [&mut late, &mut early]).err();
         assert_eq!(e, Some(format!("place '': {inside}")), "the second plan's move into the scratch");
-        assert!(late.buf.is_some() && early.buf.is_some(), "both left where they were");
+        assert!([&late, &early].iter().all(|p| !Rc::ptr_eq(region_of(p), &s.buf)), "both left where they were");
         let n = in_table();
         be.place_in(&s, &mut [&mut late]).expect("held outside the regions and moved");
         assert_eq!(in_table(), n - 1, "its own region freed, out of the table");
         drop(s);
-        assert_eq!(in_table(), n - 2, "the scratch's region out of it too");
+        assert_eq!(in_table(), n - 1, "the scratch's region in it while a plan lives there");
+        drop(late);
+        assert_eq!(in_table(), n - 2, "out of it with the plan");
         w.at = addr(at + 256);
         assert!(be.measure(&held_dag(w).0).is_ok(), "the chunk's plan once the scratch is gone");
         let moved: Vec<u64> = counts().iter().zip(before).map(|(n, b)| n - b).collect();
@@ -1934,7 +1989,8 @@ mod tests {
         let past = format!("layout: measure '': owners: an arena entry's 256 B at {at:#x} ('') lies whole inside 0 \
                             live persistent owners, not one");
         assert_eq!(be.measure(&held_dag(Ext { at: addr(at), ..entry }).0).err(), Some(past), "an entry past its end");
-        drop((owner, second));
+        drop(owner);
+        assert!(second.release().is_ok());
         assert_eq!(in_table(), 0, "no plan region live from here, the second's freed too");
     }
 
@@ -2293,8 +2349,8 @@ mod tests {
         unsafe {
             assert_eq!(be.ours(&dag, None, Fin::PlanWith, "dag", &mut p), Ok(Ok(Fit::Fits)), "held_dag's plan");
             let (a, b) = (self::cpu(p.need()), self::cpu(p.need()));
-            let mut plan = bare(dag, None);
-            (plan.buf, plan.planned) = (Some(a), p.into());
+            let mut plan = plan_at(dag, Home::Own(a));
+            plan.planned = p.into();
             let mut plan = be.taped(plan, None).expect("made");
             assert_eq!(plan.planned.borrow().at(), Some((region_of(&plan).base(), None)), "resolved where it is made");
             place(&mut [&mut plan], &b, cpu.opts).expect("moved");
@@ -2311,7 +2367,7 @@ mod tests {
     /// 64 KiB or more
     #[test]
     fn a_warm_hold_allocates_as_the_layout() {
-        Builder::new().spawn(|| unsafe {
+        Builder::new().spawn(|| {
             engine_thread();
             let new = |ne: &[i64], at: usize| ext(Ty::F16, ne, 0x1000 * at);
             let kv = new(&[64], 1);
@@ -2406,7 +2462,7 @@ mod tests {
         }).collect();
         assert!(needs[0] > 0 && needs.iter().all(|&n| n == needs[0]), "{needs:?}");
         let (r, [x, _]) = copies(4096, 1);
-        let s = Scratch { buf: Some(unsafe { cpu((32 << 10) - 1) }), slack: 0 };
+        let s = Scratch { buf: cpu((32 << 10) - 1), slack: 0 };
         let short = "this chunk needs 32 KiB of scratch, 31 KiB are reserved (the worst chunk was not the worst)";
         let got = be.compute_in_into(&s, &r, &[(x, &[][..])], &mut []);
         assert_eq!(got, Ok(Err(Short { need: 32 << 10, have: (32 << 10) - 1 })), "short");
@@ -2432,14 +2488,14 @@ mod tests {
     ///   A chunk past the scratch is `Ok(Err(Short))`, a whole line of its own, and a read's Err is the outer one
     ///   (`.map(Ok)`, the fn's tail)
     /// - exec has its dumps behind one check, and the chunk host line's count is the walk's, before the run
-    /// - a plan's Planned is read through shared borrows; a made plan's home is set before taped resolves it and a
-    ///   moved one's before place does; taped and dump_run record a plan's resolved tape
+    /// - a plan's Planned is read through shared borrows; a moved plan's home is set before place resolves it; taped
+    ///   and dump_run record a plan's resolved tape
     /// - the copies: `feeds`, `copy_out` (`copies` for a one-off's f32s and i32s) and Backend::read's `d2h`, each by
     ///   hipMemcpyAsync on the executor's stream at its slot or place, then a wait before any Err; a run with nothing
-    ///   to feed or to read waits for nothing. The seam is the tests' alone, before hip. poison waits for its fills,
-    ///   and run_tape for its launches before a launch's Err
-    /// - run_into: the toggle, for a plan that reads none, before the stamp's read; one call of `relink`, after the
-    ///   guard and before anything reads a place; the stamp, the plan's id and the base it ran at, after the run and
+    ///   to feed or to read waits for nothing. The seam is the tests' alone, before hip. poison and vacate wait for
+    ///   their fills and run_tape for its launches, after an Err too
+    /// - run_into: a reader's guard, or the toggle for a plan that reads none; the run's begin; one call of `relink`,
+    ///   before anything reads a place; the region's note, the plan's id and the base it ran at, after the run and
     ///   before the reads
     /// - relink compares under a shared borrow that ends before the Planned's one mutable borrow (`try_borrow_mut`, so
     ///   that a Ref held across a run is an Err, not a panic). The planted fault and the step bound (`shifted`, its
@@ -2447,16 +2503,16 @@ mod tests {
     ///   on the executor's stream) before resolve, in shift mode alone; then the poison's ranges moved, the corpus
     ///   record renewed and the relink counted. RELINKS is relink's and relinks()' alone
     /// - shift mode: the toggle is called by run_into, a one-off and a chunk alone. The region check (`within`) is a
-    ///   one-off's and a chunk's before they resolve, taped's right before its home is written, and place's before
+    ///   one-off's and a chunk's before they resolve, taped's before it does, and place's before
     ///   anything moves. The slack is added where alloc, share and reserve make a region and left out of Arena's and
     ///   Scratch's bytes, the only sizes the fits read off a buffer
     /// - plan_nodes checks its imports before it plans. `ordered` gives finish_ordered's Err after its log lines, links
-    ///   at the producer's base, and counts its plan on its producer (`readers`) once taped linked it
+    ///   at the producer's base, and counts its plan on its producer (`readers`) while it lives
     /// - export takes the offset its Planned placed; a root it does not own and one not live to the end are refused
     ///   first
     /// - place's preconditions are a reader's producer, then a producer's readers, then the plan's own facts, then the
-    ///   region check; the producers move first, and their readers are linked again at the new base after them; the
-    ///   move record and the allocation log's line are the producers'
+    ///   region check; every plan moves, after another's Err too; the move record and the allocation log's line are the
+    ///   producers'
     /// - `ranges` has three callers: a one-off's and a chunk's poison, after the shared borrow, and poison_plan, which
     ///   skips a reader, since it owns nothing
     /// - run_tape hands the run to the audit first, where it is on. The audit issues each launch as Tape::run's are,
@@ -2522,16 +2578,15 @@ mod tests {
                     "let held = self.held.borrow();", "let p = &*held;", poisoned, "self.feeds(p, inputs)?;",
                     "self.exec(ctx, &label, None)?;", "self.copies(ctx, p, Io::Read)?;",
                     "self.copies(ctx, p, Io::ReadI32)?;", "drop(own);"];
-        // the scratch's check, a whole line, the placing's clock right after it; a chunk past the scratch a Short, a
-        // whole line
-        let reserved = "let Some(buf) = &s.buf else { return Err(\"compute_in: the scratch is not reserved\".into()) \
-                        };";
-        let lapped = format!("\n            {reserved}\n            let (t_alloc, mut base) = ");
-        let chunk = ["let mut laps = Laps::start(self.opts.exec_time);", &lapped,
-                     "(Instant::now(), buf.base())", "self.ours(", "Some(have)",
+        // whose scratch it is, then no plan's bytes there, before anything is planned; a chunk past the scratch a
+        // Short, a whole line
+        let chunk = ["s.buf.made_by(self.id, format_args!(\"compute_in_into\"))?;", "s.buf.overwritten();",
+                     "let mut laps = Laps::start(self.opts.exec_time);", "(Instant::now(), s.buf.base())",
+                     "self.ours(", "Some(have)",
                      "\n                    return Ok(Err(Short { need, have }));\n", "laps.lap(Stage::Plan);",
                      "let shift = self.toggle();",
-                     "within(need, shift, buf.size(), format_args!(\"compute_in_into '{label}'\"))?;", "base += shift;",
+                     "within(need, shift, s.buf.size(), format_args!(\"compute_in_into '{label}'\"))?;",
+                     "base += shift;",
                      "held.resolve(base, None)?;", "laps.lap(Stage::Place);", counted, "let held = self.held.borrow();",
                      "let p = &*held;", poisoned, "self.feeds(p, inputs)?;", "laps.lap(Stage::Feed);",
                      "self.exec(ctx, &label, Some(&mut laps))?;"];
@@ -2544,19 +2599,17 @@ mod tests {
                        "corpus::measure(&label, need);"];
         let nodes = ["let label = corpus::take_label();", "imports_from(reads.id)?;",
                      "self.ordered(ctx, nodes, reads, label)"];
-        // a made plan's region check right before its home is written
-        let homed = "\n            within(p.need(), self.opts.slack(), own.1, format_args!(\"plan '{}'\", \
-                     plan.label))?;\n\
-                     \x20       }\n        plan.home = ";
-        let taped = ["plan.buf.as_ref().map_or((0, 0), |b| (b.base(), b.size()))",
-                     "let base = producer.map_or(own.0, |_| 0);", "if producer.is_none() {", homed,
-                     "plan.home = producer.is_none().then_some(base);", "p.resolve(base, producer)?;",
+        // a made plan's region check before it is linked at the region's base, a reader at 0
+        let taped = ["Home::Own(region) => {",
+                     "within(p.need(), self.opts.slack(), region.size(), format_args!(\"plan '{}'\", plan.label))?;",
+                     "region.base()", "Home::Of { .. } => 0,", "p.resolve(base, producer)?;",
                      "if corpus::on() { corpus::plan(&plan.label, p.tape()); }"];
-        // the relink after the stamp's clear and before anything reads a place, the stamp the base it ran at; the
-        // relink compared under a shared borrow that ends before its one mutable borrow, the poison's ranges and the
-        // corpus record renewed after it, then counted
-        let relinked = "plan.relink(self, last.and_then(|(_, base)| base))?;";
-        let stamped = "self.last_plan.set(Some((plan.id, plan.planned.borrow().base())));";
+        // the relink after the run's begin and before anything reads a place, the note the base it ran at; the relink
+        // compared under a shared borrow that ends before its one mutable borrow, the poison's ranges and the corpus
+        // record renewed after it, then counted
+        let begun = "let run = region.begin();";
+        let relinked = "plan.relink(self, at)?;";
+        let stamped = "run.done(plan.id, at.1.unwrap_or(at.0));";
         // a plan's home one step along, the planted fault a due reader relink left undone, the bound held before the
         // borrow, its text formatted on an Err alone, the place it leaves poisoned before resolve, under shift mode
         // alone, so that the fill's Err links nothing again, then the poison's ranges moved with it in place
@@ -2564,10 +2617,8 @@ mod tests {
                        SHIFTS[1].fetch_add(1, Ordering::Relaxed);\n            return Ok(());\n        }";
         let vacated = "if let Some(left) = left.filter(|_| be.opts.shift != Shift::Off) {\n            \
                        unsafe { be.vacate(left, base, p.need()) }?;\n        }";
-        let relink = ["let (reader, step) = (self.reads.is_some(), be.shift.get());",
-                      "let planned = self.planned.borrow();", "RELINKS[reader as usize][1].fetch_add(",
-                      "self.home.map(|b| (b + step, None))",
-                      "if want.is_some() && want == planned.at() { return Ok(()); }", "\n        };\n", faulted,
+        let relink = ["let ((base, producer), step) = (at, be.shift.get());", "RELINKS[reader as usize][1].fetch_add(",
+                      "if self.planned.borrow().at() == Some(at) { return Ok(()); }", faulted,
                       "if !reader { shifted(step, be.opts.slack(), format_args!(\"run_into '{}': relink\", \
                        self.label))?; }",
                       "self.planned.try_borrow_mut()",
@@ -2632,7 +2683,7 @@ mod tests {
         let memset = "(hip.memset_async)(at as *mut c_void, 0xFF, gap, self.stream)";
         let vacate = ["let gap = old.abs_diff(new).min(n);", "let at = if new > old { old } else { old + n - gap };",
                       "if gap == 0 { return Ok(()); }", seam, "(at as *mut u8).write_bytes(0xFF, gap);", "hip::get()?",
-                      memset];
+                      memset, "filled.and(self.synced("];
         // finish's hard Errs prefixed with the finalizer and the label; the layout's record, then census's line, its
         // count the walk's
         let unit = "let unit = || format!(\"layout: {} '{label}'\", FIN[fin as usize]);";
@@ -2653,11 +2704,13 @@ mod tests {
                      "if matches!(fin, Fin::PlanWith) && self.opts.alloc_log {",
                      "p.need() >> 20, p.order().len());", "r.release_finish();", "planned: RefCell::new(p)",
                      "self.taped(plan, None).map(Ok)"];
-        let ordered = ["Planned::default();", "let fit = r.finish_ordered(nodes, reads.id, &mut p);",
+        let ordered = ["let Home::Own(region) = &reads.home else {", "region.made_by(self.id, ",
+                       "Planned::default();", "let fit = r.finish_ordered(nodes, reads.id, &mut p);",
                        "nodes placed\", nodes.len()", "census(self.opts.census, nodes.len());", "fit?;",
                        "r.release_finish();",
                        "reads.base().ok_or(\"plan_nodes: its producer is placed nowhere\")?;",
-                       "planned: RefCell::new(p)", "self.taped(plan, Some(base))?;", "reads.readers.set("];
+                       "_counted: Rc::clone(reads.readers.get_or_init(Rc::default)) };", "planned: RefCell::new(p)",
+                       "self.taped(plan, Some(base))"];
         // the ranges a plan's poison fills, by its Planned alone, an Err for one not linked
         let ranged = ["p.base().ok_or(\"poison: the plan is not linked\")?;", "(base + o, r.d(t).nbytes())",
                       "Ok(ours)"];
@@ -2665,24 +2718,23 @@ mod tests {
         // place's preconditions, a reader's producer and a producer's readers first, then the plan's own facts, then
         // the region check, before anything moves; then the producers' homes and their Planneds' link at the new base,
         // then their readers' there; the move record the producers'
-        let moves = ["if !plans.iter().any(|p| p.id == r && p.reads.is_none()) {", "an ordered plan, moves only with",
-                     "plans.iter().filter(|p| p.reads == Some(plan.id)).count(), plan.readers.get());",
+        let moves = ["if !plans.iter().any(|p| p.id == r && p.reads().is_none()) {", "an ordered plan, moves only with",
+                     "plans.iter().filter(|p| p.reads() == Some(plan.id)).count(), plan.readers());",
                      "moves with {k} of the {n} ordered plans that read it", "let need = plan.planned.borrow().need();",
                      "if need == 0 || plan.ctx.outs().is_empty() {",
                      "within(need, opts.slack(), buf.size(), format_args!(\"place '{}'\", plan.label))?;",
-                     "for plan in plans.iter_mut().filter(|p| p.reads.is_none()) {", "plan.buf = None;",
-                     "plan.home = Some(base);", "plan.planned.get_mut().resolve(base, None)?;",
-                     "*plan.owned.get_mut() = None;", "*plan.dumped.get_mut() = false;",
-                     "for plan in plans.iter_mut().filter(|p| p.reads.is_some()) {",
-                     "plan.planned.get_mut().resolve(0, Some(base))?;", "if corpus::on() {",
+                     "buf.overwritten();", "for plan in plans.iter_mut() {",
+                     "*region = Rc::clone(buf);", "*at = Rc::downgrade(buf);",
+                     "linked = linked.and(plan.planned.get_mut().resolve(at.0, at.1));",
+                     "*plan.owned.get_mut() = None;", "*plan.dumped.get_mut() = false;", "linked?;",
+                     "if corpus::on() {",
                      "producers().map(|p| (p.label.as_str(), p.bytes))", "if opts.alloc_log {"];
-        // reserve's region, named the scratch to a dump's registry (a corpus's region), then the scratch's, a whole
-        // line; a plan's own region and a one-off's of the need, ALIGN's at least, and the slack
-        let registered = "\n        s.buf = Some(buf);\n";
+        // reserve's region, named the scratch to a dump's registry (a corpus's region); a plan's own region and a
+        // one-off's of the need, ALIGN's at least, and the slack
         for (sig, end, texts) in [("pub fn compute_full_with(", m, &full[..]),
                                   ("pub fn reserve(", m, &["self.ours(", "Fin::Reserve",
                                                            "self.region(need.max(1) + self.opts.slack(), \"scratch\",",
-                                                           registered, "s.slack = self.opts.slack();"]),
+                                                           "slack: self.opts.slack() })"]),
                                   ("pub fn measure(", m, &measure),
                                   ("fn alloc(&self", m, &["let size = need.max(ALIGN) + self.opts.slack();",
                                                           "format_args!(\"plan: no buffer of {} MiB\", size >> 20)"]),
@@ -2706,16 +2758,20 @@ mod tests {
                                   ("fn toggle(&self", m, &toggle),
                                   ("unsafe fn vacate(", m, &vacate),
                                   ("unsafe fn place(", "\n}\n", &moves),
-                                  ("unsafe fn moved(", m, &["if self.effects.is_some() {",
+                                  ("unsafe fn moved(", m, &["buf.made_by(self.id, ", "p.region(self, \"place\")?;",
+                                                            "if self.effects.is_some() {",
                                                             "place(plans, buf, self.opts)"]),
-                                  ("unsafe fn poison_plan(", m, &["if plan.reads.is_some() { return Ok(()); }", poisons,
+                                  ("unsafe fn poison_plan(", m, &["if plan.reads().is_some() { return Ok(()); }",
+                                                                  poisons,
                                                                   "poison(owned.as_ref().unwrap())"]),
                                   ("fn ranges(", "\n}\n", &ranged),
                                   ("pub fn run(&self", m, &["(0..plan.ctx.outs().len())", "self.run_into("]),
                                   ("fn dump_run(", "\n}\n",
                                    &["corpus::tape(&plan.label, plan.planned.borrow().tape());",
                                      "capture::unit(&plan.label)"]),
-                                  ("pub fn read(&self", m, &["plan.ctx.place(&plan.planned.borrow(), t)?",
+                                  ("pub fn read(&self", m, &["let region = plan.region(self, \"read\")?;",
+                                                             "if region.ran().map(|(id, _)| id) != Some(plan.id) {",
+                                                             "plan.ctx.place(&plan.planned.borrow(), t)?",
                                                              "Io::Read.holds(", "self.d2h(at, v.as_mut_ptr().cast(),",
                                                              "read.and(self.synced("]),
                                   ("unsafe fn feeds(", m, &["if inputs.is_empty() { return Ok(()); }",
@@ -2731,7 +2787,8 @@ mod tests {
                                   ("unsafe fn d2h(", m, &[seam, "hip::get()?", d2h, "\"hipMemcpyAsync (a read)\""]),
                                   ("unsafe fn synced(", m, &[seam, "hip::get()?",
                                                              "(hip.stream_synchronize)(self.stream)"]),
-                                  ("unsafe fn poison(", "\n}\n", &["(hip.memset)", "(hip.device_synchronize)()"]),
+                                  ("unsafe fn poison(", "\n}\n", &["(hip.memset)",
+                                                             "filled.and(hip.check((hip.device_synchronize)()"]),
                                   ("unsafe fn run_tape(", m, &[audited, "let tape = p.tape();", seam,
                                                               "a launch with no stream", "hip::get()?",
                                                               "let ran = tape.run(self.stream);",
@@ -2744,9 +2801,10 @@ mod tests {
                                   ("pub fn run_into(", m, &["let n = plan.ctx.outs().len();",
                                                             "if outs.len() != n ||",
                                                             "(0..n).map(|i| plan.out_len(i))",
-                                                            "if plan.reads.is_none() { self.toggle(); }",
-                                                            "let last = self.last_plan.get();",
-                                                            "if last.map(|(id, _)| id) != Some(r) {", relinked,
+                                                            "let region = plan.region(self, \"run_into\")?;",
+                                                            "Some((id, base)) if id == producer => (0, Some(base)),",
+                                                            "None => (region.base() + self.toggle(), None),", begun,
+                                                            relinked,
                                                             "if self.opts.poison { self.poison_plan(plan)?; }",
                                                             "self.feeds(&plan.planned.borrow(), feeds)?;",
                                                             "self.run_tape(&plan.ctx, &plan.planned.borrow(), \
@@ -2789,7 +2847,8 @@ mod tests {
         assert!(matches!(read("opts.census")[..], [a, b] if within(a, "fn ours(", m)
                          && within(b, "unsafe fn ordered(", m)), "census' two reads");
         let sized = ".size().saturating_sub(self.slack)";
-        assert_eq!((code.matches(sized).count(), code.matches("self.buf").count()), (2, 2), "bytes()");
+        assert_eq!((code.matches(sized).count(), code.matches("self.buf.").count()), (2, 2), "bytes()");
+        assert_eq!(code.matches("Region::release(self.buf)").count(), 2, "release()");
         // a chunk's read's Err the outer one, nothing after it
         let tail = "self.copy_out(p, Io::Read, dst).map(Ok)\n        }";
         assert!(body("pub fn compute_in_into(", m).ends_with(tail), "the chunk's tail");
@@ -2815,8 +2874,8 @@ mod tests {
         let mut p = Planned::default();
         let (fit, buf) = unsafe { in_cpu(&r, &mut p) };
         assert_eq!(fit, Ok(Fit::Fits), "the producer's plan");
-        let mut plan = bare(r, None);
-        (plan.buf, plan.bytes, plan.planned) = (Some(buf), p.need(), p.into());
+        let mut plan = plan_at(r, Home::Own(buf));
+        (plan.bytes, plan.planned) = (p.need(), p.into());
         (plan, planes)
     }
 
@@ -2838,20 +2897,27 @@ mod tests {
             r.sink(g);
             let (fit, buf) = in_cpu(&r, &mut p);
             assert_eq!(fit, Ok(Fit::Fits), "the plan");
-            let mut plan = bare(r, None);
-            (plan.buf, plan.bytes, plan.planned) = (Some(buf), p.need(), p.into());
+            let mut plan = plan_at(r, Home::Own(buf));
+            (plan.bytes, plan.planned) = (p.need(), p.into());
             let cut = "export: h: not live to its plan's last step, after which its reader runs";
-            assert_eq!((plan.export(h).err().as_deref(), plan.readers.get()), (Some(cut), 0), "h, read by g");
-            assert!(plan.export(g).is_ok() && plan.export(y).is_ok() && plan.readers.get() == 0,
+            assert_eq!((plan.export(h).err().as_deref(), plan.readers()), (Some(cut), 0), "h, read by g");
+            assert!(plan.export(g).is_ok() && plan.export(y).is_ok() && plan.readers() == 0,
                     "g, sunk, and y, an output");
         }
     }
 
-    /// A host region of `size` bytes, Region's host arm, in no table
-    unsafe fn cpu(size: usize) -> Region { Region::host(size, "test", false).expect("a host region") }
+    /// A host region of `size` bytes that `be` made, Region's host arm, in no table
+    fn cpu_of(be: BackendId, size: usize) -> Rc<Region> {
+        Rc::new(Region::host(size, "test", false, be).expect("a host region"))
+    }
 
-    /// `p`'s own region, a made plan's
-    fn region_of(p: &Plan) -> &Region { p.buf.as_ref().expect("its own region") }
+    /// ... that `no_device` made
+    fn cpu(size: usize) -> Rc<Region> { cpu_of(BackendId::HAND, size) }
+
+    /// The region `p`'s own bytes are in
+    fn region_of(p: &Plan) -> &Rc<Region> {
+        match &p.home { Home::Own(r) => r, Home::Of { .. } => panic!("a plan of no bytes") }
+    }
 
     /// An ordered plan's Rec over `producer`'s `planes`, as a rollback's: its export, through `import`, imported after
     /// the producer's first output's, as a rollback imports its conv_in beside them;
@@ -2871,7 +2937,7 @@ mod tests {
     /// `r`'s plan finished into `p` and placed as a finalizer places its own before it feeds: its tape resolved at the
     /// base of a host region of its need. finish's outcome, which a one-off places past (an input no launch reads),
     /// and the region
-    unsafe fn in_cpu(r: &Rec, p: &mut Planned) -> (Result<Fit, String>, Region) {
+    unsafe fn in_cpu(r: &Rec, p: &mut Planned) -> (Result<Fit, String>, Rc<Region>) {
         let (fit, buf) = (r.finish(None, p), cpu(p.need()));
         p.resolve(buf.base(), None).expect("resolved");
         (fit, buf)
@@ -2927,13 +2993,13 @@ mod tests {
     /// `v`'s f32s or i32s set at `at`, a slot in host memory, as a run's launch would leave them
     unsafe fn lay<E: Copy>(at: usize, v: &[E]) { (at as *mut E).copy_from_nonoverlapping(v.as_ptr(), v.len()) }
 
-    /// `plan` as the last that ran on `be`, for a test that lays its bytes by hand
-    fn ran_last(be: &Backend, plan: &Plan) { be.last_plan.set(Some((plan.id, plan.planned.borrow().base()))) }
+    /// `plan` as the last that ran in its region, where it is linked, for a test that lays its bytes by hand
+    fn ran_last(plan: &Plan) { noted(plan, plan.base().expect("linked")) }
 
-    /// Backend::read after a plan ran gives that run's bytes or an Err, not those of a plan that ran since: a plan in
-    /// the region made for it is read whatever ran since; in an arena it must be the last that ran, not one moved there
-    /// and not run yet, by this Backend or by another, nor one with another plan or a one-off after it; and so must a
-    /// plan that reads another's tensors
+    /// Backend::read after a plan ran gives that run's bytes or an Err, not those of a plan that ran since: each in its
+    /// own region, whatever ran in the other's; in an arena the last that ran there, not one moved in and not run yet,
+    /// nor one with another plan after it; and so for a plan that reads another's tensors. A one-off changes nothing,
+    /// and another Backend moves no plan of this one
     #[test]
     fn a_read_is_never_another_plans() {
         let be = Backend::new(false, ExecOpts::default()).expect("a CPU backend");
@@ -2968,13 +3034,13 @@ mod tests {
         assert_eq!(read(&c), stale(), "its producer's bytes gone");
         let (one, x) = recorded();
         be.compute_full_with(&one, &[(x, bytes(&[7.0; 64]))]).expect("a one-off");
-        assert_eq!(read(&b), stale(), "a one-off since");
+        assert_eq!(read(&b), Ok(6.0), "a one-off since, elsewhere");
         let (mut d, other) = (plan(), Backend::new(false, ExecOpts::default()).expect("another Backend"));
         let _first = be.share(&mut [&mut d.0], "d").expect("d's arena");
         run(&d, 8.0);
         assert_eq!(read(&d), Ok(8.0), "d ran");
-        let _second = other.share(&mut [&mut d.0], "d again").expect("d's next arena");
-        assert_eq!(read(&d), stale(), "moved by another Backend");
+        assert!(other.share(&mut [&mut d.0], "d again").is_err(), "not moved by another Backend");
+        assert_eq!(read(&d), Ok(8.0), "nor changed");
     }
 
     /// The copies at their slots, through the seam, in two regions: held_dag's plan placed in one, then moved by
@@ -2993,8 +3059,8 @@ mod tests {
             let (r, [x, y, out]) = held_dag(weight());
             let mut p = Planned::default();
             let (fit, a) = in_cpu(&r, &mut p);
-            let mut plan = bare(r, None);
-            (plan.buf, plan.bytes, plan.planned) = (Some(a), p.need(), p.into());
+            let mut plan = plan_at(r, Home::Own(a));
+            (plan.bytes, plan.planned) = (p.need(), p.into());
             let (xs, ys, outs): (Vec<f32>, _, _) = ((0..128).map(|i| i as f32).collect(), [2.0f32; 64], [3.0f32; 64]);
             let (fives, b, mut o) = ([5.0f32; 64], cpu(plan.bytes), [0.0f32; 64]);
             for moved in [false, true] {
@@ -3003,7 +3069,7 @@ mod tests {
                 }
                 let p = plan.planned.borrow();
                 be.feeds(&p, &[(x, bytes(&xs)), (y, bytes(&ys))]).expect("fed at their slots");
-                ran_last(&be, &plan);
+                ran_last(&plan);
                 assert_eq!(be.read(&plan, x), Ok(xs.clone()), "x by Backend::read, before the output may reuse it");
                 lay(p.slot(Io::Read, out, 256).expect("the output's slot"), &outs);
                 be.copy_out(&p, Io::Read, &mut [&mut o]).expect("read at its slot");
@@ -3060,9 +3126,9 @@ mod tests {
             let mut p = Planned::default();
             r.finish_ordered(&nodes, producer.id, &mut p).expect("its ordered plan");
             p.resolve(0, Some(region_of(&producer).base())).expect("linked");
-            let mut plan = bare(r, Some(producer.id));
+            let mut plan = plan_at(r, reading(&producer));
             plan.planned = p.into();
-            ran_last(&be, &plan);
+            region_of(&producer).begin().done(plan.id, region_of(&producer).base());
             let want = (Ok(at.clone()), Ok(at[16..32].to_vec()));
             assert_eq!((be.read(&plan, import), be.read(&plan, nodes[0])), want, "the import, its row");
         }
@@ -3096,9 +3162,9 @@ mod tests {
             be.feeds(&p, &[(x, bytes(&xs)), (y, bytes(&o))]).expect("fed at their slots");
             be.copy_out(&p, Io::Read, &mut [&mut o]).expect("read at its slot");
             lay(q.slot(Io::ReadI32, ids, 32).expect("the ids' slot"), &[1; 8]);
-            let mut plan = bare(r, None);
+            let mut plan = bare(r);
             plan.planned = p.into();
-            ran_last(&be, &plan);
+            ran_last(&plan);
             assert_eq!(be.read(&plan, x), Ok(xs.to_vec()), "Backend::read, at x's slot");
             assert_eq!(be.copies::<i32>(&routed, &q, Io::ReadI32), Ok(vec![vec![1; 8]]), "the ids, at their slot");
             drop(bufs);
@@ -3110,8 +3176,8 @@ mod tests {
     /// outputs of a graph with no launch, which the seam runs, x's bytes joined (a row in the other's slice shows), run
     /// by run_into, read by Backend::read, run by compute_full_with and, in a reserved scratch, by compute_in_into, by
     /// their copies through the seam, then again other bytes. A chunk's poison ranges where it ran, by hand (`ranges`;
-    /// a one-off's buffer is freed as it returns). After each run_into the stamp its plan's id and the base it ran at,
-    /// and RELINKS each run's plan compared and none relinked
+    /// a one-off's buffer is freed as it returns). After each run_into its region notes its plan's id and the base it
+    /// ran at, and RELINKS each run's plan compared and none relinked
     #[test]
     fn the_finalizers_copy_on_a_cpu_backend() {
         let tests = module_path!().split_once("::").map_or("", |(_, path)| path);
@@ -3145,18 +3211,15 @@ mod tests {
             let ((r, x), [mut a, mut b], [mut c, mut d]) = (rec(), [[0.0f32; 64]; 2], [[0.0f32; 64]; 2]);
             let plan = be.plan_with(r)?;
             be.run_into(&plan, &[(x, bytes(xs))], &mut [&mut a, &mut b])?;
-            // the stamp its id and the base it ran at
-            let ran = plan.planned.borrow().base();
-            assert_eq!((be.last_plan.get(), ran.is_some()), (Some((plan.id, ran)), true));
+            assert_eq!(region_of(&plan).ran(), Some((plan.id, region_of(&plan).base())));
             let read: Vec<_> = plan.ctx.outs().iter().map(|&t| be.read(&plan, t)).collect::<Result<_, _>>()?;
             let ((r, x), mut got) = (rec(), vec![[a, b].concat(), read.concat()]);
             got.push(be.compute_full_with(&r, &[(x, bytes(xs))])?.0.concat());
-            let ((r, _), mut s) = (rec(), be.scratch());
-            be.reserve(&mut s, &r)?;
+            let s = be.reserve(&rec().0)?;
             let (r, x) = rec();
             be.compute_in_into(&s, &r, &[(x, bytes(xs))], &mut [&mut c, &mut d])?.map_err(|e| e.to_string())?;
             // the chunk's poison ranges where it ran: x, its one root, at the scratch's base
-            let at = s.buf.as_ref().expect("reserved").base();
+            let at = s.buf.base();
             assert_eq!(ranges(&r, &be.held.borrow()), Ok(vec![(at, 512)]));
             got.push([c, d].concat());
             Ok(got)
@@ -3183,91 +3246,444 @@ mod tests {
         let conv_in = r.leaf(Ty::F32, &[4, 5, 2]).expect("conv_in");
         let keep = r.view_3d(conv_in, [3, 5, 1], 16, 80, 84).expect("the window");
         let import = match r.mem(row) { Mem::View { root, .. } => root, m => panic!("the row in {m:?}") };
-        let plan = bare(r, Some(producer.id));
+        let plan = plan_at(r, reading(&producer));
         assert_eq!(plan.root_of(row), (import, 64, plan.ctx.d(row)), "a view of an import");
         assert_eq!(plan.root_of(keep), (conv_in, 84, plan.ctx.d(keep)));
         assert_eq!(plan.ctx.d(keep).nb, [4, 16, 80, 80], "the window's strides");
         assert_eq!(plan.root_of(conv_in), (conv_in, 0, plan.ctx.d(conv_in)), "a root");
     }
 
-    /// The executor's stamp (`Backend::last_plan`) holds the PlanId of the plan that ran last, None after a one-off; a
-    /// plan that reads another's (a rollback, a restore) is refused unless its producer is that plan: after a one-off,
-    /// after another plan (another lane's, of the same shape), and where the stamp is 0, which no plan is;
-    /// and after a run that failed (at its feed, before the device), which cleared the stamp before it. Plans and
-    /// Planneds take their ids from the one counter. On a Backend with no device: each run is refused before it.
-    #[test]
-    fn a_reader_runs_only_after_its_producer() {
-        let be = no_device();
-        let plan = |reads| bare(Rec::new(), reads);
-        let (a, b) = (plan(None), plan(None));
-        let rb = plan(Some(a.id));
-        let refused = Err("a plan that reads another plan's tensors ran after a third graph: they may be overwritten"
-            .to_string());
-        for last in [None, Some((b.id, None)), Some((PlanId::default(), None))] {
-            be.last_plan.set(last);
-            assert_eq!(be.run_into(&rb, &[], &mut []), refused, "after {last:?}");
-        }
-        let ((fed, [x, _]), mut p) = (copies(4, 1), Planned::default());
-        let (_, buf) = unsafe { in_cpu(&fed, &mut p) };
-        let mut fed = bare(fed, None);
-        (fed.buf, fed.home, fed.planned) = (Some(buf), p.base(), p.into());
-        be.last_plan.set(Some((a.id, None)));
-        let failed = be.run_into(&fed, &[(x, &[0u8; 3][..])], &mut [&mut [0.0f32; 4]]);
-        assert_eq!((failed, be.last_plan.get()), (Err("input wants 16 B, got 3 B".into()), None), "a failed run");
-        assert_eq!(be.run_into(&rb, &[], &mut []), refused, "after a failed run");
-        let mut p = Planned::default();
-        Rec::new().finish(None, &mut p).expect("an empty plan");
-        assert!(a.id != PlanId::default() && a.id != b.id && p.id != a.id && p.id != b.id && p.id != rb.id);
+    /// A Rec of an input of `n` f32 and its output, all of it: no launch, so that it runs on the host
+    fn whole(n: i64) -> (Rec, Tn) {
+        let r = Rec::new();
+        let x = r.input(Ty::F32, &[n]).expect("x");
+        r.out(r.reshape(x, &[n]).expect("all of x"));
+        (r, x)
     }
 
-    /// The stamp's writes, read off the code as every_finalizer_holds reads its texts (the guard's test sets the stamp
-    /// by hand), seven in all:
-    /// - None in each move, share, join and place_in, a statement of its own right before it moves, after its last
-    ///   refusal (share's after its arena)
-    /// - None as the first statement of each one-off, compute_full_with and compute_in_into, before it plans, places,
-    ///   feeds or runs anything
-    /// - None in run_into right after its guard, its relink right after that, before its dumps
-    /// - run_into's plan's id, with the base it ran at, on the line after its run, before the reads back
+    /// A region notes the plan that ran last in it and the base its bytes lay at (`Region::ran`): after a run, and no
+    /// plan from a run's begin on, so after one that fails at its feed or at a launch; none after a chunk that ran, was
+    /// refused as too large or failed, and none after a move in, but as before after a refused one. A one-off, in a
+    /// region of its own, and a run elsewhere change nothing. A plan that reads another's (a rollback, a restore) runs
+    /// only where its producer is that plan, wherever it was before; Backend::read reads that plan alone. The note is
+    /// written in two places, a run's token and `overwritten`, and the token is used up on the line after the tape's
+    /// run
     #[test]
-    fn the_stamp_follows_every_run() {
-        let code = non_test(concat!(include_str!("backend.rs"), include_str!("plan.rs"))).expect("their code");
-        assert_eq!(code.matches("last_plan.set(").count(), 7, "the stamp's writes");
-        let (none, some) = ("self.last_plan.set(None);",
-                            "self.last_plan.set(Some((plan.id, plan.planned.borrow().base())));");
-        let relink = "plan.relink(self, last.and_then(|(_, base)| base))?;";
-        let (tape, poison) = ("self.run_tape(&plan.ctx, &plan.planned.borrow(), &plan.label)?;",
-                              "if self.opts.poison {");
-        let (laps, guard) = ("self.exec(ctx, &label, Some(&mut laps))?;", "they may be overwritten\".into());");
-        // a one-off's body, from its signature's brace: the write, the block, its plan, the poison, the feed, the run
-        let brace = "String> {";
-        let first = |run| [brace, none, "unsafe {", "self.ours(", poison, "feeds(", run];
-        // a move's write, a statement of its own between its last refusal (or its arena) and the move (`moved`, place
-        // under the regions' rule)
-        let (arena, moves) = ("let arena = Arena { buf, slack: self.opts.slack() };", "self.moved(plans,");
-        let short = |refused| [(refused, none, "}"), (none, moves, "unsafe {")];
-        // each body's texts in order, and what lies between each write and the text before it, comments left out
-        for (sig, texts, writes) in [("pub fn compute_full_with(", &first("self.exec(ctx, &label, None)?;")[..],
-                                      &[(brace, none, "")][..]),
-                                     ("pub fn compute_in_into(", &first(laps), &[(brace, none, "")]),
-                                     ("pub fn run_into(", &[guard, none, relink, "dump_run(", "feeds(", tape, some,
-                                                            "copy_out("],
-                                      &[(guard, none, "}\n}"), (none, relink, ""), (tape, some, "")]),
-                                     ("pub fn share(", &[arena, none, moves],
-                                      &[(arena, none, ""), (none, moves, "unsafe {")]),
-                                     ("pub fn join(", &[none, moves], &short("arena.bytes() >> 20));")),
-                                     ("pub fn place_in(", &[none, moves],
-                                      &[("s.bytes() >> 20));", none, "};"), (none, moves, "unsafe {")])] {
-            let from = code.find(sig).unwrap_or_else(|| panic!("{sig}"));
-            let body = &code[from..from + code[from..].find("\n    }\n").unwrap_or_else(|| panic!("{sig}'s end"))];
-            let at: Vec<usize> = texts.iter().map(|t| body.find(t).unwrap_or_else(|| panic!("{sig} {t}"))).collect();
-            assert!(at.is_sorted(), "{sig}: {texts:?} in this order");
-            for (before, write, between) in writes {
-                let b = body.find(before).expect("the text before") + before.len();
-                let lines = body[b..b + body[b..].find(write).expect("the write")].lines().map(str::trim);
-                let rest: Vec<&str> = lines.filter(|l| !l.is_empty() && !l.starts_with("//")).collect();
-                assert_eq!(rest.join("\n"), *between, "{sig}: {write}'s line");
-            }
+    fn a_region_notes_its_last_plan() {
+        let be = Backend::new(false, ExecOpts::default()).expect("a CPU backend");
+        let made = || {
+            let (r, x) = whole(64);
+            (be.plan_with(r).expect("a plan"), x)
+        };
+        let reader = |p: &Plan| be.plan_nodes(Rec::new(), &[], p).expect("a reader");
+        let run = |p: &Plan, x, v: f32| be.run_into(p, &[(x, bytes(&[v; 64]))], &mut [&mut [0.0; 64]]);
+        let third = Err("a plan that reads another plan's tensors ran after a third graph: they may be overwritten"
+            .to_string());
+        let old = |what: Result<Vec<f32>, String>| what.is_err_and(|e| e.contains("not the last plan that ran"));
+        let ((mut a, x), (mut b, y)) = (made(), made());
+        let mut ra = reader(&a);
+        assert!(old(be.read(&a, x)) && be.run_into(&ra, &[], &mut []) == third, "a plan that never ran");
+        let at = |p: &Plan| region_of(p).base();
+        assert_eq!((run(&a, x, 1.0), region_of(&a).ran()), (Ok(()), Some((a.id, at(&a)))), "after its run");
+        // elsewhere: another plan's region, a one-off
+        assert_eq!(run(&b, y, 2.0), Ok(()));
+        let (r, z) = whole(64);
+        assert_eq!(be.compute_full_with(&r, &[(z, bytes(&[3.0; 64]))]).map(|_| ()), Ok(()));
+        assert_eq!(be.read(&a, x), Ok(vec![1.0; 64]), "after a run and a one-off elsewhere");
+        assert_eq!(be.run_into(&ra, &[], &mut []), Ok(()));
+        assert_eq!(region_of(&a).ran(), Some((ra.id, at(&a))), "its reader, at its producer's base");
+        assert!(old(be.read(&a, x)) && be.run_into(&ra, &[], &mut []) == third, "after its reader");
+        // failed at the feed, then at a launch
+        for (p, x, launch) in [(&a, x, false), (&a, x, true)] {
+            assert_eq!(run(p, x, 1.0), Ok(()));
+            let failed = if launch {
+                let (r, [w, _]) = copies(16, 1);
+                let l = plan_at(r, Home::Own(Rc::clone(region_of(p))));
+                l.ctx.finish(None, &mut l.planned.borrow_mut()).expect("a plan");
+                be.run_into(&l, &[(w, &[0; 64])], &mut [&mut [0.0; 16]])
+            } else {
+                be.run_into(p, &[(x, &[0; 3])], &mut [&mut [0.0; 64]])
+            };
+            assert_eq!(failed, Err(if launch { LOOPED } else { "input wants 256 B, got 3 B" }.into()));
+            assert_eq!(region_of(p).ran(), None, "no plan after a failed run, at a launch: {launch}");
+            assert!(old(be.read(p, x)) && be.run_into(&ra, &[], &mut []) == third);
         }
+        // moves: refused, nothing changed; done, no plan until one runs there
+        assert_eq!(run(&a, x, 1.0), Ok(()));
+        assert!(be.share(&mut [&mut a], "without its reader").is_err());
+        assert_eq!(be.read(&a, x), Ok(vec![1.0; 64]), "after a refused move");
+        let arena = be.share(&mut [&mut a, &mut ra], "arena").expect("moved");
+        assert!(old(be.read(&a, x)) && be.run_into(&ra, &[], &mut []) == third, "after the move");
+        assert_eq!((run(&a, x, 1.0), be.read(&a, x)), (Ok(()), Ok(vec![1.0; 64])));
+        be.join(&arena, &mut [&mut b]).expect("joined");
+        assert_eq!(arena.buf.ran(), None, "after another plan moved in");
+        assert_eq!((run(&a, x, 1.0), run(&b, y, 2.0)), (Ok(()), Ok(())));
+        assert!(old(be.read(&a, x)) && be.run_into(&ra, &[], &mut []) == third, "after another plan there");
+        assert_eq!(be.read(&b, y), Ok(vec![2.0; 64]));
+        // chunks in the scratch its plans live in
+        let s = be.reserve(&whole(64).0).expect("a scratch");
+        for (n, bytes_fed, want) in [(64, 256, Ok(Ok(()))), (64, 3, Err("input wants 256 B, got 3 B".to_string())),
+                                     (4096, 4 << 12, Ok(Err(Short { need: 4 << 12, have: s.bytes() })))] {
+            be.place_in(&s, &mut [&mut b]).expect("placed");
+            assert_eq!(run(&b, y, 2.0), Ok(()));
+            let (r, z) = whole(n);
+            let (fed, mut o) = (vec![0u8; bytes_fed], vec![0.0; n as usize]);
+            assert_eq!(be.compute_in_into(&s, &r, &[(z, &fed)], &mut [&mut o]), want);
+            assert_eq!((s.buf.ran(), old(be.read(&b, y))), (None, true), "after a chunk: {want:?}");
+        }
+        let [mem, code] = [include_str!("mem.rs"), include_str!("plan.rs")].map(|t| non_test(t).expect("the code"));
+        assert_eq!((mem.matches("ran.set(").count(), mem.matches("Running(self)").count()), (2, 1), "its writes");
+        let done = "self.run_tape(&plan.ctx, &plan.planned.borrow(), &plan.label)?;\n            run.done(";
+        assert_eq!((code.matches("run.done(").count(), code.matches(done).count()), (1, 1), "after the tape's run");
+    }
+
+    /// Memory lives as long as someone may reach it, whatever goes first. An arena and a scratch dropped before a plan
+    /// in it: the plan runs and is read. A producer dropped before its reader: the reader is refused, by a run and by a
+    /// read, unless an arena keeps the bytes, where it still runs. A reader dropped: its producer moves alone again.
+    /// `release` frees an arena or a scratch no plan is in, readers or not, and is else an Err that names it, counts
+    /// the plans and gives it back; given up after that, its memory goes with the last plan
+    #[test]
+    fn memory_outlives_its_last_holder() {
+        let be = Backend::new(false, ExecOpts::default()).expect("a CPU backend");
+        let made = || {
+            let (r, x) = whole(64);
+            (be.plan_with(r).expect("a plan"), x)
+        };
+        let reader = |p: &Plan| be.plan_nodes(Rec::new(), &[], p).expect("a reader");
+        let runs = |p: &Plan, x, v: f32| {
+            be.run_into(p, &[(x, bytes(&[v; 64]))], &mut [&mut [0.0; 64]])?;
+            be.read(p, x)
+        };
+        let live = |region: &Weak<Region>| region.strong_count() > 0;
+        let ((mut a, x), (mut b, y), (mut c, z)) = (made(), made(), made());
+        let own = Rc::downgrade(region_of(&a));
+        let arena = be.share(&mut [&mut a, &mut b], "an arena").expect("shared");
+        let at = Rc::downgrade(&arena.buf);
+        assert!(!live(&own) && live(&at), "a's own region freed by its move");
+        drop(arena);
+        assert_eq!((runs(&a, x, 1.0), runs(&b, y, 2.0)), (Ok(vec![1.0; 64]), Ok(vec![2.0; 64])), "the arena dropped");
+        drop(b);
+        assert_eq!((runs(&a, x, 3.0), live(&at)), (Ok(vec![3.0; 64]), true), "and one plan");
+        drop(a);
+        assert!(!live(&at), "freed with its last plan");
+        let s = be.reserve(&whole(64).0).expect("a scratch");
+        let at = Rc::downgrade(&s.buf);
+        be.place_in(&s, &mut [&mut c]).expect("placed");
+        assert_eq!(runs(&c, z, 4.0), Ok(vec![4.0; 64]));
+        drop(s);
+        assert_eq!((be.read(&c, z), live(&at)), (Ok(vec![4.0; 64]), true), "the scratch dropped");
+        // readers
+        let gone = |r: &Plan| {
+            let e = " '': the plan it reads is gone, and its memory";
+            assert_eq!(be.run_into(r, &[], &mut []), Err(format!("run_into{e}")));
+            assert_eq!(be.read(r, Tn::default()), Err(format!("read{e}")));
+        };
+        let rc = reader(&c);
+        assert_eq!((c.readers(), be.run_into(&rc, &[], &mut [])), (1, Ok(())));
+        drop(c);
+        gone(&rc);
+        let (mut a, x) = made();
+        let ra = reader(&a);
+        assert!(be.share(&mut [&mut a], "without its reader").is_err());
+        drop(ra);
+        let arena = be.share(&mut [&mut a], "alone").expect("its reader gone, it moves alone");
+        let ra = reader(&a);
+        runs(&a, x, 1.0).expect("a run");
+        drop(a);
+        assert_eq!(be.run_into(&ra, &[], &mut []), Ok(()), "its producer gone, the bytes there and the last run's");
+        // release: with a reader alone, with a plan, tried again, and given up
+        let at = Rc::downgrade(&arena.buf);
+        assert!(arena.release().is_ok() && !live(&at), "a reader holds nothing");
+        gone(&ra);
+        let ((mut a, _), (mut b, y)) = (made(), made());
+        let arena = be.share(&mut [&mut a, &mut b], "held").expect("shared");
+        let (at, base, n) = (Rc::downgrade(&arena.buf), arena.buf.base(), arena.bytes());
+        let Err(Unreleased::Held { owner, why }) = arena.release() else { panic!("released under two plans") };
+        assert_eq!(why, "release 'held': its 0 KiB are held by others too, 2 of them");
+        assert_eq!((owner.buf.base(), owner.bytes(), live(&at)), (base, n, true), "the same arena");
+        drop(a);
+        let e = owner.release().expect_err("one plan left");
+        assert_eq!(e.to_string(), "release 'held': its 0 KiB are held by others too, 1 of them");
+        drop(e);
+        assert_eq!((runs(&b, y, 5.0), live(&at)), (Ok(vec![5.0; 64]), true), "given up, its plan runs");
+        drop(b);
+        assert!(!live(&at), "freed with the last plan");
+        let (s, (mut d, _)) = (be.reserve(&whole(64).0).expect("a scratch"), made());
+        let at = Rc::downgrade(&s.buf);
+        be.place_in(&s, &mut [&mut d]).expect("placed");
+        let Err(Unreleased::Held { owner, .. }) = s.release() else { panic!("released under a plan") };
+        drop(d);
+        assert!(owner.release().is_ok() && !live(&at), "a scratch, once its plan is gone");
+    }
+
+    /// Thousands of calls in a random order, shift mode off and on, on host memory: plans made, run, read, moved, read
+    /// by a rollback and dropped, runs that fail, chunks, one-offs, arenas and scratches given up or released, and
+    /// another Backend's tries. A model holds for each region who ran last in it and with which value, and says of each
+    /// call whether it is an Err; what a call reads is the model's value. So none of these calls, whose runs feed every
+    /// input, gives a plan the bytes of another. Seeded, so that a failure comes again
+    #[test]
+    fn random_calls_follow_the_model() {
+        /// A plan by the model: its input, how many f32 that holds, the plan it reads, its region
+        struct Is { plan: Plan, x: Tn, n: usize, reads: Option<usize>, at: usize }
+        /// Who holds a region beside its plans
+        enum Holds { Arena(Arena), Scratch(Scratch) }
+        impl Holds {
+            fn bytes(&self) -> usize { match self { Holds::Arena(a) => a.bytes(), Holds::Scratch(s) => s.bytes() } }
+        }
+        let mut seen = BTreeMap::new();
+        for seed in 1..=24u64 {
+            let shift = if seed % 2 == 0 { Shift::On { fault: false } } else { Shift::Off };
+            let new = |shift| Backend::new(false, ExecOpts { shift, ..ExecOpts::default() }).expect("a CPU backend");
+            let (be, other) = (new(shift), new(Shift::Off));
+            // the plans by number; the regions' holders by the region's number; each region's last plan and its value
+            let mut plans: BTreeMap<usize, Is> = BTreeMap::new();
+            let mut held: BTreeMap<usize, Holds> = BTreeMap::new();
+            let mut last: Vec<Option<(usize, f32)>> = Vec::new();
+            let (mut state, mut made) = (seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 0);
+            let mut roll = |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 33) as usize % n
+            };
+            for step in 0..600 {
+                let v = step as f32 + 1.0;
+                let size = [16, 64, 200][roll(3)];
+                let some = |k: usize, of: Vec<usize>| (!of.is_empty()).then(|| of[k % of.len()]);
+                let any = some(roll(1 << 20), plans.keys().copied().collect());
+                let owner = some(roll(1 << 20), held.keys().copied().collect());
+                let lives = |at: usize, plans: &BTreeMap<usize, Is>, held: &BTreeMap<usize, Holds>| {
+                    held.contains_key(&at) || plans.values().any(|p| p.at == at && p.reads.is_none())
+                };
+                let act = roll(20);
+                let (what, went) = match (act, any, owner) {
+                    (0..=2, ..) if plans.len() < 12 => {
+                        let (r, x) = whole(size as i64);
+                        let plan = be.plan_with(r).expect("a plan");
+                        plans.insert(made, Is { plan, x, n: size, reads: None, at: last.len() });
+                        (made, last) = (made + 1, [last, vec![None]].concat());
+                        ("made", true)
+                    }
+                    (3 | 4, Some(k), _) if plans.len() < 12 => {
+                        let p = &plans[&k];
+                        let r = Rec::new();
+                        let x = p.reads.is_none().then(|| r.import(&p.plan.export(p.x).expect("x's Import")));
+                        let got = be.plan_nodes(r, &[], &p.plan);
+                        assert_eq!(got.is_ok(), x.is_some(), "seed {seed}, step {step}: a reader of {k}");
+                        let (Ok(plan), Some(x)) = (got, x) else { continue };
+                        let is = Is { plan, x, n: p.n, reads: Some(k), at: p.at };
+                        plans.insert(made, is);
+                        made += 1;
+                        ("a reader made", true)
+                    }
+                    (5..=8, Some(k), _) => {
+                        let p = &plans[&k];
+                        let (fed, mut out) = (vec![v; p.n], vec![0.0; p.n]);
+                        let short = p.reads.is_none() && roll(6) == 0;
+                        let fed = if short { &fed[1..] } else { &fed[..] };
+                        let (got, fine) = match p.reads {
+                            None => (be.run_into(&p.plan, &[(p.x, bytes(fed))], &mut [&mut out]), !short),
+                            Some(of) => {
+                                let follows = lives(p.at, &plans, &held) && last[p.at].is_some_and(|(id, _)| id == of);
+                                (be.run_into(&p.plan, &[], &mut []), follows)
+                            }
+                        };
+                        assert_eq!(got.is_ok(), fine, "seed {seed}, step {step}: a run of {k}: {got:?}");
+                        match (p.reads, fine) {
+                            (None, true) => {
+                                assert_eq!(out, vec![v; p.n], "seed {seed}, step {step}: its output");
+                                last[p.at] = Some((k, v));
+                            }
+                            (None, false) => last[p.at] = None,
+                            // the bytes are its producer's still
+                            (Some(_), true) => last[p.at] = last[p.at].map(|(_, v)| (k, v)),
+                            (Some(_), false) => {}
+                        }
+                        (if p.reads.is_some() { "a reader run" } else { "run" }, fine)
+                    }
+                    (9..=11, Some(k), _) => {
+                        let p = &plans[&k];
+                        let ran = last[p.at].filter(|&(id, _)| id == k && lives(p.at, &plans, &held));
+                        let got = be.read(&p.plan, p.x);
+                        assert_eq!(got.as_ref().ok(), ran.map(|(_, v)| vec![v; p.n]).as_ref(),
+                                   "seed {seed}, step {step}: a read of {k}: {:?}", got.as_ref().err());
+                        (if p.reads.is_some() { "a reader read" } else { "read" }, got.is_ok())
+                    }
+                    (12 | 13, Some(k), _) => {
+                        // two plans or one, with their readers, or without one of them
+                        let two = [k, some(roll(1 << 20), plans.keys().copied().collect()).unwrap_or(k)];
+                        let mut set: Vec<usize> = plans.iter().filter(|(i, p)| {
+                            two.contains(i) || p.reads.is_some_and(|of| two.contains(&of))
+                        }).map(|(&i, _)| i).collect();
+                        if set.len() > 1 && roll(4) == 0 { set.remove(roll(set.len())); }
+                        let whole = set.iter().all(|i| match plans[i].reads {
+                            Some(of) => set.contains(&of),
+                            None => plans.iter().all(|(j, p)| p.reads != Some(*i) || set.contains(j)),
+                        });
+                        let need = set.iter().map(|i| plans[i].plan.bytes()).max().unwrap_or(0);
+                        let mut moving: Vec<&mut Plan> =
+                            plans.iter_mut().filter(|(i, _)| set.contains(i)).map(|(_, p)| &mut p.plan).collect();
+                        let into = owner.filter(|_| roll(3) > 0);
+                        let (got, at, fits) = match into.map(|at| (at, &held[&at])) {
+                            Some((at, h)) => {
+                                let got = match h {
+                                    Holds::Arena(a) => be.join(a, &mut moving),
+                                    Holds::Scratch(s) => be.place_in(s, &mut moving),
+                                };
+                                (got, at, need <= h.bytes())
+                            }
+                            None => {
+                                let got = be.share(&mut moving, "shared");
+                                last.push(None);
+                                let at = last.len() - 1;
+                                (got.map(|a| drop(held.insert(at, Holds::Arena(a)))), at, need > 0)
+                            }
+                        };
+                        let fine = fits && whole;
+                        assert_eq!(got.is_ok(), fine, "seed {seed}, step {step}: a move of {set:?}: {got:?}");
+                        if fine {
+                            last[at] = None;
+                            for i in set { plans.get_mut(&i).expect("there").at = at; }
+                        }
+                        ("moved", fine)
+                    }
+                    (14, ..) => {
+                        let (r, x) = whole(size as i64);
+                        let got = be.compute_full_with(&r, &[(x, bytes(&vec![v; size]))]).map(|(f, _)| f);
+                        assert_eq!(got, Ok(vec![vec![v; size]]), "seed {seed}, step {step}: a one-off");
+                        ("a one-off", true)
+                    }
+                    (15, _, Some(at)) => match &held[&at] {
+                        Holds::Scratch(s) => {
+                            let ((r, x), mut out) = (whole(size as i64), vec![0.0; size]);
+                            let got = be.compute_in_into(s, &r, &[(x, bytes(&vec![v; size]))], &mut [&mut out]);
+                            let fits = size * 4 <= s.bytes();
+                            assert_eq!(got.map(|g| g.is_ok()), Ok(fits), "seed {seed}, step {step}: a chunk");
+                            assert!(!fits || out == vec![v; size], "seed {seed}, step {step}: its output");
+                            last[at] = None;
+                            ("a chunk", fits)
+                        }
+                        Holds::Arena(_) => continue,
+                    },
+                    (16, ..) if held.len() < 4 => {
+                        let s = be.reserve(&whole(size as i64).0).expect("a scratch");
+                        held.insert(last.len(), Holds::Scratch(s));
+                        last.push(None);
+                        ("reserved", true)
+                    }
+                    (17, Some(k), _) => { drop(plans.remove(&k)); ("dropped", true) }
+                    (18, _, Some(at)) => {
+                        let alone = !plans.values().any(|p| p.at == at && p.reads.is_none());
+                        let holds = held.remove(&at).expect("there");
+                        if roll(2) == 0 { ("given up", alone) } else {
+                            let back = match holds {
+                                Holds::Arena(a) => a.release().map_err(|e| e.map(Holds::Arena)),
+                                Holds::Scratch(s) => s.release().map_err(|e| e.map(Holds::Scratch)),
+                            };
+                            assert_eq!(back.is_ok(), alone, "seed {seed}, step {step}: a release of {at}: {back:?}");
+                            if let Err(Unreleased::Held { owner, .. }) = back { held.insert(at, owner); }
+                            ("released", alone)
+                        }
+                    }
+                    (19, Some(k), _) => {
+                        let p = &plans[&k];
+                        let got = [other.read(&p.plan, p.x).map(drop), other.run_into(&p.plan, &[], &mut []),
+                                   other.plan_nodes(Rec::new(), &[], &p.plan).map(drop)];
+                        assert!(got.iter().all(Result::is_err), "seed {seed}, step {step}: another Backend: {got:?}");
+                        ("another Backend's", false)
+                    }
+                    _ => continue,
+                };
+                *seen.entry((what, went)).or_insert(0usize) += 1;
+            }
+            // the Backend first, then the rest in the maps' order
+            drop(be);
+        }
+        let both = ["a reader run", "run", "a reader read", "read", "moved", "a chunk", "given up", "released"];
+        let rare: Vec<_> = both.iter().flat_map(|&w| [(w, true), (w, false)])
+            .filter(|k| seen.get(k).is_none_or(|&n| n < 20)).collect();
+        assert!(rare.is_empty(), "too few of {rare:?} in {seen:?}");
+        println!("{seen:?}");
+    }
+
+    /// A move whose second producer cannot be linked at the new place, which no call reaches: its own bytes would meet
+    /// a persistent tensor there, held by hand. All the plans are at home in the new region then, the readers too, and
+    /// each is linked there or, the second, nowhere: the others run as before, and it is linked at its next run once
+    /// it can be, and comes to its launch. In shift mode, whose fill goes where a plan was linked, and off
+    #[test]
+    fn a_move_that_fails_leaves_no_plan_behind() {
+        for shift in [Shift::Off, Shift::On { fault: false }] {
+            let be = Backend::new(false, ExecOpts { shift, ..ExecOpts::default() }).expect("a CPU backend");
+            let run = |p: &Plan, x, v: f32| be.run_into(p, &[(x, bytes(&[v; 64]))], &mut [&mut [0.0; 64]]);
+            let made = || { let (r, x) = whole(64); (be.plan_with(r).expect("a plan"), x) };
+            let s = be.reserve(&whole(1024).0).expect("a scratch");
+            let (d, at) = (Desc::new(Ty::F32, &[16]), addr(s.buf.base()));
+            let met = Ext { key: ExtKey(7), d, at, name: Name::new("e") };
+            let (r, z) = whole(64);
+            let src = [(r.external(&met), Eff::In)];
+            r.out(r.node(Lk::Copy, Ty::F32, &[16], &src, Out::New, DstEff::Full, "y").expect("y"));
+            let mut b = be.plan_with(r).expect("a plan");
+            b.planned.get_mut().checked = true;
+            let ((mut a, x), (mut c, y)) = (made(), made());
+            let mut ra = be.plan_nodes(Rec::new(), &[], &a).expect("a reader");
+            for (p, x) in [(&a, x), (&c, y)] { assert_eq!(run(p, x, 1.0), Ok(())); }
+            let old = Rc::downgrade(region_of(&c));
+            let e = be.place_in(&s, &mut [&mut a, &mut b, &mut ra, &mut c]).expect_err("b's bytes would meet e's");
+            assert!(e.contains("tape tensor"), "{e}");
+            assert!([&a, &b, &c].iter().all(|p| Rc::ptr_eq(region_of(p), &s.buf)), "all at home there");
+            let there = Some(s.buf.base());
+            assert_eq!([&a, &b, &c].map(|p| p.base()), [there, None, there], "linked there, or nowhere");
+            assert_eq!(ra.planned.borrow().at(), Some((0, there)), "and the reader");
+            assert_eq!((old.strong_count(), s.buf.ran()), (0, None), "their own regions freed, no plan noted");
+            assert!(be.run_into(&ra, &[], &mut []).is_err() && be.read(&a, x).is_err(), "nothing ran there");
+            assert_eq!((run(&a, x, 2.0), be.run_into(&ra, &[], &mut [])), (Ok(()), Ok(())));
+            assert_eq!((run(&c, y, 3.0), be.read(&c, y)), (Ok(()), Ok(vec![3.0; 64])));
+            let two = |b: &Plan| be.run_into(b, &[(z, bytes(&[4.0; 64]))], &mut [&mut [0.0; 64], &mut [0.0; 16]]);
+            // a step along, in shift mode, nothing meets
+            let refused = two(&b).is_err_and(|e| e.contains("relink"));
+            assert!(refused || shift != Shift::Off, "not linked over it at its run either");
+            b.planned.get_mut().checked = false;
+            assert_eq!(two(&b), Err(LOOPED.into()), "linked at its run, which comes to its launch");
+        }
+    }
+
+    /// A region and the plans in it are for the Backend that made them, which alone knows its slack, its checks and its
+    /// shift: another's run, read, reader, move, join and chunk are each an Err, and change nothing
+    #[test]
+    fn a_region_is_for_one_backend() {
+        let on = |shift| Backend::new(false, ExecOpts { shift, ..ExecOpts::default() }).expect("a CPU backend");
+        let (be, other) = (on(Shift::Off), on(Shift::On { fault: false }));
+        let made = |be: &Backend| {
+            let (r, x) = whole(64);
+            (be.plan_with(r).expect("a plan"), x)
+        };
+        let ((mut a, x), (mut b, y), (mut foreign, _)) = (made(&be), made(&be), made(&other));
+        let arena = be.share(&mut [&mut a], "arena").expect("shared");
+        let s = be.reserve(&whole(64).0).expect("a scratch");
+        be.place_in(&s, &mut [&mut b]).expect("placed");
+        let reader = be.plan_nodes(Rec::new(), &[], &a).expect("a reader");
+        let fed = [1.0f32; 64];
+        for (p, x) in [(&a, x), (&b, y)] {
+            assert_eq!(be.run_into(p, &[(x, bytes(&fed))], &mut [&mut [0.0; 64]]), Ok(()));
+        }
+        let (toggled, mut o) = (other.shift.get(), [0.0f32; 64]);
+        let (r, z) = whole(64);
+        let refused = [
+            ("run_into", other.run_into(&a, &[(x, bytes(&fed))], &mut [&mut o])),
+            ("run_into", other.run_into(&reader, &[], &mut [])),
+            ("read", other.read(&a, x).map(drop)),
+            ("plan_nodes", other.plan_nodes(Rec::new(), &[], &a).map(drop)),
+            ("place", other.share(&mut [&mut b], "theirs").map(drop)),
+            ("place", other.join(&arena, &mut [&mut foreign])),
+            ("place", other.place_in(&s, &mut [&mut foreign])),
+            ("place", be.join(&arena, &mut [&mut foreign])),
+            ("compute_in_into", other.compute_in_into(&s, &r, &[(z, bytes(&fed))], &mut [&mut o]).map(drop)),
+        ];
+        for (what, got) in refused {
+            assert!(got.as_ref().is_err_and(|e| e.starts_with(what) && e.ends_with("is another Backend's")), "{got:?}");
+        }
+        assert_eq!((other.shift.get(), be.read(&b, y)), (toggled, Ok(vec![1.0; 64])), "the scratch as it was");
+        assert_eq!(be.run_into(&reader, &[], &mut []), Ok(()), "the arena as it was: its reader runs");
     }
 
     /// A reader imports from the plan it reads and no other: plan_nodes builds a rollback of the plan whose root it
@@ -3275,7 +3691,7 @@ mod tests {
     /// of the same shape) and one whose `reads` is. In a child of this test binary, so that the child's first plan, the
     /// first in its process, holds that no plan's id is 0 whatever order the tests run in. Then a producer with a
     /// Planned, moved, whose reader is linked at the base it moved to, its finish_ordered's Err the plan's. The
-    /// producer's move (`join`) clears the stamp its run set, so that a reader made after it is refused before it runs
+    /// region it moves to (`join`) notes no plan, so that a reader made after the move is refused before it runs
     #[test]
     fn plan_nodes_refuses_an_import_from_another_plan() {
         let tests = module_path!().split_once("::").map_or("", |(_, path)| path);
@@ -3298,14 +3714,14 @@ mod tests {
         if !matches!((read_link("/proc/self/exe"), parent), (Ok(me), Ok(parent)) if me == parent) {
             return;
         }
-        assert!(bare(Rec::new(), None).id != PlanId::default(), "the counter's first id is 0");
+        assert!(bare(Rec::new()).id != PlanId::default(), "the counter's first id is 0");
         // two producers of one shape, each its root `planes`
         let ([(a, ta), (b, tb)], be) = ([planned_producer(), planned_producer()], no_device());
         // a row of `from`'s planes, imported, as a plan that reads `reads`
         let rollback = |from: &Plan, t: Tn, reads: &Plan| {
             let r = Rec::new();
             let row = from.export(t).and_then(|i| r.view_1d(r.import(&i), 16, 64))?;
-            be.plan_nodes(r, &[row], reads).map(|p| p.reads)
+            be.plan_nodes(r, &[row], reads).map(|p| p.reads())
         };
         let refused = |from: &Plan, reads: &Plan| {
             Err(format!("plan_nodes: planes is plan {:?}'s, and the plan reads {:?}", from.id, reads.id))
@@ -3316,12 +3732,11 @@ mod tests {
         // a Planned's reader, its producer moved before its readers are built (`place`), linked at the base it moved
         // to; finish_ordered's Err the plan's own
         let (mut p, planes) = planned_producer();
-        let (lane, arena) = (weight(), Arena { buf: unsafe { cpu(p.bytes()) }, slack: 0 });
-        // the producer ran (its stamp, set by hand as its run sets it), then joins an arena: the move clears it
-        be.last_plan.set(Some((p.id, None)));
+        let (lane, arena) = (weight(), Arena { buf: cpu(p.bytes()), slack: 0 });
+        ran_last(&p);
         be.join(&arena, &mut [&mut p]).expect("moved");
         let base = arena.buf.base();
-        assert_eq!((p.base(), be.last_plan.get()), (Some(base), None), "the producer's base, where it moved");
+        assert_eq!((p.base(), arena.buf.ran()), (Some(base), None), "the producer's base, where it moved");
         let (r, nodes) = consumer(&p, planes, lane, |i| i).expect("the consumer");
         let reader = be.plan_nodes(r, &nodes, &p).expect("a reader made after the move");
         let row = base + p.export(planes).expect("the planes").offs + 64;
@@ -3402,7 +3817,7 @@ mod tests {
         let ([_, planes], _) = (made(&t), made(&f));
         let (mut a, mut b) = (be.plan_with(t).expect("a plan"), be.plan_with(f).expect("another"));
         let need = b.planned.borrow().need();
-        assert!(b.buf.is_some() && b.bytes == need && need > 0, "a buffer of its need");
+        assert!(b.bytes == need && need > 0, "its need");
         assert_eq!(b.planned.borrow().base(), Some(region_of(&b).base()), "linked in its own buffer");
         let sizes = [&a, &b].map(|p| region_of(p).size());
         assert_eq!(sizes, [need; 2], "a buffer of its need, each");
@@ -3422,7 +3837,7 @@ mod tests {
         let arena = be.share(&mut [&mut a, &mut b], "plan").expect("moved into one arena");
         let at = arena.buf.base();
         assert_eq!(b.planned.borrow().base(), Some(at), "moved by its Planned");
-        assert!(a.buf.is_none() && b.buf.is_none(), "their own regions freed by the move");
+        assert!([&a, &b].iter().all(|p| Rc::ptr_eq(region_of(p), &arena.buf)), "at home there");
         let lane = weight();
         // a row of the planes copied in place into a row of the lane, as a rollback copies one
         let reader = |r: Rec, i: Import| {
@@ -3435,15 +3850,15 @@ mod tests {
         let ia = a.export(planes).expect("the planes");
         let (r, nodes) = reader(Rec::new(), ia);
         let first = be.plan_nodes(r, &nodes, &a).expect("an ordered plan");
-        assert!(first.buf.is_none() && first.bytes == 0 && first.reads == Some(a.id), "nothing allocated");
+        assert!(first.bytes == 0 && first.reads() == Some(a.id), "nothing allocated");
         assert_eq!(first.planned.borrow().at(), Some((0, Some(at))), "linked at its producer's base");
         eprintln!("{COUNTED}");
-        let other = unsafe { cpu(need) };
+        let other = cpu_of(be.id, need);
         unsafe { place(&mut [&mut b], &other, be.opts) }.expect("moved again");
         assert_eq!(b.planned.borrow().base(), Some(other.base()), "where it moved");
         let xs: Vec<f32> = (0..64).map(|i| i as f32).collect();
         unsafe { be.feeds(&b.planned.borrow(), &[(x, bytes(&xs))]) }.expect("fed at its slot");
-        ran_last(&be, &b);
+        ran_last(&b);
         assert_eq!(be.read(&b, x), Ok(xs.clone()), "read back at its place");
         let (mut o, mut q) = ([0.0f32; 64], [0.0f32; 64]);
         let looped = be.run_into(&b, &[(x, bytes(&xs))], &mut [&mut o, &mut q]);
@@ -3457,7 +3872,7 @@ mod tests {
         let cut = "export: x: not live to its plan's last step, after which its reader runs";
         let refused = ["export: stray: not its Planned's", "export: planes (view) is not a root this plan owns"];
         let es = [b.export(x), b.export(stray), b.export(view)].map(|e| e.err());
-        assert_eq!((es, b.readers.get()), ([Some(cut.into()), Some(refused[0].into()), Some(refused[1].into())], 0));
+        assert_eq!((es, b.readers()), ([Some(cut.into()), Some(refused[0].into()), Some(refused[1].into())], 0));
         let ib = b.export(planes).expect("the planes' Import");
         let p = b.planned.get_mut();
         let offs = p.offsets()[p.owned().iter().position(|&o| o == planes).expect("its own")];
@@ -3475,7 +3890,7 @@ mod tests {
         drop(tape);
         // the planes' bytes written where b placed them, as its run would: the row read below is theirs from 16
         unsafe { slice::from_raw_parts_mut((other.base() + offs) as *mut f32, 64) }.copy_from_slice(&xs);
-        ran_last(&be, &c);
+        other.begin().done(c.id, other.base());
         assert_eq!(be.read(&c, nodes[0]), Ok(xs[16..32].to_vec()),
                    "a debug read of the row, an import's view, there");
         // ordered's refusals: a node whose root is its plan's own, finish_ordered's Err; and a producer not linked,
@@ -3486,7 +3901,7 @@ mod tests {
         assert_eq!(be.plan_nodes(r, &[s], &b).err().as_deref(), Some(own), "a node of the plan's own");
         let r = Rec::new();
         let y = r.input(Ty::F32, &[64]).and_then(|t| r.name(t, "y")).expect("y");
-        let h = bare(r, None);
+        let h = plan_at(r, Home::Own(cpu_of(be.id, ALIGN)));
         assert_eq!(h.export(y).err().as_deref(), Some("export: y: not its Planned's"), "a plan with an empty Planned");
         let (d, name) = (Desc::new(Ty::F32, &[64]), Name::new("y"));
         let (r, nodes) = reader(Rec::new(), Import { from: h.id, key: ExtKey::import(h.id, y), d, offs: 0, name });
@@ -3494,7 +3909,8 @@ mod tests {
         assert_eq!(be.plan_nodes(r, &nodes, &h).err().as_deref(), Some(nowhere), "a producer with no Planned");
         let r = Rec::new();
         let l = persistent(&r, lane).expect("the lane");
-        assert_eq!(be.plan_nodes(r, &[l], &first).err().as_deref(), Some(nowhere), "an ordered plan, no base its own");
+        let ordered = "plan_nodes: its producer owns no bytes: it reads another plan's";
+        assert_eq!(be.plan_nodes(r, &[l], &first).err().as_deref(), Some(ordered), "an ordered plan, no bytes its own");
         // a plan with no output, its root sunk: nothing to move
         let r = Rec::new();
         let x = r.input(Ty::F32, &[64]).expect("x");
@@ -3535,12 +3951,12 @@ mod tests {
     /// tape a fresh plan's of the same recording moved there, x fed at its new slot (the old one's bytes the first
     /// run's), its poison's ranges moved, its corpus record renewed, one relink counted; the run after relinks nothing.
     /// A Ref of its Planned held across its run: where nothing differs no mutable borrow and no panic; where a relink
-    /// is due, refused in its words, nothing linked, then linked once the Ref is dropped. Refused: a plan with no home.
+    /// is due, refused in its words, nothing linked, then linked once the Ref is dropped.
     ///
-    /// A reader of the plan linked at its base, then at the base the stamp says its producer ran at (set by hand, since
-    /// no run of a plan with a launch completes on the host): nothing where it was linked, its imports where the stamp
-    /// moved, no base refused. Each run relink does not refuse ends at the seam's refusal, after its relink and its
-    /// feed; the stamp clear after relink's last Err, RELINKS' deltas exact
+    /// A reader of the plan linked at its base, then at the base the region notes that its producer ran at (set by
+    /// hand, since no run of a plan with a launch completes on the host): nothing where it was linked, its imports
+    /// where the note moved. Each run relink does not refuse ends at the seam's refusal, after its relink and its feed;
+    /// no plan noted after relink's Err, RELINKS' deltas exact
     #[test]
     fn a_plan_relinks_where_its_bytes_are() {
         let tests = module_path!().split_once("::").map_or("", |(_, path)| path);
@@ -3593,11 +4009,11 @@ mod tests {
         assert_eq!(run(&b, &xs), looped, "where it was made");
         assert_eq!((counts(), at(&b)), (vec![[0, 1], [0, 0]], Some((home, None))), "run, no relink");
         // its home moved by hand, as a shift moves a base: linked there by its next run, as a fresh plan moved there
-        let other = unsafe { cpu(b.bytes) };
+        let (other, own) = (cpu_of(be.id, b.bytes), Rc::clone(region_of(&b)));
         let (mut fresh, ..) = made(Rec::new());
         unsafe { place(&mut [&mut fresh], &other, be.opts) }.expect("a fresh plan moved there");
         let old = b.ctx.place(&b.planned.borrow(), x).expect("x's slot").0;
-        b.home = Some(other.base());
+        b.home = Home::Own(Rc::clone(&other));
         *b.owned.get_mut() = Some(vec![(old, 256)]);
         b.dumped.set(true);
         assert_eq!(run(&b, &ys), looped, "moved by hand");
@@ -3605,22 +4021,22 @@ mod tests {
         assert!(!tape(&b).is_empty() && tape(&b) == tape(&fresh), "its tape a fresh plan's there");
         assert_eq!((b.owned.borrow().clone(), b.dumped.get()), (Some(vec![(old - home + other.base(), 256)]), false),
                    "its poison's ranges moved with it, its corpus record renewed");
+        noted(&b, other.base());
         assert_eq!(be.read(&b, x), Ok(ys.clone()), "x fed at its new slot");
         assert_eq!(unsafe { slice::from_raw_parts(old as *const f32, 64) }, &xs[..], "the old slot's, the first run's");
         assert_eq!((run(&b, &ys), counts()), (looped.clone(), vec![[1, 3], [0, 0]]), "linked where it is: none");
         // a Ref of its Planned across its run: no relink due, no mutable borrow; one due, refused, nothing linked
         let held = b.planned.borrow();
         assert_eq!(run(&b, &xs), looped, "a Ref held, nothing differs: no panic");
-        b.home = Some(home);
+        b.home = Home::Own(own);
+        noted(&b, home);
         assert_eq!(run(&b, &xs), Err("run_into '': relink: its Planned is borrowed".into()), "a Ref held, a relink");
+        assert_eq!(region_of(&b).ran(), None, "no plan noted after relink's Err");
         assert_eq!((counts(), at(&b)), (vec![[1, 5], [0, 0]], Some((other.base(), None))), "nothing linked");
         drop(held);
         assert_eq!(run(&b, &xs), looped, "the Ref dropped");
         assert_eq!((counts(), at(&b)), (vec![[2, 6], [0, 0]], Some((home, None))), "relinked back home");
-        b.home = None;
-        assert_eq!(run(&b, &xs), Err("run_into '': relink: no base to link it at".into()), "a plan with no home");
-        b.home = Some(home);
-        // a reader of b's planes, linked at b's base, then where the stamp says b ran
+        // a reader of b's planes, linked at b's base, then where the region's note says b ran
         let lane = weight();
         let reader = |r: Rec, p: &Plan, planes| {
             let i = p.export(planes).expect("the planes' Import");
@@ -3633,16 +4049,14 @@ mod tests {
         let (c, i) = reader(Rec::new(), &b, planes);
         let row_at = |at: usize| tape(&c).contains(&((at + i.offs + 64) as *mut c_void));
         let read = |ran| {
-            be.last_plan.set(Some((b.id, ran)));
+            noted(&b, ran);
             be.run_into(&c, &[], &mut [])
         };
-        assert_eq!((at(&c), read(Some(home)), counts()), (Some((0, Some(home))), looped.clone(), vec![[2, 7], [0, 1]]),
+        assert_eq!((at(&c), read(home), counts()), (Some((0, Some(home))), looped.clone(), vec![[2, 6], [0, 1]]),
                    "its producer ran where it was linked: no relink");
-        assert_eq!((read(Some(other.base())), counts()), (looped, vec![[2, 7], [1, 2]]), "its producer ran elsewhere");
+        assert_eq!((read(other.base()), counts()), (looped, vec![[2, 6], [1, 2]]), "its producer ran elsewhere");
         assert_eq!(at(&c), Some((0, Some(other.base()))), "linked there");
         assert!(row_at(other.base()) && !row_at(home), "the row where its producer ran");
-        assert_eq!(read(None), Err("run_into '': relink: no base to link it at".into()), "a producer of no base");
-        assert_eq!((counts(), be.last_plan.get()), (vec![[2, 7], [1, 3]], None), "the stamp clear after relink's Err");
         drop((b, c, fresh, other));
         println!("{RELINKED}");
     }
@@ -3654,9 +4068,9 @@ mod tests {
     ///   toggles nothing
     /// - Each run of a plan that reads none toggles: linked at its home one step along, then back, its old place 0xFF
     ///   and the rest of its buffer untouched, x fed at its new slot; a plan in the arena likewise there
-    /// - A reader's run toggles nothing, linked where the stamp says its producer ran (set by hand: no run of a plan
-    ///   with a launch completes on the host) -- under the fault left at its producer's old place, whose bytes are now
-    ///   0xFF, each skip counted
+    /// - A reader's run toggles nothing, linked where the region notes that its producer ran (set by hand: no run of
+    ///   a plan with a launch completes on the host) -- under the fault left at its producer's old place, whose bytes
+    ///   are now 0xFF, each skip counted
     /// - A chunk toggles and is placed one step along in the scratch, x fed there; a one-off toggles
     /// - The shift set past the slack by hand is refused at relink (its step bound) and at a chunk and a one-off (the
     ///   region check, `within`)
@@ -3732,12 +4146,13 @@ mod tests {
             assert_eq!(run(&b, v), looped, "a run that reads no plan's bytes");
             assert_eq!((counts(), at(&b)), ((vec![n, [0, 0]], [n[1], 0]), Some((to, None))), "linked one step along");
             assert!(lit(left, need).iter().all(|&c| c == 0xFF), "its old place poisoned");
+            noted(&b, to);
             assert_eq!(be.read(&b, x), Ok(v.to_vec()), "x fed at its new slot");
         };
         moved(&xs, home + SHIFT, home, [1, 1]);
         assert!(lit(home + need, SHIFT - need).iter().all(|&c| c == 0x11), "the rest of its buffer untouched");
         moved(&ys, home, home + SHIFT, [2, 2]);
-        // a reader of b's planes, linked where b is now; b toggled away, the stamp saying it ran there
+        // a reader of b's planes, linked where b is now; b toggled away, the note saying it ran there
         let lane = weight();
         let r = Rec::new();
         let i = b.export(planes).expect("the planes' Import");
@@ -3750,14 +4165,14 @@ mod tests {
         let row_at = |at: usize| {
             c.planned.borrow().tape().tensors.iter().any(|t| t.t.data as usize == at + i.offs + 64)
         };
-        be.last_plan.set(Some((b.id, Some(home + SHIFT))));
+        noted(&b, home + SHIFT);
         assert_eq!(be.run_into(&c, &[], &mut []), looped, "a reader's run");
         let (linked, reads) = if fault { (home, [0, 1]) } else { (home + SHIFT, [1, 1]) };
         assert_eq!((counts(), at(&c)), ((vec![[3, 3], reads], [3, fault as u64]), Some((0, Some(linked)))),
                    "a reader toggles nothing, linked where its producer ran, but under the fault");
         assert!(row_at(linked) && (fault || !row_at(home)), "its row where it is linked");
         assert!(!fault || lit(home + i.offs + 64, 64).iter().all(|&c| c == 0xFF), "the fault's row: NaN");
-        be.last_plan.set(Some((b.id, Some(home + SHIFT))));
+        noted(&b, home + SHIFT);
         assert_eq!(be.run_into(&c, &[], &mut []), looped, "again");
         let reads = if fault { [0, 2] } else { [1, 2] };
         assert_eq!(counts(), (vec![[3, 3], reads], [3, 2 * fault as u64]), "nothing due, or skipped again");
@@ -3782,11 +4197,11 @@ mod tests {
             r.out(copy(copy(x, "h"), "y"));
             x
         };
-        let (mut s, r) = (be.scratch(), Rec::new());
+        let r = Rec::new();
         chain(&r, 64);
-        be.reserve(&mut s, &r).expect("reserved");
+        let s = be.reserve(&r).expect("reserved");
         let have = be.held.borrow().need();
-        let reserved = s.buf.as_ref().map_or((0, 0), |b| (b.base(), b.size()));
+        let reserved = (s.buf.base(), s.buf.size());
         assert_eq!((s.bytes(), reserved.1), (have, have + SHIFT), "a scratch's slack, not its bytes");
         assert!(big.bytes > have && be.place_in(&s, &mut [&mut big]).is_err(), "place_in at its bytes");
         let (r, mut y) = (Rec::new(), [0.0f32; 128]);
@@ -3845,17 +4260,17 @@ mod tests {
             *b.owned.borrow_mut() = memo.then(fresh);
             be.toggle();
             let from = tally();
-            assert_eq!((b.relink(&be, None), tally()), (Ok(()), from), "a plan's relink allocates nothing");
+            assert_eq!((b.relink(&be, (home + be.shift.get(), None)), tally()), (Ok(()), from),
+                       "a plan's relink allocates nothing");
         }
         assert_eq!(*b.owned.borrow(), Some(fresh()), "its poison's ranges moved with it");
         let (from, ran) = (tally(), if fault { home + SHIFT } else { home });
-        assert_eq!((c.relink(&be, Some(ran)), tally()), (Ok(()), from), "nor a reader's");
+        assert_eq!((c.relink(&be, (0, Some(ran))), tally()), (Ok(()), from), "nor a reader's");
         assert_eq!(counts(), (vec![[6, 8], [2 * (fault as u64 ^ 1), 3]], [13, 3 * fault as u64]), "each due");
         // two plans moved where the first's need and the slack fit and the second's do not: refused before anything
         // moves, each plan where it was (its own buffer, its home, its link), the first too
         let (mut f, ..) = made(64);
-        let (tight, was) = (unsafe { cpu(f.bytes + SHIFT) },
-                            |p: &Plan| (p.buf.as_ref().map(Region::base), p.home, at(p)));
+        let (tight, was) = (cpu_of(be.id, f.bytes + SHIFT), |p: &Plan| (region_of(p).base(), at(p)));
         let before = [was(&f), was(&big)];
         let refused = format!("place '': {} B at {SHIFT:#x} past its region's base would end past the region's {} B",
                               big.bytes, tight.size());
@@ -3945,28 +4360,27 @@ mod tests {
             (f, x)
         };
         let held = || take(&mut *be.held.borrow_mut());
-        let ((f, _), mut s) = (rec(&chain), be.scratch());
-        be.reserve(&mut s, &f).expect("reserved");
+        let s = be.reserve(&rec(&chain).0).expect("reserved");
         let need = s.bytes();
         assert_eq!(held().need(), need, "a scratch of its need");
         let (f, _) = rec(&chain);
         assert_eq!(be.measure(&f), Ok(need), "measured, reserve's");
         assert_eq!(held().need(), need, "measure's plan");
-        let (short, xs) = (unsafe { cpu(need - 1) }, (0..128).map(|i| i as f32).collect::<Vec<_>>());
-        let short = Scratch { buf: Some(short), slack: 0 };
+        let (short, xs) = (cpu_of(be.id, need - 1), (0..128).map(|i| i as f32).collect::<Vec<_>>());
+        let short = Scratch { buf: short, slack: 0 };
         let (f, x) = rec(&chain);
         let mut y = [0.0f32; 64];
         let want = Ok(Err(Short { need, have: need - 1 }));
         assert_eq!(be.compute_in_into(&short, &f, &[(x, bytes(&xs[..64]))], &mut [&mut y]), want, "a Short");
         assert_eq!(held().need(), need, "a Short chunk's plan, whole");
         // x's rows in a scratch of their own: no launch, so that the seam runs them
-        let rowed = Scratch { buf: Some(unsafe { cpu(4096) }), slack: 0 };
+        let rowed = Scratch { buf: cpu_of(be.id, 4096), slack: 0 };
         let (f, x) = rec(&rows);
         let (mut c, mut d) = ([0.0f32; 64], [0.0f32; 64]);
         let ran = be.compute_in_into(&rowed, &f, &[(x, bytes(&xs))], &mut [&mut c, &mut d]);
         assert_eq!((ran, [c, d].concat()), (Ok(Ok(())), xs.clone()), "a chunk of x's rows");
         let pf = held();
-        let rowed_at = rowed.buf.as_ref().map(Region::base);
+        let rowed_at = Some(rowed.buf.base());
         assert_eq!(pf.base(), rowed_at, "placed in the scratch by its Planned, linked at its base");
         let at = pf.slot(Io::Feed, x, 512).expect("x's slot");
         assert_eq!(unsafe { slice::from_raw_parts(at as *const f32, 128) }, &xs[..], "x fed at its slot, the seam's");

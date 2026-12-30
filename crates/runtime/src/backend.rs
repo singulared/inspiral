@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::exec::LAUNCHES;
 use super::funnel::Stream;
 use super::lk::{DstEff, Eff, Lk};
-use super::rec::{Desc, Effects, Id, Io, Mem, Op, PlanId, Planned, Rec, Tn};
+use super::rec::{Desc, Effects, Id, Io, Mem, Op, Planned, Rec, Tn};
 use super::tensor::MAX_SRC;
 use super::{hip, kernels, mem::Packed};
 
@@ -63,16 +63,26 @@ pub struct ExecOpts {
     pub checks: Checks,
 }
 
+/// A Backend's own number, one a process
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct BackendId(u64);
+
+impl BackendId {
+    /// A Backend's and its regions' that a test makes field by field
+    #[cfg(test)]
+    pub(super) const HAND: BackendId = BackendId(u64::MAX);
+
+    pub(super) fn next() -> BackendId {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        BackendId(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 pub struct Backend {
     /// `DEVICE`, or the tests' "CPU" (`Backend::new(false)`)
     pub(super) name: String,
-    /// the plan that ran last, the stamp a reader's guard and `Backend::read` compare: None from a one-off's first
-    /// statement and from a plan's run on until it ran, so after any other graph and after a run whose tape failed; a
-    /// read back's Err after the stamp leaves it set: the tape ran and was waited for, so the plan's tensors are whole;
-    /// None before a move too (`share`, `join`, `place_in`), which leaves no plan's bytes where a reader reads them;
-    /// and the base it ran at (`Planned::base`, read after its run; None for an ordered one), where a reader that
-    /// passes the guard finds its producer's bytes, and so links its imports at (`Plan::relink`)
-    pub(super) last_plan: Cell<Option<(PlanId, Option<usize>)>>,
+    /// its own number, which each region it makes keeps (`Region::made_by`)
+    pub(super) id: BackendId,
     /// the executor's own stream, null on a CPU backend, the tests' alone (their seam: `feeds`, `d2h`, `synced`,
     /// `vacate`, `run_tape`)
     pub(super) stream: *mut c_void,
@@ -130,7 +140,7 @@ impl Backend {
                       "hipStreamCreateWithFlags")?;
         }
         let name = if prefer_gpu { DEVICE } else { "CPU" }.to_string();
-        Ok(Backend { name, last_plan: Cell::new(None), stream, held: RefCell::new(Planned::default()), opts,
+        Ok(Backend { name, id: BackendId::next(), stream, held: RefCell::new(Planned::default()), opts,
                      shift: Cell::new(0), effects, audit })
     }
 

@@ -274,15 +274,17 @@ pub(crate) mod tests {
     /// One allocation funnel. hipMalloc's and hipFree's table entries, private to hip.rs,
     /// are read there alone, once each, and named there three times each (the field, its lookup, its read): in
     /// `alloc`, whose code is held line for line (hipMalloc checked, then its two counts: a failed one counts nothing),
-    /// and in `DevBuf`'s drop, held the same (hipFree, then its count). The three counters are named three times each
+    /// and in `DevBuf::freed`, held the same (its count, then hipFree checked), which `release` and the drop call. The
+    /// three counters are named three times each
     /// (the static, that write, `allocated`'s load, whose line is held too). hip.rs's code names `DevBuf` five times
     /// (its declaration, `alloc`'s return type and literal, the two impl headers) and `Self` never, so that no other
     /// line of hip.rs makes a `DevBuf` or implements a trait for one, however it is spaced. All of this is read as
     /// text, not as what a name is bound to: `nm -D` shows what a linked program imports. No code line of the crate's
     /// Rust sources or of native/'s C++ names another of HIP's allocation entry points, nor hipMalloc or hipFree but
-    /// hip.rs's two lookups and the Err label a caller hands the funnel (`hip::alloc(.., "hipMalloc ..")`). Not seen
-    /// here: an entry's name made at run time (`concat!`, `format!`) and handed to `dlsym`, a derived trait, a `DevBuf`
-    /// copied or made by `unsafe` code outside hip.rs (`ptr::read`, `transmute`), and other crates.
+    /// hip.rs's two lookups, its free's Err label and the Err label a caller hands the funnel (`hip::alloc(..,
+    /// "hipMalloc ..")`). Not seen here: an entry's name made at run time (`concat!`, `format!`) and handed to `dlsym`,
+    /// a derived trait, a `DevBuf` copied or made by `unsafe` code outside hip.rs (`ptr::read`, `transmute`), and other
+    /// crates.
     #[test]
     fn one_allocation_funnel() {
         // the probes, spelled so that this file does not hold them
@@ -312,9 +314,11 @@ pub(crate) mod tests {
                    concat!("hip.check(unsafe { (hip.", "malloc)(&mut ptr, bytes) }, what)?;"),
                    "ALLOCS.fetch_add(1, Relaxed);", "ALLOC_BYTES.fetch_add(bytes as u64, Relaxed);",
                    "Ok(DevBuf { ptr })"]);
-        assert_eq!(body(hip, "fn drop(&mut self)"),
-                   [concat!("if let Ok(hip) = get() { unsafe { (hip.", "free)(self.ptr) }; }"),
-                    "FREES.fetch_add(1, Relaxed);"]);
+        assert_eq!(body(hip, "fn freed(&self)"),
+                   ["FREES.fetch_add(1, Relaxed);", "let hip = get()?;",
+                    concat!("hip.check(unsafe { (hip.", "free)(self.ptr) }, \"hip", "Free\")")]);
+        assert_eq!(body(hip, "fn drop(&mut self)"), ["if let Err(e) = self.freed() { warn!(\"{e}\"); }"]);
+        assert_eq!(hip.matches("freed()").count(), 2, "called by release and by the drop");
         let made: Vec<&str> = code(hip).map(str::trim).filter(|l| l.contains("DevBuf {") || l.contains("Self {"))
             .collect();
         assert_eq!(made, ["pub struct DevBuf {", "Ok(DevBuf { ptr })", "impl DevBuf {", "impl Drop for DevBuf {"]);
@@ -339,8 +343,9 @@ pub(crate) mod tests {
             })
         }).collect();
         let lookups: Vec<&(&str, Vec<&str>, &str)> = named.iter().filter(|(f, ..)| *f == "hip.rs").collect();
-        assert!(matches!(lookups[..], [(_, a, la), (_, b, lb)] if a[..] == [malloc_name] && b[..] == [free_name]
-                         && la.contains("sym(") && lb.contains("sym(")), "hip.rs's lookups: {lookups:#?}");
+        assert!(matches!(lookups[..], [(_, a, la), (_, b, lb), (_, c, lc)] if a[..] == [malloc_name]
+                         && b[..] == [free_name] && c[..] == [free_name] && la.contains("sym(") && lb.contains("sym(")
+                         && lc.starts_with("hip.check(")), "hip.rs's two lookups and its free's label: {lookups:#?}");
         let label = format!("\"{malloc_name}");
         let labels = named.iter().filter(|(f, ..)| *f != "hip.rs").collect::<Vec<_>>();
         let funnel = |names: &[&str], l: &str| names.iter().all(|n| *n == malloc_name) && l.contains("hip::alloc(")

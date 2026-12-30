@@ -531,9 +531,9 @@ pub enum Fit {
 }
 
 /// A plan's identity, unique in the process: a finished plan's, a plan.rs Plan's, and the producer an ordered plan
-/// reads. From one counter for every Rec and every Plan, so that the two are compared: the executor's stamp
-/// (backend.rs's `last_plan`, None after a one-off) holds the id of the Plan that ran last, and a rollback's `reads`
-/// must be it, whichever Rec recorded either; every finish is a new plan, even into the same `Planned` (a prefill
+/// reads. From one counter for every Rec and every Plan, so that the two are compared: a region notes the
+/// id of the Plan that ran last in it (mem.rs's `Region::ran`, None after a chunk), and the plan a rollback reads must
+/// be it, whichever Rec recorded either; every finish is a new plan, even into the same `Planned` (a prefill
 /// chunk refilled in place). 0 is a `Planned`'s before its first finish and no plan's: the counter starts at 1. An id
 /// never leaves the process: no corpus or registry record holds one.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -678,7 +678,8 @@ impl Planned {
     #[cfg_attr(not(test), allow(dead_code))] // the tests read it; a feed takes its slot
     pub fn inputs(&self) -> &[Id] { &self.inputs }
 
-    /// The plan whose tensors this one reads, which must be the last to have run: an ordered plan's producer.
+    /// The plan whose tensors this one reads, which must be the last to have run in its region: an ordered plan's
+    /// producer.
     pub fn reads(&self) -> Option<PlanId> { self.reads }
 
     /// The producer's roots the recording imports, in the Rec's order: each where it lies in the producer's bytes.
@@ -1013,11 +1014,11 @@ impl Rec {
 
     /// Plan exactly `order`'s nodes in that order, plan_nodes' plan: no walk -- a node is added without its sources, as
     /// ggml_graph_add_node adds one -- so no leaf, nothing owned and a need of 0; a plan that reads `reads`'s tensors,
-    /// so it runs right after that one. Each node must have memory without the plan: its root External, an external's
-    /// or an Into node's, or an import of `reads`'s roots. The first whose root a plan owns is an Err that names it,
-    /// and so is an import of another plan's (`imports_from`'s rule); `out` is then as it was: plan_nodes makes no plan
-    /// there. Its tape is `tape`'s over `order`, its imports the Rec's.
-    /// No slots: plan_nodes' plans run with no feed and no read; plan.rs's Backend::read of one takes `Rec::place`.
+    /// so it runs only where that one ran last. Each node must have memory without the plan: its root External, an
+    /// external's or an Into node's, or an import of `reads`'s roots. The first whose root a plan owns is an Err that
+    /// names it, and so is an import of another plan's (`imports_from`'s rule); `out` is then as it was: plan_nodes
+    /// makes no plan there. Its tape is `tape`'s over `order`, its imports the Rec's. No slots: plan_nodes' plans run
+    /// with no feed and no read; plan.rs's Backend::read of one takes `Rec::place`.
     pub fn finish_ordered(&self, order: &[Id], reads: PlanId, out: &mut Planned) -> Result<(), String> {
         let g = &mut *self.inner.borrow_mut();
         if let Some(&t) = order.iter().find(|&&t| g.nodes[root(&g.nodes, t).index()].mem == Mem::Owned) {

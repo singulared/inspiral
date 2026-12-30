@@ -4,24 +4,87 @@
 //! `d2d`); and the region table, against which the effect checks (`ExecOpts::checks`) hold every persistent tensor
 //! outside the live regions and every arena entry, a weight's too, inside one live owner.
 
+use std::cell::Cell;
 use std::ffi::c_void;
-use std::fmt::Arguments;
+use std::fmt::{self, Arguments, Debug, Display, Formatter};
 use std::num::NonZeroU64;
+use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::funnel::Stream;
 use super::hip::{self, DevBuf, Hip, HipError};
-use super::rec::{Desc, DevPtr, Ext, ExtKey, Name, Rec, ALIGN};
+use super::backend::BackendId;
+use super::rec::{Desc, DevPtr, Ext, ExtKey, Name, PlanId, Rec, ALIGN};
 use crate::registry;
 
 /// A plan's home: one plan's own, an arena several plans take turns in, the prefill's scratch or a one-off's, `size`
 /// bytes from the funnel (`hip::alloc`, counted), slack included, or in the tests host memory (`host`); named
 /// `region:<what>` in a dump's registry while it lives, and in the region table where it was made under the effect
-/// checks (`tabled`). Its drop leaves both and frees it.
+/// checks (`Entry`). Its drop leaves both and frees it. Plans, an arena and a scratch hold it by an `Rc`, so it lives
+/// as long as the last of them.
 pub struct Region {
+    /// before `bytes`, so that a drop leaves the table and the registry before the memory is another's
+    entry: Entry,
     bytes: Bytes,
+    name: Name,
+    /// the Backend that made it, with its own slack and checks: no other runs, moves or reads a plan there
+    by: BackendId,
+    /// the plan that ran last in it and the base its producer's bytes lie at, its own for one that reads no other
+    ran: Cell<Option<(PlanId, usize)>>,
+}
+
+/// A region's place in a dump's registry and, where `tabled`, in the region table: its drop leaves both
+struct Entry {
+    base: usize,
     size: usize,
     tabled: bool,
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        registry::remove(self.base, self.size);
+        if self.tabled { table().leave(self.base); }
+    }
+}
+
+/// A run in a region, from `Region::begin`: the region names no plan until `done`. So a run that fails, wherever it
+/// does, leaves none that a reader or `Backend::read` could take for the last.
+#[must_use]
+pub(super) struct Running<'a>(&'a Region);
+
+impl Running<'_> {
+    /// Plan `id` ran, with its producer's bytes, or its own, at `base`
+    pub(super) fn done(self, id: PlanId, base: usize) { self.0.ran.set(Some((id, base))); }
+}
+
+/// Why `release` did not free an owner's memory
+pub enum Unreleased<T> {
+    /// Others hold it too. The owner is given back, for another try once they are gone; if it is dropped, the memory is
+    /// freed with the last of them.
+    Held { owner: T, why: String },
+    /// hipFree refused: the memory is not usable any more, and nothing is left to try
+    Failed(String),
+}
+
+impl<T> Unreleased<T> {
+    /// The same for the owner that `f` makes of this one
+    pub(super) fn map<U>(self, f: impl FnOnce(T) -> U) -> Unreleased<U> {
+        match self {
+            Unreleased::Held { owner, why } => Unreleased::Held { owner: f(owner), why },
+            Unreleased::Failed(why) => Unreleased::Failed(why),
+        }
+    }
+}
+
+impl<T> Display for Unreleased<T> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let (Unreleased::Held { why, .. } | Unreleased::Failed(why)) = self;
+        f.write_str(why)
+    }
+}
+
+impl<T> Debug for Unreleased<T> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result { Display::fmt(self, f) }
 }
 
 /// A region's or a persistent owner's bytes: device memory, or in the tests host memory in lines of ALIGN
@@ -45,6 +108,15 @@ impl Bytes {
             Bytes::At(at) => *at,
         }
     }
+
+    /// Freed here, with hipFree's Err
+    fn release(self) -> Result<(), String> {
+        match self {
+            Bytes::Dev(b) => b.release(),
+            #[cfg(any(test, feature = "test-support"))]
+            Bytes::Host(_) | Bytes::At(_) => Ok(()),
+        }
+    }
 }
 
 /// ALIGN bytes, aligned to ALIGN: a host region's unit, so that its base is aligned as hipMalloc's is
@@ -63,48 +135,73 @@ impl Region {
     /// (a Backend with the effect checks on). Err for 0 bytes (ggml gives a dummy buffer with no base there), for a
     /// base that is no multiple of ALIGN (the recorder's layouts start at it) and for a table with no free entry; and
     /// `refused`, the caller's text, where hipMalloc fails.
-    pub fn new(size: usize, what: &str, tabled: bool, refused: Arguments) -> Result<Region, String> {
+    pub(super) fn new(size: usize, what: &str, tabled: bool, by: BackendId, refused: Arguments)
+                      -> Result<Region, String> {
         let dev = || hip::alloc(size, "hipMalloc").map(Bytes::Dev).map_err(|_| refused.to_string());
-        Region::made(size, what, tabled, dev)
+        Region::made(size, what, tabled, by, dev)
     }
 
     /// `new`'s host arm, the tests' alone (the seam's: a Backend with no stream): `size` bytes of host memory, its
     /// base aligned to ALIGN, refused and entered as `new`'s are (`made`).
     #[cfg(any(test, feature = "test-support"))]
-    pub fn host(size: usize, what: &str, tabled: bool) -> Result<Region, String> {
-        Region::made(size, what, tabled, || Ok(Bytes::Host(vec![Line { _bytes: [0; ALIGN] }; size.div_ceil(ALIGN)])))
+    pub(super) fn host(size: usize, what: &str, tabled: bool, by: BackendId) -> Result<Region, String> {
+        let host = || Ok(Bytes::Host(vec![Line { _bytes: [0; ALIGN] }; size.div_ceil(ALIGN)]));
+        Region::made(size, what, tabled, by, host)
     }
 
     /// `size` bytes from `bytes` as a region, both arms': 0 refused before any is made, its base held to ALIGN, entered
     /// in the table where `tabled`, then in a dump's registry.
-    fn made(size: usize, what: &str, tabled: bool, bytes: impl FnOnce() -> Result<Bytes, String>)
+    fn made(size: usize, what: &str, tabled: bool, by: BackendId, bytes: impl FnOnce() -> Result<Bytes, String>)
             -> Result<Region, String> {
         if size == 0 { return Err(format!("region:{what}: 0 bytes, which no allocation holds")); }
-        let mut r = Region { bytes: bytes()?, size, tabled: false };
-        let base = r.base();
+        let bytes = bytes()?;
+        let base = bytes.base();
         if !base.is_multiple_of(ALIGN) {
             return Err(format!("region:{what}: its base {base:#x} is not a multiple of {ALIGN}"));
         }
-        if tabled {
-            table().enter(base, size, what)?;
-            r.tabled = true;
-        }
+        if tabled { table().enter(base, size, what)?; }
         registry::add(format_args!("region:{what}"), base, size);
-        Ok(r)
+        Ok(Region { entry: Entry { base, size, tabled }, bytes, name: Name::new(what), by, ran: Cell::new(None) })
     }
 
     /// Where its bytes begin
-    pub fn base(&self) -> usize { self.bytes.base() }
+    pub fn base(&self) -> usize { self.entry.base }
 
     /// Its bytes, slack included: what it was made with
-    pub fn size(&self) -> usize { self.size }
-}
+    pub fn size(&self) -> usize { self.entry.size }
 
-impl Drop for Region {
-    fn drop(&mut self) {
-        let base = self.base();
-        registry::remove(base, self.size);
-        if self.tabled { table().leave(base); }
+    /// Err, for `what`, unless `be` made it
+    pub(super) fn made_by(&self, be: BackendId, what: Arguments) -> Result<(), String> {
+        if self.by == be { return Ok(()); }
+        Err(format!("{what}: 'region:{}' is another Backend's", self.name))
+    }
+
+    /// The plan that ran last in it, its tensors whole, and the base its producer's bytes, or its own, lay at. None
+    /// while one runs, after a run that failed, after a chunk, one refused for its size too, and after plans moved in.
+    pub(super) fn ran(&self) -> Option<(PlanId, usize)> { self.ran.get() }
+
+    /// No plan's bytes are whole here from now on
+    pub(super) fn overwritten(&self) { self.ran.set(None); }
+
+    /// A plan's run here begins
+    pub(super) fn begin(&self) -> Running<'_> {
+        self.overwritten();
+        Running(self)
+    }
+
+    /// Free `r` now, where no one else holds it: an Err gives it back with the number of the others, or is hipFree's
+    pub(super) fn release(r: Rc<Region>) -> Result<(), Unreleased<Rc<Region>>> {
+        let (name, kib, others) = (r.name, r.size() >> 10, Rc::strong_count(&r) - 1);
+        match Rc::try_unwrap(r) {
+            Ok(Region { entry, bytes, .. }) => {
+                drop(entry);
+                bytes.release().map_err(|e| Unreleased::Failed(format!("release '{name}': {e}")))
+            }
+            Err(owner) => {
+                let why = format!("release '{name}': its {kib} KiB are held by others too, {others} of them");
+                Err(Unreleased::Held { owner, why })
+            }
+        }
     }
 }
 
@@ -397,6 +494,7 @@ mod tests {
     use std::num::NonZeroU64;
 
     use super::{d2d, d2h, fill, h2d, stream, Packed, Region, Table, LIVE, OWNERS};
+    use crate::backend::BackendId;
     use crate::mem::pack;
     use crate::rec::{Desc, DevPtr, Ext, ExtKey, Name, Rec, ALIGN};
     use crate::tensor::Ty;
@@ -404,22 +502,22 @@ mod tests {
 
     /// The host arm makes a region of the size asked, its base aligned to ALIGN, and refuses 0 bytes as `new` does; the
     /// table takes LIVE regions, counted, refuses one more by name, and a region's leave frees its entry, the last
-    /// entry's too. Held by their source lines: the base's check, the registry's removal and the device arm's
-    /// allocation of the size the host arm takes, each twice (a Region's and a Packed's), and the registry's name, once
-    /// (a Region's): no host arm makes a base off ALIGN or calls hipMalloc, and no test process turns a dump's registry
-    /// on
+    /// entry's too. Held by their source lines: the base's check and the device arm's allocation of the size the host
+    /// arm takes, each twice (a Region's and a Packed's), and the registry's name and removal, a Region's once: no host
+    /// arm makes a base off ALIGN or calls hipMalloc, and no test process turns a dump's registry on
     #[test]
     fn a_region_is_aligned_and_tabled() {
         let code = non_test(include_str!("mem.rs")).expect("mem.rs's code");
-        for (pin, n) in [("if !base.is_multiple_of(ALIGN) {", 2), ("registry::remove(base, self.size);", 2),
+        for (pin, n) in [("if !base.is_multiple_of(ALIGN) {", 2), ("registry::remove(self.base, self.size);", 1),
+                         ("registry::remove(base, self.size);", 1),
                          ("registry::add(format_args!(\"region:{what}\"), base, size);", 1),
                          ("hip::alloc(size, \"hipMalloc\").map(Bytes::Dev)", 2)] {
             assert_eq!(code.matches(pin).count(), n, "{pin}");
         }
-        let r = Region::host(ALIGN + 1, "test", false).expect("a host region");
+        let r = Region::host(ALIGN + 1, "test", false, BackendId::next()).expect("a host region");
         assert_eq!((r.size(), r.base() % ALIGN), (ALIGN + 1, 0), "its size, its base aligned");
         let zero = Some("region:zero: 0 bytes, which no allocation holds");
-        assert_eq!(Region::host(0, "zero", false).err().as_deref(), zero, "0 bytes");
+        assert_eq!(Region::host(0, "zero", false, BackendId::next()).err().as_deref(), zero, "0 bytes");
         let mut t = Table::new();
         for k in 0..LIVE { t.enter(k * ALIGN, ALIGN, "test").expect("a free entry"); }
         let full = format!("region:more: the region table's {LIVE} entries are all live");

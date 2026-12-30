@@ -18,7 +18,7 @@
 use std::ffi::{c_void, CStr, CString};
 use std::fs;
 use std::io::ErrorKind;
-use std::mem::transmute;
+use std::mem::{transmute, ManuallyDrop};
 use std::os::raw::{c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -71,7 +71,7 @@ pub struct Hip {
     pub stream_destroy: unsafe extern "C" fn(*mut c_void) -> HipError,
     /// hipMalloc / hipFree / hipMemset / hipMemcpy: host-side setup and read-back only — never inside
     /// a launch (no allocation, no host sync there). hipMalloc and hipFree are this file's alone, read by `alloc` and
-    /// `DevBuf`'s drop, which count them (lib.rs's test `one_allocation_funnel` holds it)
+    /// `DevBuf::freed`, which count them (lib.rs's test `one_allocation_funnel` holds it)
     malloc: unsafe extern "C" fn(*mut *mut c_void, usize) -> HipError,
     free: unsafe extern "C" fn(*mut c_void) -> HipError,
     pub memset: unsafe extern "C" fn(*mut c_void, c_int, usize) -> HipError,
@@ -334,7 +334,7 @@ static ALLOCS: AtomicU64 = AtomicU64::new(0);
 static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
 static FREES: AtomicU64 = AtomicU64::new(0);
 
-/// Device memory from `alloc`, freed by its drop: the crate's one hipMalloc and its one hipFree
+/// Device memory from `alloc`, freed by `release` or by its drop: the crate's one hipMalloc and its one hipFree
 pub struct DevBuf {
     ptr: *mut c_void,
 }
@@ -349,18 +349,27 @@ pub fn alloc(bytes: usize, what: &str) -> Result<DevBuf, String> {
     Ok(DevBuf { ptr })
 }
 
-/// The funnel's counts since start: allocations and their bytes (`alloc`'s), frees (`DevBuf`'s drop)
+/// The funnel's counts since start: allocations and their bytes (`alloc`'s), frees (`DevBuf`'s `release` and drop)
 pub fn allocated() -> [u64; 3] { [ALLOCS.load(Relaxed), ALLOC_BYTES.load(Relaxed), FREES.load(Relaxed)] }
 
 impl DevBuf {
     pub fn ptr(&self) -> *mut c_void { self.ptr }
+
+    /// Freed here, with hipFree's Err, which a drop can only log
+    pub fn release(self) -> Result<(), String> { ManuallyDrop::new(self).freed() }
+
+    /// hipFree, called once: by `release` or by the drop
+    fn freed(&self) -> Result<(), String> {
+        FREES.fetch_add(1, Relaxed);
+        // `alloc` found the runtime, which `get` keeps
+        let hip = get()?;
+        hip.check(unsafe { (hip.free)(self.ptr) }, "hipFree")
+    }
 }
 
 impl Drop for DevBuf {
     fn drop(&mut self) {
-        // `alloc` found the runtime, which `get` keeps
-        if let Ok(hip) = get() { unsafe { (hip.free)(self.ptr) }; }
-        FREES.fetch_add(1, Relaxed);
+        if let Err(e) = self.freed() { warn!("{e}"); }
     }
 }
 
@@ -381,8 +390,13 @@ mod tests {
     use tracing::{Event, Metadata, Subscriber};
 
     use super::*;
-    use crate::backend::{Backend, ExecOpts};
+    use crate::backend::{Backend, Checks, ExecOpts, Shift};
     use crate::corpus::tests::corpus_dir;
+    use crate::lk::{DstEff, Eff, Lk};
+    use crate::mem::in_table;
+    use crate::plan::Scratch;
+    use crate::rec::{Out, Rec};
+    use crate::tensor::Ty;
     use crate::{blaslt, hipblas, kernels, rocblas};
 
     /// A false HIP: every function `load` looks up counts its call and fails, hipGetErrorString names itself. `SHORT`
@@ -407,6 +421,20 @@ mod tests {
         extern "C" int hipblasLtCreate() { return hipOfAnotherVersion(); }
     "#;
 
+    /// A library that `c++` makes of `source` in `file` under `root`, with a link of its `soname` beside it
+    fn cxx(root: &Path, file: &str, soname: &str, source: &str, args: &[&str]) -> Child {
+        let file = root.join(file);
+        fs::create_dir_all(file.parent().expect("its directory")).expect("a directory");
+        symlink(file.file_name().expect("a file"), file.with_file_name(soname)).expect("its soname's link");
+        let mut c = Command::new("c++");
+        c.args(["-shared", "-fPIC", "-nostdlib", "-x", "c++", "-", "-x", "none", "-Wl,--no-as-needed"])
+            .args(["-Wl,-rpath,$ORIGIN", &format!("-Wl,-soname,{soname}"), "-o"]).arg(&file).args(args)
+            .current_dir(root).stdin(Stdio::piped());
+        let mut c = c.spawn().expect("c++");
+        c.stdin.take().expect("its stdin").write_all(source.as_bytes()).expect("the source");
+        c
+    }
+
     /// False ROCm directories under `root`, as real ones are: a library's file and a link of its soname.
     /// - `both`: HIP 6 and HIP 7, and a hipBLASLt and a hipBLAS that need 6
     /// - `whole set`: HIP 7, a hipBLASLt that needs it, and rocBLAS, without hipBLAS; `link` leads to it, and `view`
@@ -421,18 +449,7 @@ mod tests {
     /// - `gone`: HIP 7, for the case that deletes it
     /// - `empty`
     fn false_rocm(root: &Path) {
-        let cxx = |file: &str, soname: &str, source: &str, args: &[&str]| {
-            let file = root.join(file);
-            fs::create_dir_all(file.parent().expect("its directory")).expect("a directory");
-            symlink(file.file_name().expect("a file"), file.with_file_name(soname)).expect("its soname's link");
-            let mut c = Command::new("c++");
-            c.args(["-shared", "-fPIC", "-nostdlib", "-x", "c++", "-", "-x", "none", "-Wl,--no-as-needed"])
-                .args(["-Wl,-rpath,$ORIGIN", &format!("-Wl,-soname,{soname}"), "-o"]).arg(&file).args(args)
-                .current_dir(root).stdin(Stdio::piped());
-            let mut c = c.spawn().expect("c++");
-            c.stdin.take().expect("its stdin").write_all(source.as_bytes()).expect("the source");
-            c
-        };
+        let cxx = |file: &str, soname: &str, source: &str, args: &[&str]| cxx(root, file, soname, source, args);
         let built = |all: Vec<Child>| {
             for mut c in all { assert!(c.wait().expect("c++").success(), "a false library"); }
         };
@@ -563,6 +580,152 @@ mod tests {
             let said = text.lines().find_map(|l| l.split_once(SAID)).map(|(_, said)| said);
             assert_eq!(said, Some(want.as_str()), "{case}: {text}{}", String::from_utf8_lossy(&out.stderr));
         }
+    }
+
+    /// A false HIP that works, on host memory. It counts its calls, each kind by a letter, and the operations begun
+    /// that no wait came after, on the stream (`left`) and on the null stream (`null_left`), for which a wait for the
+    /// stream is none. The `nth` call of the kind `which` fails, and the operation it was to begin
+    /// counts as begun, since an Err does not say that nothing was. Before a free it calls `told`.
+    const WORKING: &str = r#"
+        static char room[1 << 25] __attribute__((aligned(4096)));
+        static long used;
+        static int live, left, null_left, nth, which, at[128];
+        static void (*told)();
+        static int call(int c) { return ++at[c] == nth && c == which; }
+        static int begun(int c) { left++; return call(c); }
+        static void put(void* to, const void* from, long n) {
+            for (long i = 0; i < n; i++) ((char*)to)[i] = ((const char*)from)[i];
+        }
+        static void set(void* to, int v, long n) { for (long i = 0; i < n; i++) ((char*)to)[i] = v; }
+        extern "C" int false_calls(int c) { return at[c]; }
+        extern "C" int false_left() { return left + null_left; }
+        extern "C" void false_start(int c, int n, void (*f)()) {
+            which = c; nth = n; told = f; left = null_left = 0;
+            for (int& a : at) a = 0;
+        }
+        extern "C" const char* hipGetErrorString(int) { return "a false HIP"; }
+        #define F(name, args, ...) extern "C" int hip##name args { __VA_ARGS__ }
+        F(MemcpyAsync, (void* to, const void* from, long n, int, void*), put(to, from, n); return begun('C');)
+        F(MemsetAsync, (void* to, int v, long n, void*), set(to, v, n); return begun('A');)
+        F(Memset, (void* to, int v, long n), set(to, v, n); null_left++; return call('M');)
+        F(Memcpy, (void* to, const void* from, long n, int), put(to, from, n); return 0;)
+        F(ModuleLaunchKernel, (void*, int, int, int, int, int, int, int, void*, void**, void**), return begun('K');)
+        F(StreamSynchronize, (void*), if (call('S')) return 1; left = 0; return 0;)
+        F(DeviceSynchronize, (), if (call('D')) return 1; left = null_left = 0; return 0;)
+        F(Malloc, (void** p, long n),
+          if (call('N') || used + n > (long)sizeof room) return 1;
+          *p = room + used; used += (n + 4095) / 4096 * 4096; live++; return 0;)
+        F(Free, (void*), told(); if (--live == 0) used = 0; return call('F');)
+        F(ModuleLoadData, (void** m, const void*), *m = room; return 0;)
+        F(ModuleGetFunction, (void** f, void*, const char*), *f = room; return 0;)
+        F(StreamCreate, (void** s), *s = room; return 0;)
+        F(StreamCreateWithFlags, (void** s, unsigned), *s = room; return 0;)
+        F(StreamDestroy, (void*), return 0;)
+        F(GetDeviceCount, (int* n), *n = 1; return 0;)
+        F(SetDevice, (int), return 0;)
+    "#;
+
+    /// The device's code against a false HIP that works, in a process of its own (`child_working`), since a library
+    /// stays. In four modes, each with the calls it is there for: everything is Ok while no call fails; then, with
+    /// each call failed in turn, no call of a Backend returns with an operation begun and not waited for, but where a
+    /// wait is what failed; and each allocation is freed once. Then a scratch's end: its memory freed once, after its
+    /// region left the table, by `release` and by a drop, and `release` gives hipFree's Err.
+    #[test]
+    fn every_call_waits_and_every_region_is_freed_once() {
+        let root = corpus_dir("working", id());
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("a directory");
+        assert!(cxx(&root, "libamdhip64.so.7.2", AMDHIP7, WORKING, &[]).wait().expect("c++").success());
+        let tests = module_path!().split_once("::").map_or("", |(_, path)| path);
+        let out = Command::new(read_link("/proc/self/exe").expect("the test binary"))
+            .args(["--exact", &format!("{tests}::child_working"), "--ignored", "--nocapture"]).current_dir(&root)
+            .output().expect("a child");
+        fs::remove_dir_all(&root).expect("the directory removed");
+        let [said, err] = [&out.stdout, &out.stderr].map(|b| String::from_utf8_lossy(b));
+        assert!(out.status.success() && said.contains(SAID), "the child ended {}: {said}{err}", out.status);
+    }
+
+    /// The regions in the table when the false HIP was last asked to free
+    static AT_FREE: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn freeing() { AT_FREE.store(in_table() as u64, Relaxed); }
+
+    /// every_call_waits_and_every_region_is_freed_once's child; in a test run that is not its child, it returns at once
+    #[test]
+    #[ignore = "a child of every_call_waits_and_every_region_is_freed_once"]
+    fn child_working() {
+        let parent = read_link(format!("/proc/{}/exe", parent_id()));
+        if !matches!((read_link("/proc/self/exe"), parent), (Ok(me), Ok(parent)) if me == parent) {
+            return;
+        }
+        let path = CString::new(open(Some(Path::new("."))).expect("the false HIP").path.as_str()).expect("a path");
+        let of = |name: &CStr| unsafe { dlsym(dlopen(path.as_ptr(), RTLD_LAZY | RTLD_NOLOAD), name.as_ptr()) };
+        let (calls, left, start) = unsafe {
+            (transmute::<*mut c_void, extern "C" fn(c_int) -> c_int>(of(c"false_calls")),
+             transmute::<*mut c_void, extern "C" fn() -> c_int>(of(c"false_left")),
+             transmute::<*mut c_void, extern "C" fn(c_int, c_int, extern "C" fn())>(of(c"false_start")))
+        };
+        let fail = |kind: char, n: c_int| start(kind as c_int, n, freeing);
+        let calls = |kind: char| calls(kind as c_int);
+        let rec = || {
+            let r = Rec::new();
+            let x = r.input(Ty::F32, &[64]).expect("x");
+            r.out(r.node(Lk::Copy, Ty::F32, &[64], &[(x, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
+            (r, x)
+        };
+        // plans run with a feed and with none, read, moved and run again, a one-off and two chunks; `seen` after each,
+        // with what it gave
+        let all = |opts: ExecOpts, seen: &dyn Fn(&str, Result<(), String>)| {
+            let (be, fed) = (Backend::new(true, opts).expect("a Backend"), [0u8; 256]);
+            let (mut plans, mut xs) = (Vec::new(), Vec::new());
+            for (r, x) in [rec(), rec()] {
+                seen("a plan", be.plan_with(r).map(|p| { plans.push(p); xs.push(x); }));
+            }
+            for moved in [false, true] {
+                if moved { seen("a move", be.share(&mut plans.iter_mut().collect::<Vec<_>>(), "arena").map(drop)); }
+                for (p, &x) in plans.iter().zip(&xs) {
+                    for feeds in [&[(x, &fed[..])][..], &[]] {
+                        seen("a run", be.run(p, feeds).map(drop));
+                    }
+                    seen("a read", be.read(p, x).map(drop));
+                }
+            }
+            let (r, x) = rec();
+            seen("a one-off", be.compute_full_with(&r, &[(x, &fed)]).map(drop));
+            let chunks = |s: Scratch| for _ in 0..2 {
+                seen("a chunk", be.compute_in_into(&s, &r, &[(x, &fed)], &mut [&mut [0.0; 64]]).map(drop));
+            };
+            seen("a scratch", be.reserve(&r).map(chunks));
+        };
+        let (shift, plain) = (Shift::On { fault: false }, ExecOpts::default());
+        let mut failed = 0;
+        for (opts, kinds) in [(plain, "CKSNF"), (ExecOpts { shift, ..plain }, "CAKSNF"),
+                              (ExecOpts { poison: true, shift, ..plain }, "CAMKSDNF"),
+                              (ExecOpts { checks: Checks::Audit { plant: false }, ..plain }, "CKSNF")] {
+            fail(' ', 0);
+            all(opts, &|what, gave| assert_eq!((gave, left()), (Ok(()), 0), "{what} in {opts:?}"));
+            assert!(calls('N') > 4 && calls('N') == calls('F'), "{} allocations, {} freed", calls('N'), calls('F'));
+            assert_eq!(kinds.chars().find(|&kind| calls(kind) == 0), None, "no such call in {opts:?}");
+            for (kind, n) in "CAMKSDNF".chars().map(|kind| (kind, calls(kind))).collect::<Vec<_>>() {
+                for k in 1..=n {
+                    fail(kind, k);
+                    let waits = "SD".contains(kind);
+                    all(opts, &|what, _| assert!(left() == 0 || waits, "{what}, {kind} {k} failed, in {opts:?}"));
+                    assert_eq!(calls('N') - (kind == 'N') as c_int, calls('F'), "{kind} {k} failed, in {opts:?}");
+                    failed += 1;
+                }
+            }
+        }
+        let be = Backend::new(true, ExecOpts { checks: Checks::Effects, ..plain }).expect("a Backend");
+        for (kind, err) in [(' ', None), ('F', Some(concat!("release 'scratch': hip", "Free: a false HIP")))] {
+            for released in [true, false] {
+                let s = be.reserve(&rec().0).expect("a scratch");
+                assert_eq!(in_table(), 1, "its region in the table");
+                fail(kind, 1);
+                if released { assert_eq!(s.release().err().map(|e| e.to_string()).as_deref(), err); } else { drop(s); }
+                assert_eq!((calls('F'), AT_FREE.load(Relaxed)), (1, 0), "freed once, out of the table: {released}");
+            }
+        }
+        println!("{SAID}{failed} calls failed in turn");
     }
 
     /// The ROCm installed here, found as a program finds it, with its three BLAS libraries. By hand, where one is
