@@ -698,7 +698,7 @@ pub(super) mod tests {
         let rec = || {
             let r = Rec::new();
             let x = r.input(Ty::F32, &[64]).expect("x");
-            r.out(r.node(Lk::Copy, Ty::F32, &[64], &[(x, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
+            r.out(r.made(Lk::Copy, Ty::F32, &[64], &[(x, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
             (r, x)
         };
         // plans run with a feed and with none, read, moved and run again, a one-off and two chunks; `seen` after each,

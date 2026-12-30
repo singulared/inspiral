@@ -4,14 +4,16 @@
 //! the tensors' addresses are placeholders there, which it may offset within their tensor and pass on, and never reads,
 //! compares or tests. A node's note (the per-layer counts) goes on its first launch (`lower_noted`). The contract is
 //! below, before the builders (ops/); the shape checks are the builders'. Some are made again here
-//! (`stride_of`, `bits`): a launch at a wrong stride or rate would run, and give wrong results without an error.
+//! (`stride_of`, `bits`): a launch at a wrong stride or rate would run, and give wrong results without an error. So
+//! would one of a size cut to the 32 bits its kernel takes, so each goes there through `fits`, `product` or `step`.
 
+use std::any::type_name;
 use std::ffi::c_void;
 
 use super::funnel::{lower_blas, lower_into, lower_noted, Gemm, NoteOp, Sink};
 use super::kernels;
 use super::tensor::{Ty, T};
-use super::{lk::Eff, rec::Tn, rocblas};
+use super::{lk::Eff, rec::{Desc, Tn}, rocblas};
 
 /// A launch: `(sink, output, sources, params)`, called where the plan is finished.
 pub type Lower = fn(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String>;
@@ -43,10 +45,10 @@ pub(super) mod readers {
 /// whole floats or not a u32. A dim of 1 may have any stride, as no row is a step along it.
 fn row_stride(ty: Ty, ne: &[i64; 4], nb: &[usize; 4]) -> Option<u32> {
     if ty != Ty::F32 || nb[0] != 4 { return None; }
-    let (mut stride, mut rows) = (None, 1usize);
+    let (mut stride, mut rows) = (None::<usize>, 1usize);
     for (&n, &b) in ne[1..].iter().zip(&nb[1..]).filter(|&(&n, _)| n != 1 && !ne[1..].contains(&0)) {
-        if b != stride.get_or_insert(b).wrapping_mul(rows) { return None; }
-        rows = rows.wrapping_mul(n as usize);
+        if stride.get_or_insert(b).checked_mul(rows) != Some(b) { return None; }
+        rows = rows.checked_mul(usize::try_from(n).ok()?)?;
     }
     let bytes = stride.unwrap_or(4 * ne[0] as usize);
     if bytes % 4 == 0 { u32::try_from(bytes / 4).ok() } else { None }
@@ -68,32 +70,74 @@ fn bits(trellis: &T) -> Result<u32, String> {
     k.ok_or_else(|| format!("a trellis of {words} words a tile: the kernels take 16K, K a whole number of bits"))
 }
 
-/// Shape and element strides as the copy kernels take them (None if a stride is not a whole number of elements).
-pub fn shape(t: &T) -> Option<([u32; 4], [u32; 4])> {
-    let e = match t.ty { Ty::F32 => 4, Ty::F16 => 2, _ => return None };
-    if t.nb.iter().any(|&nb| nb % e != 0) || t.ne.iter().any(|&n| n <= 0 || n > u32::MAX as i64) { return None; }
-    Some((t.ne.map(|n| n as u32), t.nb.map(|nb| (nb / e) as u32)))
+/// `n` -- a count of elements, rows or heads, or a stride in elements -- in the type a launch takes it in, 32 bits. Err
+/// for one that does not fit: cut to its low word it would launch a part of the work, or reach other elements, and
+/// nothing would say so. No cast in a lowering or a builder cuts a size (`no_size_is_cut`).
+fn fits<N: TryFrom<i64>>(n: i64) -> Result<N, String> {
+    N::try_from(n).map_err(|_| format!("a size of {n}, which the launch's {} does not hold", type_name::<N>()))
 }
+
+/// `fits` of the product of `dims`, the rows of a tensor or its slots. Err where the product itself is past an i64 too.
+fn product<N: TryFrom<i64>>(dims: &[i64]) -> Result<N, String> {
+    let all = dims.iter().try_fold(1i64, |n, &m| n.checked_mul(m));
+    fits(all.ok_or_else(|| format!("a size of the product of {dims:?}, more than an i64 holds"))?)
+}
+
+/// The elements of `size` B from one step along a dim of `n` to the next, `nb` B on. None for a stride that is not
+/// whole elements, or not a u32. A dim of 1 may have any stride, as no step is taken along it (`Desc::permute` leaves
+/// some that only ggml's `int` explains): its low word goes into the launch, whose kernel takes no step by it.
+fn stride_in(n: i64, nb: usize, size: usize) -> Option<u32> {
+    if n <= 1 { return Some((nb / size) as u32); }
+    if nb % size == 0 { u32::try_from(nb / size).ok() } else { None }
+}
+
+/// `stride_in` of a source's or an output's dim `k`, in its own elements, where its launch is made.
+fn step(t: &T, k: usize) -> Result<u32, String> {
+    stride_in(t.ne[k], t.nb[k], t.ty.size()).ok_or_else(|| {
+        format!("dim {k} of {:?} {:?} at strides {:?}: not whole elements apart, or more than a u32 of them", t.ty,
+                t.ne, t.nb)
+    })
+}
+
+/// Whether a launch takes `d`'s dims and strides as they are (`fits`, `stride_in`), for a builder that hands them on.
+fn strided(d: &Desc) -> bool {
+    (0..4).all(|k| fits::<u32>(d.ne[k]).is_ok() && stride_in(d.ne[k], d.nb[k], d.ty.size()).is_some())
+}
+
+/// Shape and element strides as the copy kernels take them. None for a type but f32 and f16, for an empty tensor, for a
+/// stride that is not a whole number of elements, and for a dim, or the stride of a dim of more than 1, past a u32.
+fn shape(ty: Ty, ne: &[i64; 4], nb: &[usize; 4]) -> Option<([u32; 4], [u32; 4])> {
+    let e = match ty { Ty::F32 => 4, Ty::F16 => 2, _ => return None };
+    if nb.iter().any(|&nb| nb % e != 0) || ne.iter().any(|&n| n <= 0) { return None; }
+    let (mut dims, mut strides) = ([0; 4], [0; 4]);
+    for k in 0..4 {
+        (dims[k], strides[k]) = (u32::try_from(ne[k]).ok()?, stride_in(ne[k], nb[k], e)?);
+    }
+    Some((dims, strides))
+}
+
+/// `shape` of a source or an output where its launch is made.
+fn shape_of(t: &T) -> Option<([u32; 4], [u32; 4])> { shape(t.ty, &t.ne, &t.nb) }
 
 pub fn exl3_dequant(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let t = &s[0];
-    lower_into(sink, kernels::exl3_dequant_t(t.u16(), d.u16_mut(), t.ne[2] as u32, t.ne[1] as u32,
-                                             bits(t)?, t.ne[3] as u32))
+    lower_into(sink, kernels::exl3_dequant_t(t.u16(), d.u16_mut(), fits(t.ne[2])?, fits(t.ne[1])?,
+                                             bits(t)?, fits(t.ne[3])?))
 }
 
 pub fn exl3_linear(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let t = &s[1];
-    lower_into(sink, kernels::exl3_linear(d.ne[1] as u32, s[0].f32(), t.u16(), s[2].f32(), s[3].f32(), d.f32_mut(),
-                                          s[5].f32_mut(), s[4].u32_mut(), t.ne[2] as u32, t.ne[1] as u32,
+    lower_into(sink, kernels::exl3_linear(fits(d.ne[1])?, s[0].f32(), t.u16(), s[2].f32(), s[3].f32(), d.f32_mut(),
+                                          s[5].f32_mut(), s[4].u32_mut(), fits(t.ne[2])?, fits(t.ne[1])?,
                                           bits(t)?))
 }
 
 pub fn exl3_linear_ids(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let t = &s[1];
-    let slots = (d.ne[1] * d.ne[2]) as u32;
+    let slots = product(&d.ne[1..3])?;
     lower_into(sink, kernels::exl3_linear_ids(slots, s[0].f32(), t.u16(), s[2].f32(), s[3].f32(), d.f32_mut(),
-                                              s[5].f32_mut(), s[4].u32_mut(), s[6].i32(), t.ne[2] as u32,
-                                              t.ne[1] as u32, bits(t)?, word(p, 0)))
+                                              s[5].f32_mut(), s[4].u32_mut(), s[6].i32(), fits(t.ne[2])?,
+                                              fits(t.ne[1])?, bits(t)?, word(p, 0)))
 }
 
 pub fn exl3_rot(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
@@ -103,102 +147,102 @@ pub fn exl3_rot(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let n = d.ne[0];
     let rows = d.nelements() / n;
     let (y, y16) = if flags & 4 != 0 { (std::ptr::null_mut(), d.u16_mut()) } else { (d.f32_mut(), std::ptr::null_mut()) };
-    lower_into(sink, kernels::exl3_rot(s[0].f32(), pre, post, y, y16, n as u32, rows as u32))
+    lower_into(sink, kernels::exl3_rot(s[0].f32(), pre, post, y, y16, fits(n)?, fits(rows)?))
 }
 
 pub fn exl3_moe_gemm(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let t = &s[1];
-    let slots = (d.ne[1] * d.ne[2]) as u32;
+    let slots = product(&d.ne[1..3])?;
     lower_into(sink, kernels::exl3_moe_gemm(s[0].f32(), t.u16(), s[2].i32(), s[5].f32(), s[6].f32(), s[3].i32_mut(),
-                                            s[4].u16_mut(), d.f32_mut(), slots, t.ne[3] as u32, t.ne[2] as u32,
-                                            t.ne[1] as u32, bits(t)?, word(p, 0), word(p, 1) != 0))
+                                            s[4].u16_mut(), d.f32_mut(), slots, fits(t.ne[3])?, fits(t.ne[2])?,
+                                            fits(t.ne[1])?, bits(t)?, word(p, 0), word(p, 1) != 0))
 }
 
 pub fn hc_mix_part(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let x = &s[0];
-    lower_into(sink, kernels::hc_mix_part(x.f32(), s[1].u16(), d.f32_mut(), x.ne[2] as u32, x.ne[0] as u32))
+    lower_into(sink, kernels::hc_mix_part(x.f32(), s[1].u16(), d.f32_mut(), fits(x.ne[2])?, fits(x.ne[0])?))
 }
 
 pub fn hc_mix_fin(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let x = &s[0];
-    lower_into(sink, kernels::hc_mix_fin(x.f32(), s[1].f32(), s[2].f32(), s[3].f32(), d.f32_mut(), x.ne[2] as u32,
-                                         x.ne[0] as u32, real(p, 0), real(p, 1), word(p, 2)))
+    lower_into(sink, kernels::hc_mix_fin(x.f32(), s[1].f32(), s[2].f32(), s[3].f32(), d.f32_mut(), fits(x.ne[2])?,
+                                         fits(x.ne[0])?, real(p, 0), real(p, 1), word(p, 2)))
 }
 
 pub fn hc_mix(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let x = &s[0];
-    lower_into(sink, kernels::hc_mix(x.f32(), s[1].u16(), s[2].f32(), s[3].f32(), d.f32_mut(), x.ne[2] as u32,
-                                     x.ne[0] as u32, real(p, 0), real(p, 1), word(p, 2)))
+    lower_into(sink, kernels::hc_mix(x.f32(), s[1].u16(), s[2].f32(), s[3].f32(), d.f32_mut(), fits(x.ne[2])?,
+                                     fits(x.ne[0])?, real(p, 0), real(p, 1), word(p, 2)))
 }
 
 pub fn exl3_fold(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let t = &s[0];
-    lower_into(sink, kernels::exl3_fold2(t.u16(), s[1].f32(), s[2].f32(), d.u16_mut(), t.ne[2] as u32, t.ne[1] as u32,
+    lower_into(sink, kernels::exl3_fold2(t.u16(), s[1].f32(), s[2].f32(), d.u16_mut(), fits(t.ne[2])?, fits(t.ne[1])?,
                                          bits(t)?))
 }
 
 pub fn exl3_fold_t(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let t = &s[0];
-    lower_into(sink, kernels::exl3_fold2t(t.u16(), s[1].f32(), s[2].f32(), d.u16_mut(), t.ne[2] as u32,
-                                          t.ne[1] as u32, bits(t)?))
+    lower_into(sink, kernels::exl3_fold2t(t.u16(), s[1].f32(), s[2].f32(), d.u16_mut(), fits(t.ne[2])?,
+                                          fits(t.ne[1])?, bits(t)?))
 }
 
 pub fn rms_norm(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let x = &s[0];
-    let rows = (x.ne[1] * x.ne[2] * x.ne[3]) as u32;
-    lower_into(sink, kernels::rms_norm(x.f32(), s[1].f32(), s[2].f32_or_null(), d.f32_mut(), rows, x.ne[0] as u32,
+    let rows = product(&x.ne[1..])?;
+    lower_into(sink, kernels::rms_norm(x.f32(), s[1].f32(), s[2].f32_or_null(), d.f32_mut(), rows, fits(x.ne[0])?,
                                        stride_of(x)?, real(p, 0)))
 }
 
 pub fn kda_gate(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let (x, a, b) = (&s[0], &s[2], &s[3]);
-    let b_stride = if b.ne[1] == 1 { b.ne[0] as u32 } else { (b.nb[1] / 4) as u32 };
-    lower_into(sink, kernels::kda_gate(x.f32(), s[1].f32(), a.f32(), d.f32_mut(), x.nelements() as u32,
-                                       x.ne[0] as u32, word(p, 0), real(p, 1), b.f32(), b_stride,
-                                       a.nelements() as u32))
+    let b_stride = if b.ne[1] == 1 { fits(b.ne[0])? } else { step(b, 1)? };
+    lower_into(sink, kernels::kda_gate(x.f32(), s[1].f32(), a.f32(), d.f32_mut(), fits(x.nelements())?,
+                                       fits(x.ne[0])?, word(p, 0), real(p, 1), b.f32(), b_stride,
+                                       fits(a.nelements())?))
 }
 
 pub fn l2_norm(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let x = &s[0];
-    let strides = [(x.nb[1] / 4) as u32, (x.nb[2] / 4) as u32, (x.nb[3] / 4) as u32];
-    lower_into(sink, kernels::l2_norm(x.f32(), d.f32_mut(), x.ne[0] as u32, x.ne[1] as u32, x.ne[2] as u32,
-                                      x.ne[3] as u32, strides, real(p, 0)))
+    let strides = [step(x, 1)?, step(x, 2)?, step(x, 3)?];
+    lower_into(sink, kernels::l2_norm(x.f32(), d.f32_mut(), fits(x.ne[0])?, fits(x.ne[1])?, fits(x.ne[2])?,
+                                      fits(x.ne[3])?, strides, real(p, 0)))
 }
 
 pub fn layer_norm(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let x = &s[0];
-    let strides = [(x.nb[1] / 4) as u32, (x.nb[2] / 4) as u32, (x.nb[3] / 4) as u32];
-    lower_into(sink, kernels::layer_norm(x.f32(), s[1].f32(), s[2].f32(), d.f32_mut(), x.ne[0] as u32, x.ne[1] as u32,
-                                         x.ne[2] as u32, x.ne[3] as u32, strides, real(p, 0)))
+    let strides = [step(x, 1)?, step(x, 2)?, step(x, 3)?];
+    lower_into(sink, kernels::layer_norm(x.f32(), s[1].f32(), s[2].f32(), d.f32_mut(), fits(x.ne[0])?, fits(x.ne[1])?,
+                                         fits(x.ne[2])?, fits(x.ne[3])?, strides, real(p, 0)))
 }
 
 pub fn rms_norm_pair(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let (x0, x1) = (&s[0], &s[2]);
-    lower_into(sink, kernels::rms_norm_pair(x0.f32(), s[1].f32(), x1.f32(), s[3].f32(), d.f32_mut(), d.ne[1] as u32,
-                                            x0.ne[0] as u32, stride_of(x0)?, stride_of(x1)?,
+    lower_into(sink, kernels::rms_norm_pair(x0.f32(), s[1].f32(), x1.f32(), s[3].f32(), d.f32_mut(), fits(d.ne[1])?,
+                                            fits(x0.ne[0])?, stride_of(x0)?, stride_of(x1)?,
                                             real(p, 0)))
 }
 
 pub fn embed_q8(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let (t, ids) = (&s[0], &s[1]);
-    lower_into(sink, kernels::embed_q8(t.data as *const u8, t.nb[1] as u32, ids.i32(), d.f32_mut(), d.ne[2] as u32,
-                                       d.ne[0] as u32, d.ne[1] as u32))
+    lower_into(sink, kernels::embed_q8(t.data as *const u8, fits(t.nb[1] as i64)?, ids.i32(), d.f32_mut(),
+                                       fits(d.ne[2])?, fits(d.ne[0])?, fits(d.ne[1])?))
 }
 
 pub fn hc_mean(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let x = &s[0];
-    lower_into(sink, kernels::hc_mean(x.f32(), d.f32_mut(), x.ne[0] as u32, x.ne[1] as u32,
-                                      (x.ne[2] * x.ne[3]) as u32))
+    lower_into(sink, kernels::hc_mean(x.f32(), d.f32_mut(), fits(x.ne[0])?, fits(x.ne[1])?,
+                                      product(&x.ne[2..])?))
 }
 
 pub fn add(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
-    lower_into(sink, kernels::add_f32(s[0].f32(), s[1].f32(), d.f32_mut(), d.nelements() as u32))
+    lower_into(sink, kernels::add_f32(s[0].f32(), s[1].f32(), d.f32_mut(), fits(d.nelements())?))
 }
 
 pub fn gather_rows(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let (x, idx) = (&s[0], &s[1]);
-    let stride = if x.ne[1] == 1 { x.ne[0] as u32 } else { (x.nb[1] / x.nb[0]) as u32 };
-    for g in kernels::gather_rows(x.data, idx.i32(), d.f32_mut(), x.ne[0] as u32, d.ne[1] as u32, stride,
+    let stride = if x.ne[1] == 1 { fits(x.ne[0])? } else { step(x, 1)? };
+    for g in kernels::gather_rows(x.data, idx.i32(), d.f32_mut(), fits(x.ne[0])?, fits(d.ne[1])?, stride,
                                   x.ty == Ty::F16)? {
         lower_into(sink, g)?;
     }
@@ -210,15 +254,16 @@ pub fn sgemm(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let f = |nb: usize| (nb / 4) as i64;
     // ggml: the batch stride of a is s02 (s03 when ne02 == 1), of b s12 (s13 when ne12 == 1)
     let (sa, sb) = (if a.ne[2] == 1 { f(a.nb[3]) } else { f(a.nb[2]) }, if b.ne[2] == 1 { f(b.nb[3]) } else { f(b.nb[2]) });
-    let gemm = Gemm::Hip { half: false, m: a.ne[1] as i32, n: b.ne[1] as i32, k: a.ne[0] as i32, lda: f(a.nb[1]) as i32,
-                           stride_a: sa, ldb: f(b.nb[1]) as i32, stride_b: sb, batch: b.ne[2] as i32 };
+    let gemm = Gemm::Hip { half: false, m: fits(a.ne[1])?, n: fits(b.ne[1])?, k: fits(a.ne[0])?,
+                           lda: fits(f(a.nb[1]))?, stride_a: sa, ldb: fits(f(b.nb[1]))?, stride_b: sb,
+                           batch: fits(b.ne[2])? };
     lower_blas(sink, gemm, a.data, b.data, d.data)
 }
 
 pub fn to_f16(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let x = &s[0];
-    lower_into(sink, kernels::permute3_h(x.f32(), d.u16_mut(), [x.ne[0] as u32, x.ne[1] as u32, x.ne[2] as u32],
-                                         [(x.nb[0] / 4) as u32, (x.nb[1] / 4) as u32, (x.nb[2] / 4) as u32]))
+    lower_into(sink, kernels::permute3_h(x.f32(), d.u16_mut(), [fits(x.ne[0])?, fits(x.ne[1])?, fits(x.ne[2])?],
+                                         [step(x, 0)?, step(x, 1)?, step(x, 2)?]))
 }
 
 pub fn hgemm(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
@@ -226,137 +271,134 @@ pub fn hgemm(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let (k, m, n, b) = (w.ne[0], w.ne[1], x.ne[1], x.ne[2]);
     // ggml: A's batch stride s02 (s03 when ne02 == 1), B contiguous after its conversion
     let sa = if w.ne[2] == 1 { w.nb[3] / 2 } else { w.nb[2] / 2 } as i64;
-    let gemm = Gemm::Hip { half: true, m: m as i32, n: n as i32, k: k as i32, lda: (w.nb[1] / 2) as i32, stride_a: sa,
-                           ldb: k as i32, stride_b: k * n, batch: b as i32 };
+    let gemm = Gemm::Hip { half: true, m: fits(m)?, n: fits(n)?, k: fits(k)?, lda: fits((w.nb[1] / 2) as i64)?,
+                           stride_a: sa, ldb: fits(k)?, stride_b: k * n, batch: fits(b)? };
     lower_blas(sink, gemm, w.data, x.data, d.data)
 }
 
 pub fn copy(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let a = &s[0];
-    let ((nx, sx), (ny, sy)) = (shape(a).ok_or("copy: x's shape")?, shape(d).ok_or("copy: y's shape")?);
+    let ((nx, sx), (ny, sy)) = (shape_of(a).ok_or("copy: x's shape")?, shape_of(d).ok_or("copy: y's shape")?);
     lower_into(sink, kernels::copy(a.data, a.ty == Ty::F16, nx, sx, d.data, d.ty == Ty::F16, ny, sy))
 }
 
 pub fn set_rows(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let (b, idx) = (&s[1], &s[2]);
-    let (ie, ye) = (if idx.ty == Ty::I64 { 8 } else { 4 }, if d.ty == Ty::F16 { 2 } else { 4 });
-    lower_into(sink, kernels::set_rows(b.f32(), idx.data, ie == 8, d.data, ye == 2, b.ne.map(|n| n as u32),
-                                       [(b.nb[1] / 4) as u32, (b.nb[2] / 4) as u32, (b.nb[3] / 4) as u32],
-                                       [idx.ne[1] as u32, idx.ne[2] as u32],
-                                       [(idx.nb[0] / ie) as u32, (idx.nb[1] / ie) as u32, (idx.nb[2] / ie) as u32],
-                                       [(d.nb[1] / ye) as u32, (d.nb[2] / ye) as u32, (d.nb[3] / ye) as u32]))
+    lower_into(sink, kernels::set_rows(b.f32(), idx.data, idx.ty == Ty::I64, d.data, d.ty == Ty::F16,
+                                       [fits(b.ne[0])?, fits(b.ne[1])?, fits(b.ne[2])?, fits(b.ne[3])?],
+                                       [step(b, 1)?, step(b, 2)?, step(b, 3)?],
+                                       [fits(idx.ne[1])?, fits(idx.ne[2])?],
+                                       [step(idx, 0)?, step(idx, 1)?, step(idx, 2)?],
+                                       [step(d, 1)?, step(d, 2)?, step(d, 3)?]))
 }
 
 pub fn scale(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
-    lower_into(sink, kernels::scale(s[0].f32(), d.f32_mut(), real(p, 0), 0.0, s[0].nelements() as u32))
+    lower_into(sink, kernels::scale(s[0].f32(), d.f32_mut(), real(p, 0), 0.0, fits(s[0].nelements())?))
 }
 
 pub fn mmv(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let (w, x) = (&s[0], &s[1]);
-    let ts = if w.ty == Ty::F16 { 2 } else { 4 };
-    let strides = [(w.nb[1] / ts) as u32, (x.nb[1] / 4) as u32, (d.nb[1] / 4) as u32, (w.nb[2] / ts) as u32, (x.nb[2] / 4) as u32,
-                   (d.nb[2] / 4) as u32];
-    lower_into(sink, kernels::mmv(ts == 2, w.data, x.f32(), d.f32_mut(), w.ne[0] as u32, w.ne[1] as u32,
-                                  x.ne[1] as u32, x.ne[2] as u32, strides))
+    let strides = [step(w, 1)?, step(x, 1)?, step(d, 1)?, step(w, 2)?, step(x, 2)?, step(d, 2)?];
+    lower_into(sink, kernels::mmv(w.ty == Ty::F16, w.data, x.f32(), d.f32_mut(), fits(w.ne[0])?, fits(w.ne[1])?,
+                                  fits(x.ne[1])?, fits(x.ne[2])?, strides))
 }
 
 pub fn widen(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
-    lower_into(sink, kernels::widen_h(s[0].u16(), d.f32_mut(), s[0].nelements() as u32))
+    lower_into(sink, kernels::widen_h(s[0].u16(), d.f32_mut(), fits(s[0].nelements())?))
 }
 
 pub fn softmax_rows(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let (x, m) = (&s[0], &s[1]);
-    lower_into(sink, kernels::softmax_rows(x.f32(), m.f32(), d.f32_mut(), (x.ne[1] * x.ne[2] * x.ne[3]) as u32,
-                                           x.ne[0] as u32, word(p, 1), stride_of(m)?, real(p, 0)))
+    lower_into(sink, kernels::softmax_rows(x.f32(), m.f32(), d.f32_mut(), product(&x.ne[1..])?,
+                                           fits(x.ne[0])?, word(p, 1), stride_of(m)?, real(p, 0)))
 }
 
 pub fn cont(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let x = &s[0];
-    let f = |nb: usize| (nb / 4) as u32;
     // the transpose of a contiguous [ne1, ne0, ne2] (a permute of its first two axes): through LDS tiles, both sides
     // coalesced, where the plain copy would read one float per 4·ne1 bytes
     if x.nb[1] == 4 && x.nb[0] == 4 * x.ne[1] as usize && x.nb[2] == x.nb[0] * x.ne[0] as usize {
-        return lower_into(sink, kernels::transpose(x.f32(), d.f32_mut(), x.ne[1] as u32, x.ne[0] as u32,
-                                                   x.ne[2] as u32));
+        return lower_into(sink, kernels::transpose(x.f32(), d.f32_mut(), fits(x.ne[1])?, fits(x.ne[0])?,
+                                                   fits(x.ne[2])?));
     }
-    lower_into(sink, kernels::permute3(x.f32(), d.f32_mut(), [x.ne[0] as u32, x.ne[1] as u32, x.ne[2] as u32],
-                                       [f(x.nb[0]), f(x.nb[1]), f(x.nb[2])]))
+    lower_into(sink, kernels::permute3(x.f32(), d.f32_mut(), [fits(x.ne[0])?, fits(x.ne[1])?, fits(x.ne[2])?],
+                                       [step(x, 0)?, step(x, 1)?, step(x, 2)?]))
 }
 
 pub fn concat_rows(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let (a, b) = (&s[0], &s[1]);
-    let ((na, sa), (nb, sb)) = (shape(a).ok_or("concat_rows: a's shape")?, shape(b).ok_or("concat_rows: b's shape")?);
-    let row = d.ne[0] as u32;
-    let part = |n: [u32; 4]| ([n[0], n[1], 1, 1], [1, row, row * n[1], row * n[1]]);
+    let (na, sa) = shape_of(a).ok_or("concat_rows: a's shape")?;
+    let (nb, sb) = shape_of(b).ok_or("concat_rows: b's shape")?;
+    let row: u32 = fits(d.ne[0])?;
+    // the strides of its two dims of 1 are read by nothing, and may wrap
+    let part = |n: [u32; 4]| ([n[0], n[1], 1, 1], [1, row, row.wrapping_mul(n[1]), row.wrapping_mul(n[1])]);
     let (ya, yb) = (part(na), part(nb));
     let y = d.f32_mut();
     lower_into(sink, kernels::copy(a.data, false, na, sa, y as *mut c_void, false, ya.0, ya.1))?;
-    lower_into(sink, kernels::copy(b.data, false, nb, sb, y.wrapping_add((row * na[1]) as usize) as *mut c_void,
+    lower_into(sink, kernels::copy(b.data, false, nb, sb, y.wrapping_add(row as usize * na[1] as usize) as *mut c_void,
                                    false, yb.0, yb.1))
 }
 
 pub fn sel_expand(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let sel = &s[0];
     lower_into(sink, kernels::sel_expand(word(p, 0) as usize, sel.i32(), s[1].i32(), s[6].f32_or_null(), s[2].f32(),
-                                         s[3].i32(), s[4].f32(), s[5].f32(), d.u32_mut(), sel.ne[0] as u32,
-                                         word(p, 1), d.ne[1] as u32))
+                                         s[3].i32(), s[4].f32(), s[5].f32(), d.u32_mut(), fits(sel.ne[0])?,
+                                         word(p, 1), fits(d.ne[1])?))
 }
 
 pub fn gdn_scan(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let (q, v, b) = (&s[0], &s[2], &s[4]);
-    let f = |nb: usize| (nb / 4) as u32;
-    let strides = [f(q.nb[1]), f(q.nb[2]), f(v.nb[1]), f(v.nb[2]), f(b.nb[1]), f(b.nb[2])];
+    let strides = [step(q, 1)?, step(q, 2)?, step(v, 1)?, step(v, 2)?, step(b, 1)?, step(b, 2)?];
     let scale = 1.0f32 / (v.ne[0] as f32).sqrt();             // ggml's `1.0f / sqrtf((float) S_v)`
     lower_into(sink, kernels::gdn_scan(q.f32(), s[1].f32(), v.f32(), s[3].f32(), b.f32(), s[5].f32(), d.f32_mut(),
-                                       v.ne[1] as u32, v.ne[2] as u32, strides, scale, word(p, 0)))
+                                       fits(v.ne[1])?, fits(v.ne[2])?, strides, scale, word(p, 0)))
 }
 
 pub fn indexer_pool(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
-    lower_into(sink, kernels::indexer_pool(s[0].u16(), s[1].u16(), (s[0].nb[1] / 2) as u32, s[2].f32(), s[3].i32(),
-                                           d.f32_mut(), d.ne[0] as u32, d.ne[1] as u32))
+    lower_into(sink, kernels::indexer_pool(s[0].u16(), s[1].u16(), step(&s[0], 1)?, s[2].f32(), s[3].i32(),
+                                           d.f32_mut(), fits(d.ne[0])?, fits(d.ne[1])?))
 }
 
 pub fn kda_conv_win(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let win = &s[0];
-    lower_into(sink, kernels::kda_conv_win(win.f32(), s[1].f32(), d.f32_mut(), win.ne[1] as u32, win.ne[2] as u32))
+    lower_into(sink, kernels::kda_conv_win(win.f32(), s[1].f32(), d.f32_mut(), fits(win.ne[1])?, fits(win.ne[2])?))
 }
 
 pub fn kda_conv(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let x = &s[0];
-    lower_into(sink, kernels::kda_conv(x.data, s[1].f32(), s[2].f32(), d.f32_mut(), d.ne[0] as u32, d.ne[1] as u32,
+    lower_into(sink, kernels::kda_conv(x.data, s[1].f32(), s[2].f32(), d.f32_mut(), fits(d.ne[0])?, fits(d.ne[1])?,
                                        x.ty == Ty::F16))
 }
 
 pub fn kda_keep(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let x = &s[0];
-    lower_into(sink, kernels::kda_keep(x.data, s[1].f32(), d.f32_mut(), x.ne[0] as u32, word(p, 0),
+    lower_into(sink, kernels::kda_keep(x.data, s[1].f32(), d.f32_mut(), fits(x.ne[0])?, word(p, 0),
                                        x.ty == Ty::F16))
 }
 
 pub fn hc_post(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let (x, r, p, cb) = (&s[0], &s[1], &s[2], &s[3]);
-    let es = x.ty.size();
-    let f = |nb: usize| (nb / 4) as u32;
-    let strides = [(x.nb[1] / es) as u32, f(r.nb[1]), f(r.nb[2]), f(p.nb[0]), f(p.nb[1]), f(cb.nb[0]), f(cb.nb[1]), f(cb.nb[2])];
-    lower_into(sink, kernels::hc_post(x.data, r.f32(), p.f32(), cb.f32(), d.f32_mut(), r.ne[0] as u32, r.ne[1] as u32,
-                                      r.ne[2] as u32, strides, x.ty == Ty::F16))
+    let strides = [step(x, 1)?, step(r, 1)?, step(r, 2)?, step(p, 0)?, step(p, 1)?, step(cb, 0)?, step(cb, 1)?,
+                   step(cb, 2)?];
+    lower_into(sink, kernels::hc_post(x.data, r.f32(), p.f32(), cb.f32(), d.f32_mut(), fits(r.ne[0])?, fits(r.ne[1])?,
+                                      fits(r.ne[2])?, strides, x.ty == Ty::F16))
 }
 
 pub fn moe_router(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let x = &s[0];
-    let rows = (x.ne[1] * x.ne[2] * x.ne[3]) as u32;
+    let rows = product(&x.ne[1..])?;
     lower_into(sink, kernels::moe_router(x.f32(), s[1].f32(), d.u32_mut(), rows, word(p, 0), real(p, 1), real(p, 2),
                                          d.ty == Ty::I32))
 }
 
 pub fn moe_combine(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
     let x = &s[0];
-    lower_into(sink, kernels::moe_combine(x.f32(), s[1].f32(), s[2].f32_or_null(), d.f32_mut(), x.ne[0] as u32,
-                                          x.ne[1] as u32, (x.ne[2] * x.ne[3]) as u32))
+    lower_into(sink, kernels::moe_combine(x.f32(), s[1].f32(), s[2].f32_or_null(), d.f32_mut(), fits(x.ne[0])?,
+                                          fits(x.ne[1])?, product(&x.ne[2..])?))
 }
 
 pub fn swiglu(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
-    lower_into(sink, kernels::swiglu(s[0].data, s[1].data, d.data, d.nelements() as u32, real(p, 0),
+    lower_into(sink, kernels::swiglu(s[0].data, s[1].data, d.data, fits(d.nelements())?, real(p, 0),
                                      d.ty == Ty::F16))
 }
 
@@ -372,7 +414,7 @@ pub fn dense_gemm_rb(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String>
     let (nn, f32acc) = (p[0] != 0, p[1] != 0);
     let (k, n) = if nn { (w.ne[1], w.ne[0]) } else { (w.ne[0], w.ne[1]) };
     let m = x.nelements().checked_div(k).ok_or("dense_gemm_rb: a weight of no inputs")?;
-    let g = rocblas::Gemm { k: k as i32, n: n as i32, m: m as i32, ldx: k as i32, out: rocblas::F16,
+    let g = rocblas::Gemm { k: fits(k)?, n: fits(n)?, m: fits(m)?, ldx: fits(k)?, out: rocblas::F16,
                             compute: if f32acc { rocblas::F32 } else { rocblas::F16 }, w_nk: nn };
     lower_blas(sink, Gemm::Roc(g), w.data, x.data, d.data)
 }
@@ -381,51 +423,51 @@ pub fn exl3_moe_gu(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let t = &s[2];
     // the launches take gate's dims and K for up's trellis too
     if s[3].ne != t.ne { return Err(format!("exl3_moe_gu: gate's trellis {:?} and up's {:?}", t.ne, s[3].ne)); }
-    let slots = (d.ne[1] * d.ne[2]) as u32;
+    let slots = product(&d.ne[1..3])?;
     lower_into(sink, kernels::exl3_moe_gu(s[0].f32(), s[1].i32(), [s[2].u16(), s[3].u16()], [s[4].f32(), s[5].f32()],
                                           [s[6].f32(), s[7].f32()], s[8].i32_mut(), s[9].u16_mut(), d.f32_mut(), slots,
-                                          t.ne[3] as u32, t.ne[2] as u32, t.ne[1] as u32, bits(t)?,
+                                          fits(t.ne[3])?, fits(t.ne[2])?, fits(t.ne[1])?, bits(t)?,
                                           word(p, 0)))
 }
 
 pub fn exl3_moe_down(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let t = &s[2];
-    let slots = (d.ne[1] * d.ne[2]) as u32;
+    let slots = product(&d.ne[1..3])?;
     lower_into(sink, kernels::exl3_moe_down(s[0].f32(), s[1].i32(), t.u16(), s[3].f32(), s[4].f32(), s[5].i32(),
-                                            s[6].u16_mut(), d.f32_mut(), slots, t.ne[3] as u32, t.ne[2] as u32,
-                                            t.ne[1] as u32, bits(t)?, real(p, 0)))
+                                            s[6].u16_mut(), d.f32_mut(), slots, fits(t.ne[3])?, fits(t.ne[2])?,
+                                            fits(t.ne[1])?, bits(t)?, real(p, 0)))
 }
 
 pub fn sparse_attn(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
-    let attn = kernels::sparse_attn(d.f32_mut(), s[0].f32(), s[1].u16(), s[2].i32(), s[3].f32(), s[2].ne[0] as i32,
-                                    s[0].ne[1] as i32, s[0].ne[2] as i32, real(p, 0));
+    let attn = kernels::sparse_attn(d.f32_mut(), s[0].f32(), s[1].u16(), s[2].i32(), s[3].f32(), fits(s[2].ne[0])?,
+                                    fits(s[0].ne[1])?, fits(s[0].ne[2])?, real(p, 0));
     lower_noted(sink, attn, NoteOp::SparseAttn, word(p, 1))
 }
 
 pub fn sparse_attn_wmma(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let attn = kernels::sparse_attn_wmma(d.f32_mut(), s[0].u16(), s[1].u16(), s[2].i32(), s[3].f32(),
-                                         s[2].ne[0] as i32, s[0].ne[2] as i32, real(p, 0));
+                                         fits(s[2].ne[0])?, fits(s[0].ne[2])?, real(p, 0));
     lower_noted(sink, attn, NoteOp::SparseAttn, word(p, 1))
 }
 
 pub fn kda_win(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
-    lower_into(sink, kernels::kda_win(d.f32_mut(), s[0].f32(), s[1].f32(), s[2].i32(), d.ne[2] as u32, d.ne[1] as u32,
-                                      d.ne[0] as u32, word(p, 0)))
+    lower_into(sink, kernels::kda_win(d.f32_mut(), s[0].f32(), s[1].f32(), s[2].i32(), fits(d.ne[2])?, fits(d.ne[1])?,
+                                      fits(d.ne[0])?, word(p, 0)))
 }
 
 pub fn kda_scan(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let (n, h) = (d.ne[0], d.ne[1]);
     let scale = 1.0f32 / (n as f32).sqrt();                 // ggml's `1.0f / sqrtf((float) S_v)`
     let scan = kernels::kda_scan(s[0].f32(), s[1].f32(), s[2].f32(), s[3].f32(), s[4].f32(), s[5].f32_mut(),
-                                 s[6].f32_mut(), d.f32_mut(), s[7].i32(), word(p, 0), h as u32, (n * n * h) as u32,
-                                 scale, (s[2].nb[2] / 4) as u32, word(p, 2));
+                                 s[6].f32_mut(), d.f32_mut(), s[7].i32(), word(p, 0), fits(h)?, product(&[n, n, h])?,
+                                 scale, step(&s[2], 2)?, word(p, 2));
     lower_noted(sink, scan, NoteOp::Kda, word(p, 1))
 }
 
 pub fn kda_put(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let _ = d;
     lower_into(sink, kernels::kda_put(s[0].f32_mut(), s[1].f32_mut(), s[2].f32(), s[3].f32(), s[4].i32(), word(p, 0),
-                                      s[3].ne[1] as u32, s[3].ne[0] as u32, word(p, 1), word(p, 2) != 0))
+                                      fits(s[3].ne[1])?, fits(s[3].ne[0])?, word(p, 1), word(p, 2) != 0))
 }
 
 /// The indexer node's parameters, 20 of the 48 bytes: the top k, the prefill kernel's splits, the layer (for the
@@ -448,7 +490,7 @@ impl LidParams {
 
 pub fn lid_wmma(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let LidParams { k, layer, decode, p_slot: w, .. } = LidParams::from_bytes(p);
-    let t = s[0].ne[1] as u32;
+    let t = fits(s[0].ne[1])?;
     let slabs = kernels::lid_wmma_select(s[0].f32(), s[1].u16(), s[2].f32(), s[3].f32(), w, t, k, s[4].f32_mut(),
                                          d.i32_mut(), s[5].data as *const u32, !decode);
     // the node counts once, on its first launch
@@ -461,7 +503,7 @@ pub fn lid_wmma(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
 pub fn lid(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let LidParams { k, splits, layer, decode, p_slot: w } = LidParams::from_bytes(p);
     let (q, cache, hw, pos, scratch) = (s[0].f32(), s[1].u16(), s[2].f32(), s[3].f32(), s[4].data);
-    let t = s[0].ne[1] as u32;
+    let t = fits(s[0].ne[1])?;
     // host-only checks, no sync: a width past the cache, or a plane not sized for it, would read or write out of bounds
     if w == 0 || w as i64 > s[1].ne[1] || (decode && s[4].nelements() != w as i64 * t as i64) {
         return Err(format!("width {w} pools, a cache of {} rows, a scratch of {} for {t} queries", s[1].ne[1], s[4].nelements()));
@@ -497,8 +539,11 @@ pub fn lid(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
 // which are there only when the plan runs. Some kernels take an index from there and use it as it is, so a wrong one
 // reads or writes other memory. The builders of those have a `# Safety` text that says which values the index may have.
 // Their caller answers for that in every run of the plan, whatever the run is fed. A rule whose breach gives wrong
-// numbers and stays inside the sources is in the builder's own text, not under `# Safety`. No such text means that no
-// rule is known: those builders are `unsafe` until each one's checks have been shown to be enough.
+// numbers and stays inside the sources is in the builder's own text, not under `# Safety`.
+//
+// `Rec::node`, which records a launch, is `unsafe`: its condition is that the launch stays inside the extents that its
+// tensors declare. A safe builder shows that its checks are enough for it, in the `SAFETY` text at that call. An
+// `unsafe` builder without a `# Safety` text has no known rule: it stays `unsafe` until that is shown for it too.
 //
 // A builder makes its node through the recorder: `Rec::node` with the typed launch (`Lk`, whose params are the bytes
 // that the launch reads by position), what the launch does to each source (`Eff`) and to its output (`DstEff`), where
@@ -565,8 +610,11 @@ mod lk {
     use std::collections::{BTreeSet, HashMap};
     use std::fmt::{Display, Write};
     use std::hint::black_box;
+    use std::iter::once;
     use std::num::NonZeroU64;
     use std::ptr::{null_mut, without_provenance_mut};
+
+    use inspiral_kernel_abi::indexer_pool::KP;
 
     use super::blas::{dense_gemm, dense_gemm_rb, hgemm, mm_f16, sgemm};
     use super::counters::Exl3Counters;
@@ -582,13 +630,14 @@ mod lk {
     use super::weights::{Exl3Dims, Exl3Matrix, Exl3Stack};
     use crate::SOURCES;
     use crate::exec::{Op as TapeOp, Step, NONE};
-    use crate::funnel::tapped;
+    use crate::funnel::{tapped, Dispatch};
+    use crate::kernels;
     use crate::lk::{DstEff, Eff, Lk};
     use crate::ops::LidParams;
     use crate::ops::readers::launches;
     use crate::rec::{digests, golden, passed_as_declared, Desc, DevPtr, Ext, ExtKey, Import, Mem, Name, Op, Out, PlanId,
                      Planned, Rec, Tn};
-    use crate::tests::{engine_thread, tally};
+    use crate::tests::{engine_thread, non_test, tally};
     use crate::tensor::{MAX_SRC, T};
     use crate::tensor::Ty::{self, F16, F32, I16, I32, I64, I8, Q8_0};
 
@@ -909,14 +958,14 @@ mod lk {
                           n=exl3_fold_t" },
             Case { what: "rms_norm over rows of a wider tensor", run: Run::Here, lks: &[Lk::RmsNorm { eps: 1e-6 }],
                    decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let all = b.t("all", F32, &[80, 30]);
                        let (x, w) = (b.rows("x", all, &[64, 3, 5, 2], 320, 48), b.t("w", F32, &[16, 4]));
                        rms_norm(&b.r, x, w, 1e-6)
                    },
                    line: "rms_norm p=bd378635 d=F32[64,3,5,2][4,256,768,3840] s0=x s1=w v=- n=rms_norm" },
             Case { what: "rms_norm_gate", run: Run::Here, lks: &[Lk::RmsNorm { eps: 3e-6 }], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let (x, w) = (b.t("x", F32, &[64, 3, 5, 2]), b.t("w", F32, &[16, 4]));
                        let gate = b.t("gate", F32, &[64, 3, 5, 2]);
                        rms_norm_gate(&b.r, x, w, gate, 3e-6)
@@ -924,7 +973,7 @@ mod lk {
                    line: "rms_norm p=9c534936 d=F32[64,3,5,2][4,256,768,3840] s0=x s1=w s2=gate v=- n=rms_norm_gate" },
             Case { what: "rms_norm of one row of a wider tensor", run: Run::Here, lks: &[Lk::RmsNorm { eps: 1e-6 }],
                    decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let all = b.t("all", F32, &[80, 3]);
                        let (x, w) = (b.rows("x", all, &[48], 320, 16), b.t("w", F32, &[6, 8]));
                        rms_norm(&b.r, x, w, 1e-6)
@@ -932,7 +981,7 @@ mod lk {
                    line: "rms_norm p=bd378635 d=F32[48,1,1,1][4,192,192,192] s0=x s1=w v=- n=rms_norm" },
             Case { what: "rms_norm over one row a plane of a wider tensor", run: Run::Here,
                    lks: &[Lk::RmsNorm { eps: 1e-6 }], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let all = b.t("all", F32, &[80, 11]);
                        let (x, w) = (b.rows("x", all, &[64, 1, 5, 2], 320, 48), b.t("w", F32, &[16, 4]));
                        rms_norm(&b.r, x, w, 1e-6)
@@ -940,14 +989,14 @@ mod lk {
                    line: "rms_norm p=bd378635 d=F32[64,1,5,2][4,256,256,1280] s0=x s1=w v=- n=rms_norm" },
             Case { what: "rms_norm of rows of 1280 columns", run: Run::Here, lks: &[Lk::RmsNorm { eps: 1e-6 }],
                    decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let (x, w) = (b.t("x", F32, &[1280, 3]), b.t("w", F32, &[640, 2]));
                        rms_norm(&b.r, x, w, 1e-6)
                    },
                    line: "rms_norm p=bd378635 d=F32[1280,3,1,1][4,5120,15360,15360] s0=x s1=w v=- n=rms_norm" },
             Case { what: "rms_norm_gate of rows of 1280 columns", run: Run::Here, lks: &[Lk::RmsNorm { eps: 3e-6 }],
                    decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let (x, w) = (b.t("x", F32, &[1280, 3]), b.t("w", F32, &[640, 2]));
                        let gate = b.t("gate", F32, &[1280, 3]);
                        rms_norm_gate(&b.r, x, w, gate, 3e-6)
@@ -987,20 +1036,20 @@ mod lk {
                    line: "kda_gate p=800000000000a0c0 d=F32[8478912,1,1,1][4,33915648,33915648,33915648] s0=x \
                           s1=dt_bias s2=a s3=beta v=- n=kda_gate" },
             Case { what: "l2_norm", run: Run::Here, lks: &[Lk::L2Norm { eps: 1e-12 }], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let x = b.t("x", F32, &[16, 2, 3, 5]);
                        l2_norm(&b.r, x, 1e-12)
                    },
                    line: "l2_norm p=ccbc8c2b d=F32[16,2,3,5][4,64,128,384] s0=x v=- n=l2_norm" },
             Case { what: "layer_norm", run: Run::Here, lks: &[Lk::LayerNorm { eps: 1e-5 }], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let (x, w, bias) = (b.t("x", F32, &[16, 3, 5, 7]), b.t("w", F32, &[8, 2]),
                                            b.t("b", F32, &[2, 8]));
                        layer_norm(&b.r, x, w, bias, 1e-5)
                    },
                    line: "layer_norm p=acc52737 d=F32[16,3,5,7][4,64,192,960] s0=x s1=w s2=b v=- n=layer_norm" },
             Case { what: "rms_norm_pair", run: Run::Here, lks: &[Lk::RmsNormPair { eps: 1e-6 }], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let (x0, w0) = (b.t("x0", F32, &[20, 6, 7, 9]), b.t("w0", F32, &[4, 5]));
                        let (x1, w1) = (b.t("x1", F32, &[20, 14, 27]), b.t("w1", F32, &[5, 4]));
                        rms_norm_pair(&b.r, x0, w0, x1, w1, 1e-6)
@@ -1009,7 +1058,7 @@ mod lk {
                           n=rms_norm_pair" },
             Case { what: "rms_norm_pair over rows of two wider tensors", run: Run::Here,
                    lks: &[Lk::RmsNormPair { eps: 1e-6 }], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let (all0, all1) = (b.t("all0", F32, &[24, 7]), b.t("all1", F32, &[28, 7]));
                        let (x0, w0) = (b.rows("x0", all0, &[20, 6], 96, 8), b.t("w0", F32, &[4, 5]));
                        let (x1, w1) = (b.rows("x1", all1, &[20, 6], 112, 12), b.t("w1", F32, &[5, 4]));
@@ -1019,7 +1068,7 @@ mod lk {
                           n=rms_norm_pair" },
             Case { what: "rms_norm_pair of one row of 1280 columns of wider tensors", run: Run::Here,
                    lks: &[Lk::RmsNormPair { eps: 1e-6 }], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let (all0, all1) = (b.t("all0", F32, &[1300, 2]), b.t("all1", F32, &[1310, 2]));
                        let (x0, w0) = (b.rows("x0", all0, &[1280], 5200, 8), b.t("w0", F32, &[640, 2]));
                        let (x1, w1) = (b.rows("x1", all1, &[1280], 5240, 12), b.t("w1", F32, &[2, 640]));
@@ -1052,7 +1101,7 @@ mod lk {
                    },
                    line: "hc_mean p=- d=F32[4096,1027,1,1][4,16384,16826368,16826368] s0=x v=- n=hc_mean" },
             Case { what: "add", run: Run::Here, lks: &[Lk::Add], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let (x, y) = (b.t("a", F32, &[8, 3, 5, 2]), b.t("b", F32, &[8, 3, 5, 2]));
                        add(&b.r, x, y)
                    },
@@ -1168,39 +1217,39 @@ mod lk {
                    line: "set_rows p=- d=F16[16,10,1,1][2,48,480,480] s0=cache.part s1=rows s2=idx v=cache+96 \
                           n=set_rows" },
             Case { what: "scale", run: Run::Here, lks: &[Lk::Scale { s: 0.125 }], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let a = b.t("a", F32, &[8, 3, 5, 2]);
                        scale(&b.r, a, 0.125)
                    },
                    line: "scale p=0000003e d=F32[8,3,5,2][4,32,96,480] s0=a v=- n=scale" },
             Case { what: "mmv", run: Run::Here, lks: &[Lk::Mmv], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let (w, x) = (b.t("w", F16, &[16, 6, 3]), b.t("x", F32, &[16, 2, 3]));
                        mmv(&b.r, w, x)
                    },
                    line: "mmv p=- d=F32[6,2,3,1][4,24,48,144] s0=w s1=x v=- n=mmv" },
             Case { what: "mmv of an f32 weight", run: Run::Here, lks: &[Lk::Mmv], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let (w, x) = (b.t("w", F32, &[16, 6, 3]), b.t("x", F32, &[16, 2, 3]));
                        mmv(&b.r, w, x)
                    },
                    line: "mmv p=- d=F32[6,2,3,1][4,24,48,144] s0=w s1=x v=- n=mmv" },
             Case { what: "mmv of rows of 130, a wider block", run: Run::Here, lks: &[Lk::Mmv], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let (w, x) = (b.t("w", F16, &[130, 6, 3]), b.t("x", F32, &[130, 2, 3]));
                        mmv(&b.r, w, x)
                    },
                    line: "mmv p=- d=F32[6,2,3,1][4,24,48,144] s0=w s1=x v=- n=mmv" },
             Case { what: "softmax_rows", run: Run::Here, lks: &[Lk::SoftmaxRows { scale: 0.0625, per_mask: 6 }],
                    decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let (x, mask) = (b.t("x", F32, &[16, 3, 4, 5]), b.t("mask", F32, &[20, 11]));
                        softmax_rows(&b.r, x, mask, 0.0625, 6)
                    },
                    line: "softmax_rows p=0000803d06 d=F32[16,3,4,5][4,64,192,768] s0=x s1=mask v=- n=softmax_rows" },
             Case { what: "softmax_rows under mask rows of a wider tensor", run: Run::Here,
                    lks: &[Lk::SoftmaxRows { scale: 0.0625, per_mask: 6 }], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let all = b.t("all", F32, &[24, 12]);
                        let (x, mask) = (b.t("x", F32, &[16, 3, 4, 5]), b.rows("mask", all, &[20, 11], 96, 8));
                        softmax_rows(&b.r, x, mask, 0.0625, 6)
@@ -1208,7 +1257,7 @@ mod lk {
                    line: "softmax_rows p=0000803d06 d=F32[16,3,4,5][4,64,192,768] s0=x s1=mask v=- n=softmax_rows" },
             Case { what: "softmax_rows under one mask row of a wider tensor", run: Run::Here,
                    lks: &[Lk::SoftmaxRows { scale: 0.0625, per_mask: 60 }], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let all = b.t("all", F32, &[24, 3]);
                        let (x, mask) = (b.t("x", F32, &[16, 3, 4, 5]), b.rows("mask", all, &[20], 96, 8));
                        softmax_rows(&b.r, x, mask, 0.0625, 60)
@@ -1441,13 +1490,13 @@ mod lk {
                    },
                    line: "moe_combine p=- d=F32[128,8,1,1][4,512,4096,4096] s0=d s1=w s2=s v=- n=moe_combine" },
             Case { what: "swiglu of f16", run: Run::Here, lks: &[Lk::Swiglu { limit: 7.0 }], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let (g, u) = (b.t("g", F16, &[16, 3, 5, 2]), b.t("u", F16, &[16, 3, 5, 2]));
                        swiglu(&b.r, g, u, 7.0)
                    },
                    line: "swiglu p=0000e040 d=F16[16,3,5,2][2,32,96,480] s0=g s1=u v=- n=swiglu" },
             Case { what: "swiglu of f32", run: Run::Here, lks: &[Lk::Swiglu { limit: 7.0 }], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let (g, u) = (b.t("g", F32, &[16, 3, 5, 2]), b.t("u", F32, &[16, 3, 5, 2]));
                        swiglu(&b.r, g, u, 7.0)
                    },
@@ -2128,10 +2177,20 @@ mod lk {
     /// The builder a case's name begins with
     fn builder(what: &str) -> &str { what.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("") }
 
+    /// The builder that line `l` of ops/ begins, by its first argument, and whether it is `unsafe`
+    fn builder_of(l: &str) -> Option<(&str, bool)> {
+        let (sig, raw) = match l.strip_prefix("pub unsafe fn ") {
+            Some(sig) => (sig, true),
+            None => (l.strip_prefix("pub fn ")?, false),
+        };
+        Some((sig.split_once("(ctx: &Rec, ")?.0, raw))
+    }
+
     /// The builders whose kernels take an index from a tensor's content and use it unchecked: they have a `# Safety`
     /// text, each with the conditions below, and no other builder has one. A builder that loses its rule leaves this
     /// list, and one that gets a rule enters it. The conditions are here word for word, since a wrong bound in a text
-    /// is a caller's bad access: who changes one compares it with the kernel
+    /// is a caller's bad access: who changes one compares it with the kernel. A builder is safe once its checks are
+    /// shown to be enough, each of those listed here with its proof beside its launch
     #[test]
     fn the_unchecked_indices_have_their_rules() {
         let rules: [(&str, &str); 13] = [
@@ -2161,23 +2220,28 @@ mod lk {
             ("sparse_attn_wmma", "In every run, each of `cells` is a row of `kv`: 0 <= cell < `kv`'s dim 1, also \
                                     where `mask` is −inf."),
         ];
-        let (mut found, mut builders) = (Vec::new(), 0);
+        let safe = ["add", "scale", "mmv", "softmax_rows", "swiglu", "rms_norm", "rms_norm_gate", "l2_norm",
+                    "layer_norm", "rms_norm_pair"];
+        let (mut found, mut builders, mut proved) = (Vec::new(), 0, Vec::new());
         for (f, text) in SOURCES.iter().filter(|(f, _)| f.starts_with("ops/")) {
             let mut doc: Vec<&str> = Vec::new();
             for l in text.lines() {
                 if let Some(said) = l.strip_prefix("///") { doc.push(said.trim()); }
                 if l.starts_with("///") || l.starts_with("#[") { continue; }
-                if let Some(sig) = l.strip_prefix("pub unsafe fn ") {
-                    // each is a builder, its first argument spelled as `roundtrip` looks for it
-                    let (name, _) = sig.split_once("(ctx: &Rec, ").unwrap_or_else(|| panic!("{f}: {l}"));
+                // each unsafe one is a builder, its first argument spelled as `roundtrip` looks for it
+                assert!(!l.starts_with("pub unsafe fn ") || builder_of(l).is_some(), "{f}: {l}");
+                if let Some((name, raw)) = builder_of(l) {
                     builders += 1;
+                    if !raw { proved.push(name); }
                     let rule = doc.iter().position(|l| *l == "# Safety").map(|k| doc[k + 1..].join(" "));
+                    assert!(raw || rule.is_none(), "{name}: a rule, and safe");
                     found.extend(rule.map(|rule| (name, rule)));
                 }
                 doc.clear();
             }
         }
         assert_eq!(builders, 52, "the builders read");
+        assert_eq!(proved, safe, "the safe ones");
         assert_eq!(found.iter().map(|(f, _)| *f).collect::<Vec<_>>(), rules.map(|(f, _)| f), "who has a rule");
         for ((f, rule), (_, said)) in found.iter().zip(rules) {
             assert!(rule.contains(said), "{f}'s rule: {rule}\nnot as here: {said}");
@@ -2610,8 +2674,656 @@ mod lk {
         assert!(given > 1000 && none > 10_000, "{given} at one stride, {none} not");
         assert_eq!(super::row_stride(F16, &[20, 1, 1, 1], &[4, 80, 80, 80]), None, "another type");
         assert_eq!(super::row_stride(F32, &[20, 1, 1, 1], &[8, 80, 80, 80]), None, "floats apart");
+        assert_eq!(super::row_stride(F32, &[20, 1 << 62, 2, 1], &[4, 8, 0, 0]), None, "2^65 B on, not 0");
         for (bytes, want) in [((1 << 34) - 4, Some(u32::MAX)), ((1 << 34) + 80, None)] {
             assert_eq!(super::row_stride(F32, &[20, 2, 1, 1], &[4, bytes, 0, 0]), want, "rows {bytes} bytes apart");
+        }
+    }
+
+    /// No lowering cuts a size to 32 bits. Every launch of the table lowered again with one field 2^32 (elements) more,
+    /// a dim of its output or of a source, or the stride of a dim of more than one step: where the launch depends on
+    /// that field, which a few small changes tell, it is refused or another one, never the same, as one with the low
+    /// word would be
+    #[test]
+    fn a_size_past_32_bits_makes_no_launch_of_its_low_word() {
+        const OVER: i64 = 1 << 32;
+        let (mut taken, mut refused, mut cut) = (0, 0, Vec::new());
+        for case in cases() {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let t = (case.call)(&mut b).unwrap_or_else(|e| panic!("{}: {e}", case.what));
+            b.r.sink(t);
+            let mut p = Planned::default();
+            b.r.finish(None, &mut p).expect("a plan");
+            for op in &p.tape().ops {
+                let (d, srcs) = passed(&p, op);
+                let made = |of: &[T]| {
+                    let mut steps = Vec::new();
+                    op.lk.lower()(&mut |m| steps.push(Step::of(m).text()), &of[0], &of[1..], &op.lk.params())
+                        .map(|()| steps)
+                };
+                let all: Vec<T> = once(d).chain(srcs).collect();
+                let as_is = made(&all);
+                if as_is.is_err() { continue; }
+                for (i, k, stride) in (0..all.len()).flat_map(|i| (0..8).map(move |k| (i, k % 4, k > 3))) {
+                    if all[i].data.is_null() || (stride && all[i].ne[k] <= 1) { continue; }
+                    let with = |more: i64| {
+                        let mut of = all.clone();
+                        if stride { of[i].nb[k] += more as usize * of[i].ty.size() } else { of[i].ne[k] += more }
+                        made(&of)
+                    };
+                    if [1, 2, 16, 128].iter().all(|&n| with(n) == as_is) { continue; }
+                    taken += 1;
+                    let made = with(OVER);
+                    if made.is_err() { refused += 1; }
+                    if made == as_is {
+                        let field = if stride { "stride" } else { "dim" };
+                        cut.push(format!("{} {}: {field} {k} of tensor {i}", case.what, op.lk.name()));
+                    }
+                }
+            }
+        }
+        assert!(cut.is_empty(), "cut to 32 bits:\n{}", cut.join("\n"));
+        eprintln!("{taken} fields that a launch depends on, {refused} refused past 32 bits");
+        assert!(taken > 800 && refused > 800, "too few of either");
+    }
+
+    /// The helpers that take a size to a launch's 32 bits, by hand: each at the last value that fits and one past it,
+    /// a product at one past an i64 too, whose low word is 0; and a stride that is not whole elements. A dim of 1 or
+    /// none has its stride's low word, whatever it is: `Rec::permute` leaves one of 2^64 less some there
+    #[test]
+    fn a_size_fits_or_is_refused() {
+        const OVER: i64 = 1 << 32;
+        assert_eq!([0, OVER - 1, OVER, -1].map(|n| super::fits::<u32>(n).ok()), [Some(0), Some(u32::MAX), None, None]);
+        assert_eq!([(1 << 31) - 1, 1 << 31].map(|n| super::fits::<i32>(n).ok()), [Some(i32::MAX), None]);
+        let products: [(&[i64], Option<i64>); 6] = [
+            (&[], Some(1)), (&[3, 5, 7], Some(105)), (&[OVER, 1 << 30], Some(1 << 62)), (&[OVER, OVER], None),
+            (&[OVER, OVER, 0], None), (&[0, OVER], Some(0)),
+        ];
+        for (dims, want) in products {
+            assert_eq!(super::product::<i64>(dims).ok(), want, "{dims:?}");
+            assert_eq!(super::product::<u32>(dims).ok(), want.and_then(|n| u32::try_from(n).ok()), "{dims:?}");
+        }
+        let (most, over) = (4 * (OVER as usize - 1), 4 * OVER as usize);
+        let strides = [(2, 8, Some(2)), (2, 10, None), (2, 0, Some(0)), (2, most, Some(u32::MAX)), (2, over, None),
+                       (2, usize::MAX - 3, None), (1, 10, Some(2)), (1, over + 8, Some(2)),
+                       (1, usize::MAX - 3, Some(u32::MAX)), (0, over + 8, Some(2))];
+        for (n, nb, want) in strides {
+            assert_eq!(super::stride_in(n, nb, 4), want, "{n} at {nb} B");
+            for k in 0..4 {
+                let (mut ne, mut stride) = ([2; 4], [4; 4]);
+                (ne[k], stride[k]) = (n, nb);
+                let (d, t) = (Desc { ty: F32, ne, nb: stride }, T { data: null_mut(), ty: F32, ne, nb: stride });
+                let took = (super::strided(&d), super::step(&t, k).ok());
+                assert_eq!(took, (want.is_some(), want), "dim {k}: {n} at {nb} B");
+                // the copy kernels take no empty tensor, and no part of an element at a dim of 1 either
+                let got = super::shape_of(&t).map(|(n, s)| (n[k] as i64, s[k]));
+                assert_eq!(got, want.filter(|_| n > 0 && nb % 4 == 0).map(|s| (n, s)), "dim {k}: {n} at {nb} B");
+                ne[k] = OVER;
+                assert!(!super::strided(&Desc { ne, ..d }) && super::shape(F32, &ne, &[4; 4]).is_none(), "dim {k}");
+            }
+        }
+    }
+
+    /// The casts to 32 bits in the lowerings and the builders, as text: none of a size, which goes through `fits` and
+    /// `stride_in`. Those here are a bool's, a constant's, and the stride of a dim of 1, which no launch steps along
+    #[test]
+    fn no_size_is_cut() {
+        let mut casts = Vec::new();
+        for (f, text) in SOURCES.iter().filter(|(f, _)| *f == "ops.rs" || f.starts_with("ops/")) {
+            let code = non_test(text).unwrap_or_else(|e| panic!("{f}: {e}"));
+            for ty in ["u32", "i32", "u16", "i16", "u8", "i8"] {
+                let cast = format!(" as {ty}");
+                casts.extend(code.match_indices(&cast).filter(|(at, _)| {
+                    !code[at + cast.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                }).map(|(at, _)| {
+                    let line = code[..at].rfind('\n').map_or(0, |k| k + 1);
+                    let from = code[line..at].rfind([' ', '(', '[']).map_or(line, |k| line + k + 1);
+                    (*f, code[from..at + cast.len()].to_string())
+                }));
+            }
+        }
+        let casts: Vec<(&str, &str)> = casts.iter().map(|(f, cast)| (*f, cast.as_str())).collect();
+        assert_eq!(casts, [("ops.rs", "size) as u32"), ("ops.rs", "self.decode as u32"),
+                           ("ops/kda.rs", "1..=inspiral_kernel_abi::kda_scan::ENTRIES as u32")]);
+    }
+
+    /// The safe builders at the edge of 32 bits: a count, a dim, a stride of 2^32 − 1 is built, one more is the
+    /// builder's Err. Built, a stride lowers, and so does a count along the grid's y; one along x is more threads than
+    /// a launch takes, and its lowering's Err. And mmv's F16 weight at 4 B, not at 2, from its root's address on
+    #[test]
+    fn safe_builders_refuse_what_a_launch_cannot_take() {
+        const MOST: i64 = u32::MAX as i64;
+        type Call = fn(&mut Tensors, i64) -> Result<Tn, String>;
+        // rows `n` floats apart
+        fn apart(b: &mut Tensors, ty: Ty, ne: [i64; 4], dim: usize, n: i64) -> Tn {
+            let all = b.t("all", ty, &[1 << 36]);
+            let row = ty.size() * ne[0] as usize;
+            let mut nb = [row, row * ne[1] as usize, row * (ne[1] * ne[2]) as usize];
+            nb[dim - 1] = n as usize * ty.size();
+            b.strided("rows", all, ne, nb)
+        }
+        let calls: [(&str, Call); 21] = [
+            ("elem::add: ", |b, n| { let x = b.t("x", F32, &[n]); add(&b.r, x, x) }),
+            ("elem::scale: ", |b, n| { let x = b.t("x", F32, &[n]); scale(&b.r, x, 2.0) }),
+            ("elem::swiglu: ", |b, n| { let x = b.t("x", F32, &[n]); swiglu(&b.r, x, x, 1.0) }),
+            ("elem::swiglu: ", |b, n| { let x = b.t("x", F16, &[n]); swiglu(&b.r, x, x, 1.0) }),
+            ("elem::softmax_rows: ", |b, n| { let x = b.t("x", F32, &[1, n]); softmax_rows(&b.r, x, x, 1.0, 1) }),
+            ("elem::softmax_rows: ", |b, n| {
+                let (x, m) = (b.t("x", F32, &[1, n]), b.t("m", F32, &[1]));
+                softmax_rows(&b.r, x, m, 1.0, n)
+            }),
+            ("elem::softmax_rows: ", |b, n| {
+                let (x, m) = (b.t("x", F32, &[8, 2]), apart(b, F32, [8, 2, 1, 1], 1, n));
+                softmax_rows(&b.r, x, m, 1.0, 1)
+            }),
+            ("norm::rms_norm: ", |b, n| {
+                let (x, w) = (b.t("x", F32, &[1, n]), b.t("w", F32, &[1]));
+                rms_norm(&b.r, x, w, 1e-6)
+            }),
+            ("norm::rms_norm: ", |b, n| { let x = b.t("x", F32, &[n]); rms_norm_gate(&b.r, x, x, x, 1e-6) }),
+            ("norm::rms_norm: ", |b, n| {
+                let (x, w) = (apart(b, F32, [8, 2, 1, 1], 1, n), b.t("w", F32, &[8]));
+                rms_norm(&b.r, x, w, 1e-6)
+            }),
+            ("norm::rms_norm_pair: ", |b, n| {
+                let (x, w) = (b.t("x", F32, &[1, n]), b.t("w", F32, &[1]));
+                rms_norm_pair(&b.r, x, w, x, w, 1e-6)
+            }),
+            ("norm::rms_norm_pair: ", |b, n| {
+                let (x, y, w) = (b.t("x", F32, &[8, 2]), apart(b, F32, [8, 2, 1, 1], 1, n), b.t("w", F32, &[8]));
+                rms_norm_pair(&b.r, x, w, y, w, 1e-6)
+            }),
+            ("norm::l2_norm: ", |b, n| { let x = b.t("x", F32, &[1, n]); l2_norm(&b.r, x, 1e-6) }),
+            ("norm::l2_norm: ", |b, n| { let x = apart(b, F32, [8, 2, 2, 2], 1, n); l2_norm(&b.r, x, 1e-6) }),
+            ("norm::l2_norm: ", |b, n| { let x = apart(b, F32, [8, 2, 2, 2], 3, n); l2_norm(&b.r, x, 1e-6) }),
+            ("norm::layer_norm: ", |b, n| {
+                let (x, w) = (b.t("x", F32, &[1, 1, n]), b.t("w", F32, &[1]));
+                layer_norm(&b.r, x, w, w, 1e-6)
+            }),
+            ("norm::layer_norm: ", |b, n| {
+                let (x, w) = (apart(b, F32, [8, 2, 2, 2], 2, n), b.t("w", F32, &[8]));
+                layer_norm(&b.r, x, w, w, 1e-6)
+            }),
+            // m rows
+            ("elem::mmv: ", |b, n| { let (w, x) = (b.t("w", F16, &[2, n]), b.t("x", F32, &[2, 1])); mmv(&b.r, w, x) }),
+            // strides, even: 2^32 - 2 and 2^32
+            ("elem::mmv: ", |b, n| {
+                let (w, x) = (apart(b, F16, [8, 2, 2, 1], 1, n - n % 2), b.t("x", F32, &[8, 1, 2]));
+                mmv(&b.r, w, x)
+            }),
+            ("elem::mmv: ", |b, n| {
+                let (w, x) = (b.t("w", F16, &[8, 2, 2]), apart(b, F32, [8, 2, 2, 1], 1, n - n % 2));
+                mmv(&b.r, w, x)
+            }),
+            ("elem::mmv: ", |b, n| {
+                let (w, x) = (b.t("w", F16, &[8, 2, 2]), apart(b, F32, [8, 2, 2, 1], 2, n));
+                mmv(&b.r, w, x)
+            }),
+        ];
+        for (i, (what, call)) in calls.into_iter().enumerate() {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let y = call(&mut b, MOST).unwrap_or_else(|e| panic!("{i}: {e}"));
+            b.r.sink(y);
+            let mut p = Planned::default();
+            b.r.finish(None, &mut p).unwrap_or_else(|e| panic!("{i}, {what}{e}"));
+            let steps = p.tape().step_lines(0);
+            let few = !steps.is_empty() && !steps.iter().any(|l| l.starts_with("refused"));
+            let along_x = [0, 1, 2, 3, 4, 5, 7, 10, 12, 17].contains(&i);
+            assert!(if along_x { steps[0].ends_with("threads: more than a launch takes") } else { few },
+                    "{i}, {what}{steps:?}");
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let over = call(&mut b, MOST + 1);
+            assert!(over.as_ref().is_err_and(|e| e.starts_with(what)), "{i}, {what}{over:?}");
+        }
+        let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+        // two rows of 2^32 floats, a float apart: a stride that fits, and a length that does not
+        let (x, w) = (apart(&mut b, F32, [MOST + 1, 2, 1, 1], 1, 1), b.t("w", F32, &[MOST + 1]));
+        for (what, y) in [("norm::rms_norm: ", rms_norm(&b.r, x, w, 1e-6)),
+                          ("norm::rms_norm_pair: ", rms_norm_pair(&b.r, x, w, x, w, 1e-6))] {
+            assert!(y.as_ref().is_err_and(|e| e.starts_with(what)), "{what}{y:?}");
+        }
+        let ext = |key, ty, at| {
+            let at = DevPtr(NonZeroU64::new(at).expect("an address"));
+            Ext::fixture(ExtKey(key), Desc::new(ty, &[64]), at, Name::new("w"))
+        };
+        let x = b.t("x", F32, &[8, 1]);
+        let roots = [(b.t("w", F16, &[64]), [true, false, true, false]),
+                     (b.r.external(&ext(1, F16, 0x8000)), [true, false, true, false]),
+                     (b.r.external(&ext(2, F16, 0x8002)), [false, true, false, true])];
+        for (root, want) in roots {
+            let got = [0, 2, 4, 6].map(|offs| mmv(&b.r, b.r.view_2d(root, 8, 2, 16, offs).expect("a view"), x).is_ok());
+            assert_eq!(got, want, "an F16 weight at 0, 2, 4 and 6 B of {:?}", b.r.mem(root));
+        }
+        let w = b.r.external(&ext(3, F32, 0x8004));
+        assert!(mmv(&b.r, b.r.view_2d(w, 8, 2, 32, 4).expect("a view"), x).is_ok(), "an F32 weight at any float");
+    }
+
+    /// A launch's fields, geometry and pointers' slots as its line gives them (`Dispatch::text`)
+    struct Launched<'a> { name: &'a str, grid: [u128; 3], block: u128, lds: u128, fields: HashMap<&'a str, u128> }
+
+    impl Launched<'_> {
+        fn of(line: &str) -> Launched<'_> {
+            let words: Vec<&str> = line.split(' ').collect();
+            let number = |w: &str| w.parse::<u128>().unwrap_or_else(|e| panic!("{w}: {e}: {line}"));
+            let grid: Vec<u128> = words[2].split('x').map(number).collect();
+            let fields = words[7..].iter().map(|f| {
+                let (field, v) = f.split_once('=').expect("a field");
+                (field, u128::from_str_radix(v.trim_start_matches("0x"), 16).expect("a value"))
+            }).collect();
+            let grid = grid.try_into().expect("x, y and z");
+            Launched { name: words[0], grid, block: number(words[4]), lds: number(words[6]), fields }
+        }
+
+        /// What the kernels of the safe builders reach, as their text has it (kernels-rs/gpu's elem.rs, norm.rs and
+        /// mmv.rs): for each pointer the element past its last one; then the elements written
+        fn reach(&self) -> (Vec<(&'static str, u128)>, u128) {
+            let v = |field: &str| self.fields[field];
+            let ([gx, gy, gz], n) = (self.grid, self.fields.get("ncols").copied().unwrap_or_default());
+            // rows one after another, all of the grid's, and rows `s` apart
+            let apart = |rows: u128, s: &str| (rows - 1) * v(s);
+            let sums = |block: u128| assert!(self.block == block && self.lds >= block / 32 * 4, "{}", self.name);
+            match self.name {
+                "add_f32" | "scale" | "swiglu_f32" | "swiglu_f16" => {
+                    let n = v("n");
+                    assert!((gx - 1) * self.block < n && n <= gx * self.block && gy * gz == 1, "a thread an element");
+                    let from: &[&str] = match self.name {
+                        "add_f32" => &["a", "b"],
+                        "scale" => &["x"],
+                        _ => &["g", "u"],
+                    };
+                    (from.iter().chain(&["y"]).map(|&p| (p, n)).collect(), n)
+                }
+                "rms_norm_256" | "rms_norm_1024" | "rms_norm_gate_256" | "rms_norm_gate_1024" => {
+                    sums(if self.name.ends_with("256") { 256 } else { 1024 });
+                    let gate = self.fields.contains_key("g").then_some(("g", gx * n));
+                    let own = [("x", apart(gx, "stride") + n), ("w", n), ("y", gx * n)];
+                    (own.into_iter().chain(gate).collect(), gx * n)
+                }
+                "rms_norm_pair_256" | "rms_norm_pair_1024" => {
+                    sums(if self.name.ends_with("256") { 256 } else { 1024 });
+                    assert_eq!((gy, gz), (2, 1), "a block a tensor");
+                    (vec![("x0", apart(gx, "s0") + n), ("x1", apart(gx, "s1") + n), ("w0", n), ("w1", n),
+                          ("y", gx * 2 * n)], gx * 2 * n)
+                }
+                "l2_norm" | "layer_norm" => {
+                    let last = apart(gx, "s_row") + apart(gy, "s_channel") + apart(gz, "s_sample");
+                    let all = gx * gy * gz * n;
+                    let scales = if self.name == "layer_norm" { vec![("w", n), ("b", n)] } else { vec![] };
+                    ([("x", last + n), ("y", all)].into_iter().chain(scales).collect(), all)
+                }
+                "softmax_rows" => {
+                    assert!(self.block == 1024 && self.lds >= 256, "the waves' maxima, then their sums");
+                    assert!(n <= 4096, "the block's threads, four times");
+                    let mask = (gx - 1) / v("per_mask") * v("mask_stride") + n;
+                    (vec![("x", gx * n), ("mask", mask), ("y", gx * n)], gx * n)
+                }
+                "mmv_f16" | "mmv_f32" => {
+                    let k = v("k");
+                    assert!(k % 2 == 0 && (1..=8).contains(&n), "pairs, and a sum a column");
+                    assert!(self.block <= 256 && self.lds == 128, "the block's sums");
+                    let dst = apart(gy, "stride_ch_dst") + apart(n, "stride_col_dst") + gx;
+                    let read = [("x", apart(gy, "stride_ch_x") + apart(gx, "stride_row") + k),
+                                ("y", apart(gy, "stride_ch_y") + apart(n, "stride_col_y") + k)];
+                    // no pair, no read
+                    (read.into_iter().filter(|_| k > 0).chain([("dst", dst)]).collect(), gx * gy * n)
+                }
+                name => panic!("no safe builder's: {name}"),
+            }
+        }
+    }
+
+    /// Every launch that a safe builder leads to stays inside the extents its tensors declare, and writes as many
+    /// elements as its output has: over tensors of every kind that a recording makes, whole, views at any strides,
+    /// permuted ones, with dims of 0 and 1, sizes at the edge of 32 bits, and one tensor for two sources. What a kernel
+    /// reaches is `Launched::reach`'s, a model of its text: who changes a kernel changes it too
+    #[test]
+    fn safe_builders_stay_within_their_tensors() {
+        const DIMS: [i64; 16] = [0, 1, 2, 3, 5, 7, 9, 16, 1022, 1023, 1024, 4096, 1 << 22, (1 << 32) - 1, 1 << 32,
+                                 1 << 33];
+        const BYTES: [usize; 16] = [0, 2, 4, 8, 12, 16, 32, 40, 64, 96, 4096, (1 << 34) - 8, (1 << 34) - 4, 1 << 34,
+                                    (1 << 34) + 32, usize::MAX - 31];
+        type Call = fn(&Rec, &[Tn], i64) -> Result<Tn, String>;
+        let builders: [(&str, Call); 10] = [
+            ("add", |r, t, _| add(r, t[0], t[1])), ("scale", |r, t, _| scale(r, t[0], 2.0)),
+            ("swiglu", |r, t, _| swiglu(r, t[0], t[1], 7.0)),
+            ("softmax_rows", |r, t, n| softmax_rows(r, t[0], t[1], 1.0, n)), ("mmv", |r, t, _| mmv(r, t[0], t[1])),
+            ("rms_norm", |r, t, _| rms_norm(r, t[0], t[1], 1e-6)),
+            ("rms_norm_gate", |r, t, _| rms_norm_gate(r, t[0], t[1], t[2], 1e-6)),
+            ("rms_norm_pair", |r, t, _| rms_norm_pair(r, t[0], t[1], t[2], t[3], 1e-6)),
+            ("l2_norm", |r, t, _| l2_norm(r, t[0], 1e-6)),
+            ("layer_norm", |r, t, _| layer_norm(r, t[0], t[1], t[2], 1e-6)),
+        ];
+        let mut launched = [0; 10];
+        for round in 0..60_000usize {
+            let mut state = (round as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut below = |n: usize| {
+                (0..3).for_each(|k| state ^= if k == 1 { state >> 7 } else { state << [13, 0, 17][k] });
+                (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % n
+            };
+            let (which, r) = (round % 10, Rec::new());
+            let ne: [i64; 4] = from_fn(|k| match below(8) {
+                0 if k < 3 => DIMS[below(16)],
+                _ => [1, 2, 3, 4, 6, 8][below(6)],
+            });
+            let (ty, row) = (if below(2) == 0 { F16 } else { F32 }, [ne[0], 1, 1, 1]);
+            let shapes: Vec<(Ty, [i64; 4])> = match which {
+                0 => vec![(F32, ne); 2],
+                1 | 8 => vec![(F32, ne)],
+                2 => vec![(ty, ne); 2],
+                3 => vec![(F32, ne), (F32, [ne[0].saturating_add(below(3) as i64), ne[2], ne[3], 1])],
+                4 => vec![(ty, [ne[0] & !1, ne[1], ne[2], 1]), (F32, [ne[0] & !1, 1 + below(9) as i64, ne[2], 1])],
+                5 => vec![(F32, ne), (F32, row)],
+                6 => vec![(F32, ne), (F32, row), (F32, ne)],
+                7 => vec![(F32, ne), (F32, row), (F32, [ne[0], ne[2], ne[1], ne[3]]), (F32, row)],
+                _ => vec![(F32, ne), (F32, row), (F32, row)],
+            };
+            let mut made: Vec<Tn> = Vec::new();
+            for (i, &(ty, ne)) in shapes.iter().enumerate() {
+                if i > 0 && shapes[i - 1] == (ty, ne) && below(4) == 0 { made.push(made[i - 1]); continue; }
+                let axes = [[1, 0, 2, 3], [0, 2, 1, 3], [0, 3, 2, 1], [0, 1, 3, 2]][below(4)];
+                let from: [i64; 4] = from_fn(|k| ne[axes[k] as usize]);
+                let shape = if below(4) == 0 { from } else { ne };
+                let mut nb = [0; 3];
+                let mut next = ty.size();
+                for k in 0..3 {
+                    next = next.wrapping_mul(shape[k] as usize).wrapping_add([0, 0, 8, 16][below(4)]);
+                    if below(8) == 0 { next = BYTES[below(16)]; }
+                    nb[k] = next;
+                }
+                let t = if below(3) == 0 {
+                    r.leaf(ty, &shape)
+                } else {
+                    r.leaf(ty, &[1 << 36]).and_then(|all| r.view_4d(all, shape, nb, [0, 2, 4, 8, 64][below(5)]))
+                };
+                made.extend(t.and_then(|t| if shape == ne { Ok(t) } else { r.permute(t, axes) }));
+                if made.len() <= i { break; }
+            }
+            if made.len() < shapes.len() { continue; }
+            let (name, call) = builders[which];
+            let Ok(y) = call(&r, &made, [1, 2, ne[1], 0][below(4)]) else { continue };
+            r.sink(y);
+            let mut p = Planned::default();
+            if r.finish(None, &mut p).is_err() || p.tape().ops.is_empty() { continue; }
+            for line in p.tape().step_lines(0).iter().filter(|l| !l.starts_with("refused")) {
+                launched[which] += 1;
+                let launch = Launched::of(line);
+                let (reached, wrote) = launch.reach();
+                assert_eq!(wrote, r.d(y).nelements() as u128, "{name}'s output: {line}");
+                assert!(launch.grid[0] * launch.block < 1 << 32, "{name}'s threads: {line}");
+                for (pointer, end) in reached {
+                    // a placeholder: 1 the output, k + 2 source k, over no offset
+                    let slot = (launch.fields[pointer] >> 56 & 0x7f) as usize;
+                    assert_eq!(launch.fields[pointer] << 72, 0, "{name}'s {pointer}, an offset: {line}");
+                    let d = r.d(if slot == 1 { y } else { made[slot - 2] });
+                    let have = d.checked_nbytes().expect("an extent that fits") as u128;
+                    assert!(end * d.ty.size() as u128 <= have, "{name}'s {pointer}, {end} of {d:?}: {line}");
+                }
+            }
+        }
+        assert!(launched.iter().all(|&n| n > 300), "too few launches: {launched:?}");
+    }
+
+    /// mmv, l2_norm and layer_norm step along each dim at its own stride: x's rows, channels and samples each at one
+    /// that no other quantity equals, and mmv's over both its sources
+    #[test]
+    fn each_dim_is_launched_at_its_own_stride() {
+        type Call = fn(&mut Tensors) -> Result<Tn, String>;
+        let calls: [(Call, &str); 3] = [
+            (|b| {
+                let all = b.t("all", F32, &[4096]);
+                let x = b.strided("x", all, [8, 3, 4, 5], [40, 136, 560]);
+                l2_norm(&b.r, x, 1e-6)
+            }, "ncols=0x8 nrows=0x3 nchannels=0x4 s_row=0xa s_channel=0x22 s_sample=0x8c"),
+            (|b| {
+                let (all, w, bias) = (b.t("all", F32, &[4096]), b.t("w", F32, &[8]), b.t("b", F32, &[8]));
+                let x = b.strided("x", all, [8, 3, 4, 5], [40, 136, 560]);
+                layer_norm(&b.r, x, w, bias, 1e-6)
+            }, "ncols=0x8 nrows=0x3 nchannels=0x4 s_row=0xa s_channel=0x22 s_sample=0x8c"),
+            (|b| {
+                let (all, wide) = (b.t("all", F16, &[4096]), b.t("wide", F32, &[4096]));
+                let w = b.strided("w", all, [6, 5, 3, 1], [28, 172, 516]);
+                let x = b.strided("x", wide, [6, 2, 3, 1], [48, 104, 312]);
+                mmv(&b.r, w, x)
+            }, "k=0x6 ncols=0x2 stride_row=0xe stride_col_y=0xc stride_col_dst=0x5 stride_ch_x=0x56 stride_ch_y=0x1a \
+                stride_ch_dst=0xa"),
+        ];
+        for (call, want) in calls {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let y = call(&mut b).expect("a node");
+            b.r.sink(y);
+            let mut p = Planned::default();
+            b.r.finish(None, &mut p).expect("a plan");
+            let step = &p.tape().step_lines(0)[0];
+            for field in want.split(' ') { assert!(step.split(' ').any(|f| f == field), "{field}: {step}"); }
+        }
+    }
+
+    /// The launchers and the sizes of scratches past 32 bits: a product of sizes that each fit is refused, or comes out
+    /// whole; and a launch of 2^32 threads along x, whose product HIP would take in 32 bits, is refused, and one of a
+    /// block fewer is not
+    #[test]
+    fn a_product_of_sizes_is_never_cut() {
+        const HALF: u32 = 1 << 31;
+        type Launch<'a> = dyn Fn(u32, u32) -> Result<Dispatch, String> + 'a;
+        let (f, h) = (without_provenance_mut::<f32>(64), without_provenance_mut::<u16>(64));
+        let (i, u) = (without_provenance_mut::<i32>(64), without_provenance_mut::<u32>(64));
+        let any = f.cast_const().cast();
+        // each at a product that fits, at 2^32, whose low word is 0, and at 2^32 + 2, whose low word is 2
+        let launchers: [(&str, &Launch); 6] = [
+            ("hc_mean: ", &|a, b| kernels::hc_mean(f, f, a, 4, b)),
+            ("indexer_pool: ", &|a, b| kernels::indexer_pool(h, h, a, f, i, f, a, b)),
+            ("hc_post: ", &|a, b| kernels::hc_post(any, f, f, f, f, a, b, 1, [1; 8], false)),
+            ("hc_post: ", &|a, b| kernels::hc_post(any, f, f, f, f, a, 1, b, [1; 8], true)),
+            ("moe_combine: ", &|a, b| kernels::moe_combine(f, f, f, f, a, 4, b)),
+            ("kda_win: ", &|a, b| kernels::kda_win(f, f, f, i, a, b, 4, 1)),
+        ];
+        for (what, launch) in launchers {
+            assert!(launch(3, 1 << 20).is_ok(), "{what}{:?}", launch(3, 1 << 20));
+            for (a, b) in [(HALF, 2), (2, HALF), (1 << 16, 1 << 16), (3, u32::MAX / 3 + 1)] {
+                let made = launch(a, b);
+                assert!(made.as_ref().is_err_and(|e| e.starts_with(what)), "{what}{a} x {b}: {made:?}");
+            }
+        }
+        let gate = |n| kernels::kda_gate(f, f, f, f, n, 2, 1, 0.5, f, 2, 2);
+        assert!(gate(1 << 20).is_ok() && gate(HALF).is_err_and(|e| e.starts_with("kda_gate: ")), "beta beside as many");
+        let cells = |k, kpool| kernels::sel_expand(0, i, i, f, f, i, f, f, u, k, kpool, 1);
+        assert!(cells(1 << 20, 4).is_ok());
+        for (k, kpool) in [(HALF, 2), (u32::MAX, 1 << 4), ((1 << 30) - 1, 4), (3, (1 << 30) + 1), (0, 0), (5, 0)] {
+            let made = cells(k, kpool);
+            assert!(made.as_ref().is_err_and(|e| e.starts_with("sel_expand: ")), "{k} pools of {kpool}: {made:?}");
+        }
+        // 8 tile rows in one split, 32 tile columns a group: 512 floats a slot
+        assert_eq!([1, 1 << 23, 1 << 30].map(|n| kernels::exl3_part_floats_ids(8, 32, n)), [512, 1 << 32, 1 << 39]);
+        assert_eq!(kernels::exl3_part_floats(8, 32, 1), 512);
+        let wide = kernels::exl3_part_floats(8, 1 << 31, 8);
+        assert_eq!(wide, 512 * (1 << 26) * 8, "8 rows of 2^26 groups");
+        assert_eq!(kernels::exl3_part_floats_ids(8, u32::MAX, u32::MAX), usize::MAX, "past a usize");
+        // 2^29 blocks a split: past the cap at any, so the fewest splits that fit the LDS, 512 tile rows each
+        assert_eq!(kernels::exl3_ksplit_ids(8192, 1 << 31), 16);
+        let split = |kts| kernels::exl3_linear_split(1, f, h, f, f, f, f, u, kts, 8, 4, 1);
+        assert!(split(512).is_ok() && split(1 << 31).is_err(), "2^31 tile rows in one split: 2^37 B of activations");
+        // more than half of the 1024 tile rows whose activations alone would fill the LDS
+        assert_eq!(kernels::exl3_ksplit_ids(640, 1 << 31), 1);
+        // up's rows after gate's, 2^32 floats and more: 65,535 slots of 16 x 4112
+        let (trellis, scales) = ([h.cast_const(); 2], [f.cast_const(); 2]);
+        let gu = kernels::exl3_moe_gu(f, i, trellis, scales, scales, i, h, f, 65535, 8, 8, 4112, 2, 1);
+        let y = gu.expect("launches")[4].pointers().find(|(field, _)| field.name == "y").expect("up's rows").1;
+        assert_eq!(y, 64 + 4 * 65535 * 16 * 4112);
+        let moe = |kts| kernels::exl3_moe_gemm(f, h, i, f, f, i, h, f, 8, 8, kts, 256, 2, 1, true);
+        assert!(moe(32).is_ok() && moe((1 << 28) + 32).is_err(), "an input of 2^32 + 512");
+        let mixed = |d| [kernels::hc_mix(f, h, f, f, f, 1, d, 0.5, 0.5, 1), kernels::hc_mix_part(f, h, f, 1, d)];
+        assert!(mixed(4096).iter().all(Result::is_ok));
+        assert!(mixed((1 << 30) + 4096).iter().all(Result::is_err), "4 streams: 2^32 + 2^14");
+        for (n, ok) in [(1u32 << 20, true), (((1u64 << 32) - 256) as u32, true), (((1u64 << 32) - 255) as u32, false)] {
+            let made = kernels::add_f32(f, f, f, n);
+            assert_eq!(made.is_ok(), ok, "{n} floats in blocks of 256: {made:?}");
+        }
+        // and of those that `Dispatches::add` makes in their place
+        let attention = |tokens| kernels::sparse_attn(f, f, h, i, f, 1, 64, tokens, 1.0).map(|ds| ds.len());
+        assert_eq!(attention((1 << 23) - 1), Ok(1), "blocks of 512");
+        assert!(attention(1 << 23).is_err_and(|e| e.ends_with("threads: more than a launch takes")));
+        for k in (0..20_000).step_by(2) {
+            assert!(kernels::mmv_block(k) <= inspiral_kernel_abi::mmv::MAX_BLOCK, "{k} columns");
+        }
+    }
+
+    /// The launchers' own checks of rows that would lie within one another, and of a row longer than its block goes
+    /// over: behind a safe builder's, and the only ones of a caller that launches by itself
+    #[test]
+    fn launchers_refuse_rows_within_one_another() {
+        let f = without_provenance_mut::<f32>(64);
+        let norm = |stride| kernels::rms_norm(f, f, f, f, 2, 8, stride, 1e-6);
+        let pair = |s0, s1| kernels::rms_norm_pair(f, f, f, f, f, 2, 8, s0, s1, 1e-6);
+        let softmax = |n, stride| kernels::softmax_rows(f, f, f, 2, n, 1, stride, 1.0);
+        assert!(norm(8).is_ok() && norm(7).is_err());
+        assert!(pair(8, 8).is_ok() && pair(7, 8).is_err() && pair(8, 7).is_err());
+        assert!(softmax(8, 8).is_ok() && softmax(8, 7).is_err());
+        assert!(softmax(4096, 4096).is_ok() && softmax(4097, 4097).is_err());
+    }
+
+    /// The conditions that a safe builder's proof rests on, each broken alone: the builder refuses it, and takes the
+    /// same tensors as they should be
+    #[test]
+    fn safe_builders_hold_each_condition() {
+        // a builder's name and its call, over the tensors of `good` with one of them, `k`, as `bad` says
+        type Tensor = (Ty, [i64; 4], How);
+        #[derive(Clone, Copy, Debug)]
+        enum How { Packed, Rows([usize; 3]), Steps([usize; 3]) }
+        use How::{Packed, Rows, Steps};
+        type Call = fn(&Rec, &[Tn]) -> Result<Tn, String>;
+        type Table<'a> = (&'a str, Call, &'a [Tensor], &'a [(usize, Tensor)]);
+        let plain = |ty, ne: [i64; 4]| (ty, ne, Packed);
+        let (x, w) = (plain(F32, [8, 6, 2, 1]), plain(F32, [8, 1, 1, 1]));
+        // rows of 8 floats 40 B apart, all at one stride; the last dim's at another; within a float; and rows where
+        // they lie in x, but of floats 8 B apart
+        let (wide, uneven) = ((F32, x.1, Rows([40, 240, 480])), (F32, x.1, Rows([40, 480, 960])));
+        let (odd, loose) = ((F32, x.1, Rows([42, 252, 504])), (F32, x.1, Steps([8, 32, 192])));
+        let apart = (F32, w.1, Steps([8, 32, 32]));
+        let vector = [plain(F32, [7, 1, 1, 1]), plain(F32, [9, 1, 1, 1]), plain(I32, w.1), apart];
+        let vectors = |k: usize| vector.map(|v| (k, v));
+        let same = [plain(I32, x.1), plain(F32, [8, 6, 1, 1]), plain(F32, [6, 8, 2, 1]), wide, loose];
+        let sames = |k: usize| same.map(|t| (k, t));
+        let (weight, column) = (plain(F16, [8, 5, 2, 1]), plain(F32, [8, 3, 2, 1]));
+        let mask = plain(F32, [10, 2, 1, 1]);
+        let tables: [Table; 14] = [
+            ("elem::add: ", |r, t| add(r, t[0], t[1]), &[x, x], &[sames(0), sames(1)].concat()),
+            ("elem::scale: ", |r, t| scale(r, t[0], 2.0), &[x],
+             &[(0, plain(F16, x.1)), (0, plain(I32, x.1)), (0, wide), (0, loose)]),
+            ("elem::swiglu: ", |r, t| swiglu(r, t[0], t[1], 1.0), &[x, x], &[sames(0), sames(1)].concat()),
+            ("elem::swiglu: ", |r, t| swiglu(r, t[0], t[0], 1.0), &[plain(F16, x.1)],
+             &[(0, plain(I32, x.1)), (0, plain(I16, x.1)), (0, (F16, x.1, Steps([4, 16, 96])))]),
+            // 12 rows, 6 a mask's row
+            ("elem::softmax_rows: ", |r, t| softmax_rows(r, t[0], t[1], 1.0, 6), &[x, mask],
+             &[(0, plain(I32, x.1)), (0, wide), (0, loose), (0, plain(F32, [8, 7, 2, 1])),
+               (0, plain(F32, [8, 9, 2, 1])), (0, plain(F32, [11, 6, 2, 1])), (1, plain(I32, mask.1)),
+               (1, plain(F32, [7, 2, 1, 1])), (1, plain(F32, [10, 1, 1, 1])), (1, (F32, mask.1, Steps([8, 40, 80]))),
+               (1, (F32, [10, 2, 1, 1], Rows([42, 84, 84]))), (1, (F32, [10, 1, 2, 2], Rows([40, 40, 120])))]),
+            ("elem::softmax_rows: ", |r, t| softmax_rows(r, t[0], t[0], 1.0, 1), &[plain(F32, [4096, 1, 1, 1])],
+             &[(0, plain(F32, [4097, 1, 1, 1]))]),
+            ("elem::mmv: ", |r, t| mmv(r, t[0], t[1]), &[weight, column],
+             &[(0, plain(I16, weight.1)), (0, plain(I32, weight.1)), (0, (F16, weight.1, Steps([4, 16, 80]))),
+               (0, plain(F16, [10, 5, 2, 1])), (0, plain(F16, [6, 5, 2, 1])), (0, plain(F16, [8, 5, 1, 1])),
+               (0, plain(F16, [8, 5, 2, 2])), (0, (F16, weight.1, Rows([18, 92, 184]))),
+               (0, (F16, weight.1, Rows([16, 82, 164]))), (1, plain(I32, column.1)),
+               (1, (F32, column.1, Steps([8, 32, 96]))), (1, plain(F32, [8, 3, 3, 1])),
+               (1, plain(F32, [8, 3, 2, 2])), (1, plain(F32, [8, 9, 2, 1])),
+               (1, plain(F32, [8, 0, 2, 1])), (1, (F32, column.1, Rows([36, 108, 216]))),
+               (1, (F32, column.1, Rows([32, 98, 196])))]),
+            // 7 columns of both
+            ("elem::mmv: ", |r, t| mmv(r, t[0], t[0]), &[column],
+             &[(0, (F32, [7, 3, 2, 1], Rows([32, 96, 192])))]),
+            ("norm::rms_norm: ", |r, t| rms_norm(r, t[0], t[1], 1e-6), &[x, w],
+             &[&[(0, plain(I32, x.1)), (0, uneven), (0, odd), (0, loose)][..], &vectors(1)].concat()),
+            ("norm::rms_norm_gate: ", |r, t| rms_norm_gate(r, t[0], t[1], t[2], 1e-6), &[x, w, x], &sames(2)),
+            ("norm::rms_norm_pair: ", |r, t| rms_norm_pair(r, t[0], t[1], t[2], t[3], 1e-6), &[x, w, x, w],
+             &[&[(0, plain(I32, x.1)), (0, uneven), (0, odd), (0, loose), (2, plain(I32, x.1)), (2, uneven), (2, odd),
+                 (2, loose), (2, plain(F32, [8, 11, 1, 1])), (2, plain(F32, [6, 12, 1, 1])),
+                 (2, plain(F32, [6, 8, 2, 1]))][..], &vectors(1), &vectors(3)].concat()),
+            ("norm::l2_norm: ", |r, t| l2_norm(r, t[0], 1e-6), &[x],
+             &[(0, plain(I32, x.1)), (0, odd), (0, (F32, x.1, Rows([40, 242, 484]))), (0, loose),
+               (0, plain(F32, [1024, 1, 1, 1]))]),
+            ("norm::layer_norm: ", |r, t| layer_norm(r, t[0], t[1], t[2], 1e-6), &[x, w, w],
+             &[&[(0, plain(I32, x.1)), (0, odd), (0, (F32, x.1, Rows([40, 242, 484]))), (0, loose)][..],
+               &vectors(1), &vectors(2)].concat()),
+            ("norm::layer_norm: ", |r, t| layer_norm(r, t[0], t[0], t[0], 1e-6), &[plain(F32, [1023, 1, 1, 1])],
+             &[(0, plain(F32, [1024, 1, 1, 1]))]),
+        ];
+        let tensor = |r: &Rec, (ty, ne, how): Tensor| match how {
+            Packed => r.leaf(ty, &ne),
+            Rows(nb) => r.view_4d(r.leaf(ty, &[1 << 20]).expect("a root"), ne, nb, 8),
+            // the strides of dims 0 to 2, a view's dims 1 to 3 moved there
+            Steps(nb) => {
+                let v = r.view_4d(r.leaf(ty, &[1 << 20]).expect("a root"), [1, ne[0], ne[1], ne[2]], nb, 8)?;
+                r.permute(v, [3, 0, 1, 2])
+            }
+        };
+        for (what, call, good, bads) in tables {
+            let made = |bad: Option<(usize, Tensor)>| {
+                let r = Rec::new();
+                let of = |(k, &t): (usize, &Tensor)| tensor(&r, bad.filter(|b| b.0 == k).map_or(t, |b| b.1));
+                call(&r, &good.iter().enumerate().map(|t| of(t).expect("a tensor")).collect::<Vec<_>>())
+            };
+            assert!(made(None).is_ok(), "{what}as it should be: {:?}", made(None));
+            for &(k, (ty, ne, how)) in bads {
+                let got = made(Some((k, (ty, ne, how))));
+                let at = || format!("{what}tensor {k} {ty:?} {ne:?} {how:?}: {got:?}");
+                assert!(got.as_ref().is_err_and(|e| e.starts_with(what)), "{}", at());
+            }
+        }
+        // a weight of no elements whose other dims' product is past an i64: an Err, and no overflow
+        let r = Rec::new();
+        let most = (1 << 31) - 1;
+        let none = r.permute(r.leaf(F32, &[0, most, most, most]).expect("a leaf"), [3, 1, 2, 0]).expect("a permute");
+        let row = r.leaf(F32, &[8]).expect("a leaf");
+        assert!(rms_norm(&r, row, none, 1e-6).is_err() && layer_norm(&r, row, none, none, 1e-6).is_err());
+        assert!(rms_norm_pair(&r, row, none, row, none, 1e-6).is_err() && softmax_rows(&r, row, none, 1.0, 1).is_err());
+        // and rows of as many dims
+        let rows = r.permute(r.leaf(F32, &[8, 0, most, most]).expect("a leaf"), [0, 3, 1, 2]).expect("a permute");
+        for (a, b) in [(rows, rows), (rows, row), (row, rows)] {
+            assert_eq!(rms_norm_pair(&r, a, row, b, row, 1e-6).is_ok(), a == b, "none against none, or one");
+        }
+        let r = Rec::new();
+        let [x, m] = [tensor(&r, x), tensor(&r, mask)].map(|t| t.expect("a tensor"));
+        for (per_mask, builds) in [(6, true), (12, true), (4, false), (5, false), (0, false), (-6, false)] {
+            assert_eq!(softmax_rows(&r, x, m, 1.0, per_mask).is_ok(), builds, "12 rows, {per_mask} a row of 2 masks");
+        }
+    }
+
+    /// What three builders took and could not launch, or launched wrong: kda_scan without a head, whose state has no
+    /// size (a panic), kda_put on a state of 2^32 + 3 floats as one of 3, and indexer_pool over rows an odd number of
+    /// bytes apart, which its kernel takes in halves
+    #[test]
+    fn kda_and_the_indexer_refuse_sizes_that_do_not_divide() {
+        let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+        let desc = b.t("desc", I32, &[4, 8]);
+        // three heads' state is not whole states of two heads
+        for (heads, builds) in [(2, true), (3, false), (0, false), (1 << 50, false)] {
+            let rows = if heads > 3 { 0 } else { 3 };
+            let [q, k, v, g] = ["q", "k", "v", "g"].map(|l| b.t(l, F32, &[128, heads, rows]));
+            let (beta, state) = (b.t("beta", F32, &[1, heads, rows]), b.t("state", F32, &[128, 128, 2]));
+            // SAFETY: nothing runs it
+            let made = unsafe { kda_scan(&b.r, q, k, v, g, beta, state, state, desc, 1, 0, 0) };
+            let ok = match &made { Ok(_) => builds, Err(e) => !builds && e.starts_with("kda::kda_scan: ") };
+            assert!(ok, "{heads} heads: {made:?}");
+        }
+        let (win, conv_in) = (b.t("win", F32, &[3, 8, 2]), b.t("conv_in", F32, &[4, 8, 2]));
+        for (n, builds) in [(6, true), (7, false), ((1 << 32) + 3, false), ((1 << 32) + 2, true)] {
+            let (state, whole) = (b.t("state", F32, &[n]), b.t("whole", F32, &[3]));
+            for (state, planes) in [(state, whole), (whole, state)] {
+                // SAFETY: nothing runs it
+                let made = unsafe { kda_put(&b.r, win, state, planes, conv_in, desc, 1, 3, true, None) };
+                let ok = match &made { Ok(_) => builds, Err(e) => !builds && e.starts_with("kda::kda_put: ") };
+                assert!(ok, "states of 3 in {n}: {made:?}");
+            }
+        }
+        let all = b.t("all", F16, &[4096]);
+        let (ape, cells) = (b.t("ape", F32, &[16, KP as i64]), b.t("cells", I32, &[KP as i64]));
+        for (nb1, builds) in [(32, true), (33, false), (34, true)] {
+            let key = b.rows("key", all, &[16, 8], nb1, 0);
+            // SAFETY: nothing runs it
+            let made = unsafe { indexer_pool(&b.r, key, key, ape, cells) };
+            let ok = match &made { Ok(_) => builds, Err(e) => !builds && e.starts_with("lid::indexer_pool: ") };
+            assert!(ok, "rows {nb1} B apart: {made:?}");
         }
     }
 
@@ -2623,23 +3335,23 @@ mod lk {
         // a launch over 10 rows of 20 columns: its builder on them, the source they are and its stride's name
         type Call = unsafe fn(&mut Tensors, Tn) -> Result<Tn, String>;
         let calls: [(&str, usize, &str, Call); 5] = [
-            ("elem::softmax_rows", 1, "mask_stride", |b, m| unsafe {
+            ("elem::softmax_rows", 1, "mask_stride", |b, m| {
                 let x = b.t("x", F32, &[16, 3, 4, 5]);
                 softmax_rows(&b.r, x, m, 0.0625, 6)
             }),
-            ("norm::rms_norm", 0, "stride", |b, x| unsafe {
+            ("norm::rms_norm", 0, "stride", |b, x| {
                 let w = b.t("w", F32, &[20]);
                 rms_norm(&b.r, x, w, 1e-6)
             }),
-            ("norm::rms_norm", 0, "stride", |b, x| unsafe {
+            ("norm::rms_norm", 0, "stride", |b, x| {
                 let (w, gate) = (b.t("w", F32, &[20]), b.t("gate", F32, &b.r.d(x).ne));
                 rms_norm_gate(&b.r, x, w, gate, 1e-6)
             }),
-            ("norm::rms_norm_pair", 0, "s0", |b, x| unsafe {
+            ("norm::rms_norm_pair", 0, "s0", |b, x| {
                 let (w, other) = (b.t("w", F32, &[20]), b.t("other", F32, &[20, 10]));
                 rms_norm_pair(&b.r, x, w, other, w, 1e-6)
             }),
-            ("norm::rms_norm_pair", 2, "s1", |b, x| unsafe {
+            ("norm::rms_norm_pair", 2, "s1", |b, x| {
                 let (w, other) = (b.t("w", F32, &[20]), b.t("other", F32, &[20, 10]));
                 rms_norm_pair(&b.r, other, w, x, w, 1e-6)
             }),
@@ -2851,7 +3563,7 @@ mod lk {
             .filter_map(|(i, c)| check_case(c).err().map(|e| format!("case {i}, {}: {e}", c.what))).collect();
         let builders: BTreeSet<&str> = SOURCES.iter().filter(|(f, _)| f.starts_with("ops/"))
             .flat_map(|(_, text)| text.lines())
-            .filter_map(|l| l.strip_prefix("pub unsafe fn ")?.split_once("(ctx: ").map(|(f, _)| f)).collect();
+            .filter_map(|l| builder_of(l).map(|(f, _)| f)).collect();
         let reached: BTreeSet<&str> = all.iter().map(|c| builder(c.what)).collect();
         if reached != builders { failed.push(format!("the builders reached: {reached:?}, of {builders:?}")); }
         let reached_launches: BTreeSet<&str> = all.iter().flat_map(|c| c.lks).map(|lk| lk.name()).collect();

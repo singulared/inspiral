@@ -1,7 +1,7 @@
 //! The lid builders: the DSA lightning indexer's key pooling and its selection, exact (`lid`) and on the tensor cores
 //! (`lid_wmma`). Their launches are ops.rs's.
 
-use super::{ins, LidParams};
+use super::{fits, ins, LidParams};
 use crate::kernels::indexer_splits;
 use crate::lk::{DstEff, Eff, Lk};
 use crate::rec::{Out, Rec, Tn};
@@ -19,10 +19,13 @@ pub unsafe fn indexer_pool(ctx: &Rec, key: Tn, gate: Tn, ape: Tn, cells: Tn) -> 
     let (dkey, dape, dcells) = (ctx.d(key), ctx.d(ape), ctx.d(cells));
     let hd = dkey.ne[0];
     let cache = |t: Tn| { let t = ctx.d(t); t.ty == Ty::F16 && t.ne[0] == hd && t.nb[0] == 2 && t.nb[1] == dkey.nb[1] };
-    let ok = cache(key) && cache(gate) && dape.ty == Ty::F32 && dape.contiguous()
+    let ok = cache(key) && cache(gate) && dkey.nb[1] % 2 == 0 && dape.ty == Ty::F32 && dape.contiguous()
         && dape.nelements() == hd * KP as i64 && dcells.ty == Ty::I32 && dcells.contiguous()
         && dcells.nelements() % KP as i64 == 0;
-    if !ok { return Err(format!("lid::indexer_pool: key and gate F16 caches of rows of {hd}, ape F32 [{hd}, {KP}], cells I32 [{KP} x pools]")); }
+    if !ok {
+        return Err(format!("lid::indexer_pool: key and gate F16 caches of rows of {hd}, whole elements apart, ape F32 \
+                            [{hd}, {KP}], cells I32 [{KP} x pools]"));
+    }
     let pools = dcells.nelements() / KP as i64;
     ctx.node(Lk::IndexerPool, Ty::F32, &[hd, pools, 1, 1], &ins(&[key, gate, ape, cells]), Out::New, DstEff::Full,
              "indexer_pool")
@@ -73,7 +76,7 @@ pub unsafe fn lid(ctx: &Rec, q: Tn, w: Tn, cache: Tn, pos: Tn, pbase: Tn, p_slot
     } else {
         ctx.leaf(Ty::I32, &[if splits > 1 { 2 * t * splits as i64 * k as i64 } else { 1 }])?
     };
-    let lk = Lk::Lid(LidParams { k, splits, layer, decode, p_slot: p as u32 });
+    let lk = Lk::Lid(LidParams { k, splits, layer, decode, p_slot: fits(p)? });
     let src = [(q, Eff::In), (cache, Eff::In), (w, Eff::In), (pos, Eff::In), (scratch, Eff::Scratch), (pbase, Eff::In)];
     ctx.node(lk, Ty::I32, &[k as i64, t], &src, Out::New, DstEff::Full, "lid")
 }
@@ -99,7 +102,7 @@ pub unsafe fn lid_wmma(ctx: &Rec, q: Tn, w: Tn, cache: Tn, pos: Tn, pbase: Tn, p
         && [q, w, cache, pos].iter().all(|&x| ctx.d(x).contiguous());
     if !ok { return Err(format!("lid::lid_wmma: q F32 [4096, t], w F32 [32, t], cache F16 [128, p] (width {p_slot}, top {k}), pos F32 [t], pbase I32 [t], contiguous")); }
     let plane = ctx.leaf(Ty::F32, &[p_slot * t.min(SLAB as i64)])?;
-    let lk = Lk::LidWmma(LidParams { k, splits: 1, layer, decode: t < 16, p_slot: p_slot as u32 });
+    let lk = Lk::LidWmma(LidParams { k, splits: 1, layer, decode: t < 16, p_slot: fits(p_slot)? });
     let src = [(q, Eff::In), (cache, Eff::In), (w, Eff::In), (pos, Eff::In), (plane, Eff::Scratch), (pbase, Eff::In)];
     ctx.node(lk, Ty::I32, &[k as i64, t], &src, Out::New, DstEff::Full, "lid_wmma")
 }

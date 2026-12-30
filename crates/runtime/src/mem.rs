@@ -369,13 +369,15 @@ impl Packed {
     /// The entry of `d` at `off`, as the recorder sees it: at the base plus `off`, unnamed (as the entries of the
     /// caches and the tables stay), its key `ExtKey::fresh`'s, holding the memory as this Packed does. Its bytes past
     /// the owner's are a panic, as ggml_tallocr_alloc aborts where a tensor does not fit its buffer
-    /// (ggml-alloc.c:80-83), and so is a `d` that stands for no memory (`Desc::entry_size`).
+    /// (ggml-alloc.c:80-83), and so are a `d` that stands for no memory (`Desc::entry_size`) and an `off` within an
+    /// element.
     pub fn ext(&self, off: usize, d: Desc) -> Ext {
         let Entry { base, size, .. } = self.0.entry;
         if let Err(e) = d.entry_size() { panic!("an entry of {e}"); }
         if off.checked_add(d.nbytes()).is_none_or(|end| end > size) {
             panic!("an entry out of bounds: {} B at {off} of the owner at {base:#x}, its {size} B", d.nbytes());
         }
+        if !d.whole_at(base + off) { panic!("an entry at {off} of the owner at {base:#x}: within a {:?}", d.ty); }
         let at = NonZeroU64::new((base + off) as u64).expect("an entry's address, past a base");
         let seen = Seen { key: ExtKey::fresh(), d, at: DevPtr(at), name: Name::default() };
         Ext::held(seen, Keep::Owner(Rc::clone(&self.0)))
@@ -395,7 +397,7 @@ impl Ext {
     /// A persistent tensor in memory that is not the runtime's: a tool's own buffer, a test's. Its copies go on `be`'s
     /// stream; on a Backend with none (the tests') it is host memory. Its key is one of its own, `ExtKey::fresh`'s, or
     /// `ExtKey::address`'s, by which one buffer met twice in a recording is one node. A panic for a `d` that
-    /// stands for no memory, as an entry of a Packed's, and for an end past 2^64.
+    /// stands for no memory, as an entry of a Packed's, for an end past 2^64 and for an `at` within an element.
     ///
     /// # Safety
     /// While this Ext, a clone of it, a recording that took it or a plan of that recording lives, the bytes of `d` at
@@ -406,6 +408,7 @@ impl Ext {
     /// copy holds none of them.
     pub unsafe fn foreign(be: &Backend, key: ExtKey, d: Desc, at: DevPtr, name: &str) -> Ext {
         pack(at.0.get() as usize, &d);
+        if !d.whole_at(at.0.get() as usize) { panic!("a foreign tensor at {:#x}: within a {:?}", at.0, d.ty); }
         Ext::held(Seen { key, d, at, name: Name::new(name) }, Keep::Caller(be.queue()))
     }
 }
@@ -840,6 +843,29 @@ mod tests {
         for at in [1 << 62, 1 << 63] {
             let at = DevPtr(NonZeroU64::new(at).expect("an address"));
             assert!(catch_unwind(|| ExtKey::address(at)).is_err(), "{at:?}");
+        }
+    }
+
+    /// No Ext begins within an element of its type: an owner's entry and a foreign tensor there are a panic
+    #[test]
+    fn an_entry_begins_at_a_whole_element() {
+        let be = Backend::new(false, ExecOpts::default()).expect("a CPU backend");
+        let p = Packed::host([Desc::new(Ty::F32, &[32])], "w", false).expect("a host owner");
+        let base = p.ext(0, Desc::new(Ty::F32, &[8])).at.0.get();
+        for (ty, whole) in [(Ty::F32, 4), (Ty::F16, 2), (Ty::I64, 8), (Ty::I8, 1), (Ty::Q8_0, 1)] {
+            let d = Desc::new(ty, &[32]);
+            for off in 0..=8 {
+                let at = DevPtr(NonZeroU64::new(base + off as u64).expect("an address"));
+                let entry = catch_unwind(AssertUnwindSafe(|| p.ext(off, Desc::new(ty, &[ty.block().1 as i64])).at));
+                // SAFETY: nothing copies, runs over or reads it
+                let made = || unsafe { Ext::foreign(&be, ExtKey::address(at), d, at, "f") }.at;
+                let foreign = catch_unwind(AssertUnwindSafe(made));
+                for (what, got) in [("an entry at ", entry), ("a foreign tensor at ", foreign)] {
+                    let Err(said) = got else { assert_eq!(off % whole, 0, "{what}{off} of {ty:?}"); continue };
+                    let (said, end) = (said.downcast_ref::<String>().expect("a text"), format!("within a {ty:?}"));
+                    assert!(off % whole != 0 && said.starts_with(what) && said.ends_with(&end), "{said}");
+                }
+            }
         }
     }
 

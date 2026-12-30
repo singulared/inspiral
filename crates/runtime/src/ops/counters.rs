@@ -80,6 +80,7 @@ impl Exl3Counters {
     #[cfg(any(test, feature = "test-support"))]
     pub unsafe fn fake(at: usize, n: usize) -> Exl3Counters {
         let d = Desc::new(Ty::I32, &[n as i64]);
+        // SAFETY: this fn's own condition
         Exl3Counters(unsafe { Packed::fake(at, d.nbytes()) }.ext(0, d).named(NAME))
     }
 

@@ -2,7 +2,7 @@
 //! Their launches are ops.rs's.
 
 use super::copy::cast;
-use super::ins;
+use super::{fits, ins};
 use crate::lk::{DstEff, Lk};
 use crate::rec::{Out, Rec, Tn};
 use crate::tensor::Ty;
@@ -30,7 +30,7 @@ pub unsafe fn sel_expand(ctx: &Rec, mode: u32, sel: Tn, pc_i: Tn, cbase: Option<
     let ty = if mode == 0 { Ty::I32 } else { Ty::F32 };
     let mut srcs = vec![sel, pc_i, pc_f, tail_i, tail_f, pos];
     srcs.extend(cbase);
-    ctx.node(Lk::SelExpand { mode, kpool: kpool as u32 }, ty, &[select_k * kpool + kpool - 1, q, 1, 1], &ins(&srcs),
+    ctx.node(Lk::SelExpand { mode, kpool: fits(kpool)? }, ty, &[select_k * kpool + kpool - 1, q, 1, 1], &ins(&srcs),
              Out::New, DstEff::Full, ["sel_cells", "sel_mask", "sel_valid"][mode as usize])
 }
 

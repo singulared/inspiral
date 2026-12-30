@@ -462,29 +462,29 @@ pub(crate) mod tests {
         }
     }
 
-    /// No code outside the crate records a launch without `unsafe`, but by `Rec::cast_f16`, which checks first, nor
-    /// makes or changes an Import but by `Plan::export`. Held as text, since a `compile_fail` holds one case: rec.rs's
-    /// `node`, `Out`, `ExtKey::import` and each field of `Import` are the crate's alone; `node` is called in ops/
-    /// alone, each time in an `unsafe fn`, and the `launch` it calls by it alone; ops/ calls one builder in an `unsafe`
-    /// block, in copy.rs's `cast_f16` (the one other block there is the fixtures' `Exl3Counters::fake`, which records
-    /// nothing), and rec.rs, which has no `unsafe`, is the one file to name a builders' module; an Import is made in
-    /// plan.rs, once. Not seen here: a call that a macro spells, and a new `pub fn` that gives out an Import which
-    /// another fn made.
+    /// No code outside the crate records a launch without `unsafe`, but by a builder that shows its checks to be enough
+    /// or by `Rec::cast_f16`, which checks first, nor makes or changes an Import but by `Plan::export`. Held as text,
+    /// since a `compile_fail` holds one case: rec.rs's `node`, `Out`, `ExtKey::import` and each field of `Import` are
+    /// the crate's alone; `node` is `unsafe`, rec.rs's one word of it, and called in ops/ alone, and the `launch` it
+    /// calls by it alone; each `unsafe` block in ops/ is one of those listed here, with its reason above it: a safe
+    /// builder's node, the cast of copy.rs's `cast_f16`, and the fixtures' `Exl3Counters::fake`, which records nothing;
+    /// rec.rs is the one file to name a builders' module; an Import is made in plan.rs, once. Not seen here: a call
+    /// that a macro spells, and a new `pub fn` that gives out an Import which another fn made.
     #[test]
-    fn launches_come_from_unsafe_builders() {
+    fn launches_come_from_the_builders() {
         let sources: Vec<(String, String)> = crate_sources().into_iter().map(|(f, text)| {
             let code = non_test(&text).unwrap_or_else(|e| panic!("{f}: {e}"));
             (f, code.lines().filter(|l| !l.trim_start().starts_with("//")).map(|l| format!("{l}\n")).collect())
         }).collect();
         let code_of = |name: &str| sources.iter().find(|(f, _)| f == name).map_or("", |(_, code)| code.as_str());
         let rec = code_of("rec.rs");
-        for private in ["    pub(super) fn node(&self, ", "pub(super) enum Out<'a> {",
+        for private in ["    pub(super) unsafe fn node(&self, ", "pub(super) enum Out<'a> {",
                         "    pub(super) fn import(from: PlanId, root: Id) -> ExtKey {"] {
             assert_eq!(rec.matches(private).count(), 1, "the crate's alone: {private}");
         }
         let import = rec.split_once("pub struct Import {\n").and_then(|(_, t)| t.split_once("}\n")).expect("Import").0;
         assert!(import.lines().count() == 5 && import.lines().all(|l| l.starts_with("    pub(super) ")), "{import}");
-        assert_eq!(words(rec, "unsafe").count(), 0, "rec.rs's unsafe code");
+        assert_eq!(words(rec, "unsafe").count(), 1, "rec.rs's unsafe code, `node`");
         // a line that heads a fn: qualifiers alone before its `fn`
         let heads = |l: &str| l.split_once("fn ").is_some_and(|(before, _)| {
             before.split_whitespace().all(|w| ["unsafe", "const"].contains(&w) || w.starts_with("pub"))
@@ -499,21 +499,34 @@ pub(crate) mod tests {
             for l in code.lines() {
                 if heads(l) { head = l; }
                 if l.contains(".node(") || words(l, "node").any(|at| l[..at].ends_with("::")) {
-                    assert!(f.starts_with("ops/") && head.contains("unsafe fn "), "{f}: a node in {head}");
+                    assert!(f.starts_with("ops/"), "{f}: a node in {head}");
                     nodes += 1;
                 }
                 let makes = ["rec.rs", "plan.rs"].contains(&f) && (l.contains(".launch(") || l.contains("Import {"));
                 if f.starts_with("ops/") {
-                    if l.contains("unsafe {") { calls.push((f, l.trim())); }
+                    if l.contains("unsafe {") {
+                        let name = head.split_once("fn ").map_or("", |(_, sig)| sig.split('(').next().unwrap_or(""));
+                        calls.push((f, name));
+                    }
                 } else if makes || into_ops(l) {
                     named.push((f, l.trim()));
                 }
             }
         }
         assert!(nodes >= 45, "the builders' nodes read: {nodes}");
-        let fake = "Exl3Counters(unsafe { Packed::fake(at, d.nbytes()) }.ext(0, d).named(NAME))";
-        assert_eq!(calls, [("ops/copy.rs", "unsafe { cast(r, x, Ty::F16) }"), ("ops/counters.rs", fake)],
-                   "a builder called in ops/");
+        assert_eq!(calls, [("ops/copy.rs", "cast_f16"), ("ops/counters.rs", "fake"), ("ops/elem.rs", "add"),
+                           ("ops/elem.rs", "scale"), ("ops/elem.rs", "mmv"), ("ops/elem.rs", "softmax_rows"),
+                           ("ops/elem.rs", "swiglu"), ("ops/norm.rs", "rms_norm_node"), ("ops/norm.rs", "l2_norm"),
+                           ("ops/norm.rs", "layer_norm"), ("ops/norm.rs", "rms_norm_pair")], "an unsafe block in ops/");
+        // the reason above each: the comment lines that end where the block's line begins
+        for (f, text) in crate_sources().iter().filter(|(f, _)| f.starts_with("ops/")) {
+            let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap_or_default();
+            let lines: Vec<&str> = code.lines().map(str::trim).collect();
+            for (i, _) in lines.iter().enumerate().filter(|(_, l)| !l.starts_with("//") && l.contains("unsafe {")) {
+                let above = lines[..i].iter().rev().take_while(|l| l.starts_with("// "));
+                assert!(above.into_iter().any(|l| l.starts_with("// SAFETY: ")), "{f}:{}: no reason", i + 1);
+            }
+        }
         let checked = "    r.within_root(x).map_err(|e| format!(\"cast_f16: {e}\"))?;\n    unsafe { cast(r, x, ";
         assert!(code_of("ops/copy.rs").contains(checked), "cast_f16 checks first");
         assert_eq!(named, [("lk.rs", "use super::ops::{self, LidParams, Lower};"),
@@ -526,7 +539,7 @@ pub(crate) mod tests {
     }
 
     /// No code outside the crate makes a persistent tensor's handle but from its owner, or by `unsafe`. Held as text,
-    /// as `launches_come_from_unsafe_builders` is: an Ext's two fields are rec.rs's, and an ExtKey's number is the
+    /// as `launches_come_from_the_builders` is: an Ext's two fields are rec.rs's, and an ExtKey's number is the
     /// crate's; `Ext::held` is called in mem.rs alone, by `Packed::ext`, which bounds the entry, and by the unsafe
     /// `Ext::foreign`; a Packed is made there alone, from the allocation funnel, from host memory in the tests, or by
     /// the unsafe `fake`; no copy takes a stream from its caller; and no other public function gives an Ext out, nor

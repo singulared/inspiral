@@ -2,7 +2,7 @@
 //! windows, scan and stores (`kda_win`, `kda_scan`, `kda_put`), which share one descriptor. Their launches are
 //! ops.rs's.
 
-use super::ins;
+use super::{fits, ins};
 use crate::lk::{DstEff, Eff, Lk};
 use crate::rec::{Desc, Ext, Out, Rec, Tn};
 use crate::tensor::Ty;
@@ -22,7 +22,7 @@ pub unsafe fn kda_gate(ctx: &Rec, x: Tn, dt_bias: Tn, a: Tn, b: Tn, head_dim: i6
         && bt.ty == Ty::F32 && bt.ne[0] == n_head && bt.ne[1] * bt.ne[2] * bt.ne[3] == rows && bt.nb[0] == 4
         && bt.nb[1] % 4 == 0 && (rows == 1 || (bt.ne[2] * bt.ne[3] == 1));
     if !ok { return Err(format!("kda::kda_gate: x F32 [{d_inner}, rows] contiguous, dt_bias F32 [{d_inner}], a F32 [{n_head}] with {n_head} x {head_dim} = {d_inner}, b F32 [{n_head}, rows] at a row stride")); }
-    ctx.node(Lk::KdaGate { head_dim: head_dim as u32, lower }, Ty::F32, &[(d_inner + n_head) * rows, 1, 1, 1],
+    ctx.node(Lk::KdaGate { head_dim: fits(head_dim)?, lower }, Ty::F32, &[(d_inner + n_head) * rows, 1, 1, 1],
              &ins(&[x, dt_bias, a, b]), Out::New, DstEff::Full, "kda_gate")
 }
 
@@ -48,7 +48,7 @@ pub unsafe fn gdn_scan(ctx: &Rec, q: Tn, k: Tn, v: Tn, g: Tn, beta: Tn, state: T
         && contig(g, s) && contig(beta, 1) && dstate.ty == Ty::F32 && dstate.contiguous()
         && dstate.nelements() == s * s * heads;
     if !ok { return Err(format!("kda::gdn_scan: q, k, v F32 [128, H, rows], gate [128, H, rows] and beta [1, H, rows] contiguous, state [128, 128, H]; got v [{s}, {heads}, {rows}]")); }
-    ctx.node(Lk::GdnScan { kslots: kslots as u32 }, Ty::F32, &[s * heads, rows + kslots * s, 1, 1],
+    ctx.node(Lk::GdnScan { kslots: fits(kslots)? }, Ty::F32, &[s * heads, rows + kslots * s, 1, 1],
              &ins(&[q, k, v, g, beta, state]), Out::New, DstEff::Full, "gdn_scan")
 }
 
@@ -94,7 +94,7 @@ pub unsafe fn kda_keep(ctx: &Rec, qkv: Tn, state: Tn, after: Tn, end: i64) -> Re
         && (0..=rows).contains(&end);
     if !ok { return Err(format!("kda::kda_keep: qkv [{ch}, {rows}], state F32 [3, {ch}], end {end} in 0..={rows}")); }
     let src = [(qkv, Eff::In), (state, Eff::In), (after, Eff::Order)];
-    ctx.node(Lk::KdaKeep { end: end as u32 }, Ty::F32, &[3, ch, 1, 1], &src, Out::New, DstEff::Full, "kda_keep")
+    ctx.node(Lk::KdaKeep { end: fits(end)? }, Ty::F32, &[3, ch, 1, 1], &src, Out::New, DstEff::Full, "kda_keep")
 }
 
 /// A layer's KDA descriptor as a tensor: I32 `[4, 8]`, an entry a column -- (lane, first row, rows, first plane).
@@ -149,7 +149,9 @@ pub unsafe fn kda_scan(ctx: &Rec, q: Tn, k: Tn, v: Tn, g: Tn, beta: Tn, state: T
     let (dq, dv, dbeta) = (ctx.d(q), ctx.d(v), ctx.d(beta));
     let (dstate, dplanes, ddesc) = (ctx.d(state), ctx.d(planes), ctx.d(desc));
     let (s, h, rows) = (dq.ne[0], dq.ne[1], dq.ne[2]);
-    let d = (s * s * h) as usize;
+    // a head's state for each head; 0 for no head, and where the product does not fit
+    let whole = s.checked_mul(s).and_then(|n| n.checked_mul(h)).unwrap_or(0);
+    let states = |t: &Desc| t.ty == f && whole > 0 && t.nelements() % whole == 0;
     let same = |t: Tn| {
         let t = ctx.d(t);
         t.ty == f && t.ne[0] == s && t.ne[1] == h && t.ne[2] == rows && t.ne[3] == 1
@@ -158,10 +160,11 @@ pub unsafe fn kda_scan(ctx: &Rec, q: Tn, k: Tn, v: Tn, g: Tn, beta: Tn, state: T
         && [q, k, g, beta, state, planes].iter().all(|&t| ctx.d(t).contiguous())
         && dv.nb[0] == 4 && dv.nb[1] == 4 * s as usize && dv.nb[2] % 4 == 0
         && dbeta.ty == f && dbeta.nelements() == h * rows
-        && dstate.ty == f && dstate.nelements() as usize % d == 0
-        && dplanes.ty == f && dplanes.nelements() as usize % d == 0
-        && kda_desc_ok(&ddesc);
-    if !ok { return Err(format!("kda::kda_scan: q, k, v, g F32 [{HEAD_DIM}, H, rows], beta H*rows, state and planes whole states of {HEAD_DIM}*{HEAD_DIM}*H, desc I32 [4, 8]")); }
+        && states(&dstate) && states(&dplanes) && kda_desc_ok(&ddesc);
+    if !ok {
+        return Err(format!("kda::kda_scan: q, k, v, g F32 [{HEAD_DIM}, H >= 1, rows], beta H*rows, state and planes \
+                            whole states of {HEAD_DIM}*{HEAD_DIM}*H, desc I32 [4, 8]"));
+    }
     let src = [(q, Eff::In), (k, Eff::In), (v, Eff::In), (g, Eff::In), (beta, Eff::In), (state, Eff::InOut),
                (planes, Eff::OutPart), (desc, Eff::In)];
     ctx.node(Lk::KdaScan { entries, layer, variant }, Ty::F32, &[s, h, rows], &src, Out::New, DstEff::Part, "kda_scan")
@@ -189,7 +192,8 @@ pub unsafe fn kda_put(ctx: &Rec, win: Tn, state: Tn, planes: Tn, conv_in: Tn, de
     let (dconv_in, ddesc) = (ctx.d(conv_in), ctx.d(desc));
     let ok = [win, state, planes, conv_in].iter().all(|&t| { let t = ctx.d(t); t.ty == f && t.contiguous() })
         && dconv_in.ne[0] == dwin.ne[0] + 1 && dconv_in.ne[1] == dwin.ne[1] && kda_desc_ok(&ddesc)
-        && state_len > 0 && dstate.nelements() as u32 % state_len == 0 && dplanes.nelements() as u32 % state_len == 0;
+        && state_len > 0 && dstate.nelements() % state_len as i64 == 0
+        && dplanes.nelements() % state_len as i64 == 0;
     if !ok { return Err("kda::kda_put: win [d_conv - 1, chans, lanes], conv_in [d_conv, chans, rows], state and planes whole states, desc I32 [4, 8]".into()); }
     // without `restore` the launch touches neither the state nor the planes: they order it (`Eff::Order`)
     let (state_eff, planes_eff) = if restore { (Eff::OutPart, Eff::In) } else { (Eff::Order, Eff::Order) };

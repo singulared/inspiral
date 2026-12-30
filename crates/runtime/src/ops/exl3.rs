@@ -2,7 +2,7 @@
 //! weights. The experts' grouped GEMMs are moe.rs's. Their launches are ops.rs's.
 
 use super::counters::Exl3Counters;
-use super::ins;
+use super::{fits, ins};
 use super::weights::{whole_rate, Exl3Dims, Exl3Matrix, Exl3Stack};
 use crate::kernels::{exl3_counters, exl3_part_floats, exl3_part_floats_ids};
 use crate::lk::{DstEff, Eff, Lk};
@@ -31,10 +31,10 @@ pub unsafe fn exl3_linear(ctx: &Rec, x: Tn, w: Exl3Matrix, counters: &Exl3Counte
     let dx = ctx.d(x);
     let rows = dx.ne[1] * dx.ne[2] * dx.ne[3];
     let ok = dx.ty == Ty::F32 && dx.ne[0] == 16 * kts && (1..=8).contains(&rows) && dx.contiguous()
-        && counters.count() >= exl3_counters(nts as u32, rows as u32) as i64;
+        && counters.count() >= exl3_counters(fits(nts)?, fits(rows)?) as i64;
     if !ok { return Err("exl3::exl3_linear: x F32 [in, 1..=8] contiguous, counters for its groups".into()); }
     let counters = counters.tensor(ctx);
-    let part = ctx.leaf(Ty::F32, &[exl3_part_floats(kts as u32, nts as u32, rows as u32) as i64])?;
+    let part = ctx.leaf(Ty::F32, &[exl3_part_floats(fits(kts)?, fits(nts)?, fits(rows)?) as i64])?;
     let src = [(x, Eff::In), (trellis, Eff::In), (suh, Eff::In), (svh, Eff::In), (counters, Eff::Restoring),
                (part, Eff::Scratch)];
     ctx.node(Lk::Exl3Linear, Ty::F32, &[16 * nts, rows], &src, Out::New, DstEff::Full, "exl3_linear")
@@ -64,10 +64,10 @@ pub unsafe fn exl3_linear_ids(ctx: &Rec, x: Tn, ids: Tn, w: Exl3Stack, counters:
                             {slots} slots × {groups} groups of counters"));
     }
     let counters = counters.tensor(ctx);
-    let part = ctx.leaf(Ty::F32, &[exl3_part_floats_ids(kts as u32, nts as u32, slots as u32) as i64])?;
+    let part = ctx.leaf(Ty::F32, &[exl3_part_floats_ids(fits(kts)?, fits(nts)?, fits(slots)?) as i64])?;
     let src = [(x, Eff::In), (trellis, Eff::In), (suh, Eff::In), (svh, Eff::In), (counters, Eff::Restoring),
                (part, Eff::Scratch), (ids, Eff::In)];
-    ctx.node(Lk::Exl3LinearIds { x_div: x_div as u32 }, Ty::F32, &[16 * nts, n_used, nt], &src, Out::New, DstEff::Full,
+    ctx.node(Lk::Exl3LinearIds { x_div: fits(x_div)? }, Ty::F32, &[16 * nts, n_used, nt], &src, Out::New, DstEff::Full,
              "exl3_linear_ids")
 }
 

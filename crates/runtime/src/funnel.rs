@@ -142,21 +142,27 @@ pub struct Dispatch {
 }
 
 impl Dispatch {
-    /// Symbol `id` launched with `a` at `geom`, the fields' bytes copied once (`take`).
+    /// Symbol `id` launched with `a` at `geom`, the fields' bytes copied once (`take`, whose refusals are its own).
     pub fn new<A: EntryArgs>(id: KernelId, geom: Geom, a: &A, what: &'static str) -> Result<Dispatch, String> {
         let mut d = Dispatch { id, geom, args: ArgBytes([0; ARGS_MAX]), note: None, what };
         d.take(a)?;
         Ok(d)
     }
 
-    /// `a`'s fields into the bytes, each at its offset in the list. Refused: a symbol of another entry, and a null
-    /// pointer in a field that is not `Maybe` or `MaybeOut`.
+    /// `a`'s fields into the bytes, each at its offset in the list. Refused: a symbol of another entry, a null pointer
+    /// in a field that is not `Maybe` or `MaybeOut`, and 2^32 threads or more along x. HIP multiplies the grid by the
+    /// block in 32 bits, so it would launch the low word's part of the work, and its own check of the product, which
+    /// comes after, passes. A grid y or z past HIP's limit is HIP's Err at the run.
     #[inline(always)]
     fn take<A: EntryArgs>(&mut self, a: &A) -> Result<(), String> {
         let (entry, id, what) = (<A::K as Kernel>::ENTRY, self.id, self.what);
         let sym = || id.name().to_string_lossy();
         if !entry.ids.contains(&id) {
             return Err(format!("{what}: {} is launched as {}, its entry is {}", sym(), entry.name, id.entry().name));
+        }
+        let (blocks, threads) = (self.geom.grid[0], self.geom.block);
+        if blocks.checked_mul(threads).is_none() {
+            return Err(format!("{what}: {blocks} blocks of {threads} threads: more than a launch takes"));
         }
         let base = (a as *const A).cast::<u8>();
         for f in entry.fields {
@@ -232,8 +238,8 @@ impl<const N: usize> Dispatches<N> {
         Ok(ds)
     }
 
-    /// Symbol `id` launched with `a` at `geom` after the others, made in its place (`Dispatch::new`'s refusals); one
-    /// past N refused.
+    /// Symbol `id` launched with `a` at `geom` after the others, made in its place (`take`'s refusals); one past N
+    /// refused.
     pub fn add<A: EntryArgs>(&mut self, id: KernelId, geom: Geom, a: &A, what: &'static str) -> Result<(), String> {
         let slot = self.d.get_mut(self.n).ok_or_else(|| format!("{what}: more than {N} launches"))?;
         slot.write(Dispatch { id, geom, args: ArgBytes([0; ARGS_MAX]), note: None, what }).take(a)?;

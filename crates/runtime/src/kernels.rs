@@ -112,6 +112,17 @@ pub fn exl3_dequant_t(trellis: *const u16, w: *mut u16, kts: u32, nts: u32, k: u
 /// The block count `exl3_ksplit` stays within (found by a sweep of the GPU's occupancy).
 pub const EXL3_BLOCK_CAP: u32 = 240;
 
+/// The product of a launch's sizes, for its launcher `what`. Err past a u32: its low word would launch a part of the
+/// work, and nothing would say so.
+fn count(what: &str, sizes: &[u32]) -> Result<u32, String> {
+    let n = sizes.iter().try_fold(1u32, |n, &m| n.checked_mul(m));
+    n.ok_or_else(|| format!("{what}: {sizes:?}: a product that a u32 does not hold"))
+}
+
+/// The product of what a scratch, or a part of one, is sized by. It stops at the most a usize holds, which no recording
+/// takes as a dim: a wrapped one would make a scratch that its kernel writes past.
+fn scratch(sizes: &[u32]) -> usize { sizes.iter().fold(1usize, |n, &m| n.saturating_mul(m as usize)) }
+
 /// `exl3_linear`'s rows (1..=8) as (R, chunks): chunks of at most 4 rows (an 8×16 accumulator block spills), as even as
 /// they come (5 = 3 + 2, 7 = 4 + 3).
 pub fn exl3_chunks(rows: u32) -> (u32, u32) {
@@ -124,29 +135,34 @@ pub fn exl3_chunks(rows: u32) -> (u32, u32) {
 /// where a launch is recorded, for the size of its part, and again where it is lowered.
 fn exl3_split(kts: u32, groups: u32, fits: impl Fn(u32) -> bool) -> u32 {
     let n = kts / 8;
-    (1..=n).rev().filter(|d| n % d == 0).find(|&d| groups * d <= EXL3_BLOCK_CAP && fits(d))
+    (1..=n).rev().filter(|d| n % d == 0)
+        .find(|&d| groups.checked_mul(d).is_some_and(|blocks| blocks <= EXL3_BLOCK_CAP) && fits(d))
         .or_else(|| (1..=n).filter(|d| n % d == 0).find(|&d| fits(d))).unwrap_or(n)
 }
+
+/// Whether a split of `per` tile rows fits the 64 KiB of LDS at `r` rows a chunk. Their activations alone take 64 B
+/// each, so more than 1024 do not, whatever `lds_bytes` makes of them in 32 bits.
+fn exl3_lds_fits(per: u32, r: u32) -> bool { per <= 1024 && abi::exl3_linear::lds_bytes(per, r) <= 65536 }
 
 /// `exl3_linear`'s split for a [kts, nts] trellis, one per shape whatever the row count: a row's sums are added in the
 /// split's order, so a row decoded alone and the same row in a batched round must see the same split. It is the
 /// split of a single chunk (1-4 rows) with the LDS of the largest (4 rows); 5-8 rows run two chunks of it.
 pub fn exl3_ksplit(kts: u32, nts: u32) -> u32 {
-    use abi::exl3_linear::{lds_bytes, COLS};
-    exl3_split(kts, nts.div_ceil(COLS), |d| lds_bytes(kts / d, 4) <= 65536)
+    use abi::exl3_linear::COLS;
+    exl3_split(kts, nts.div_ceil(COLS), |d| exl3_lds_fits(kts / d, 4))
 }
 
 /// Floats `exl3_linear` needs in `part` for a [kts, nts] trellis at `rows` rows.
 pub fn exl3_part_floats(kts: u32, nts: u32, rows: u32) -> usize {
     use abi::exl3_linear::COLS;
     let (r, chunks) = exl3_chunks(rows);
-    (nts.div_ceil(COLS) * chunks * exl3_ksplit(kts, nts) * r * COLS * 16) as usize
+    scratch(&[nts.div_ceil(COLS), chunks, exl3_ksplit(kts, nts), r, COLS, 16])
 }
 
 /// Counters `exl3_linear` needs at `rows` rows: one per column group and chunk.
 pub fn exl3_counters(nts: u32, rows: u32) -> usize {
     use abi::exl3_linear::COLS;
-    (nts.div_ceil(COLS) * exl3_chunks(rows).1) as usize
+    scratch(&[nts.div_ceil(COLS), exl3_chunks(rows).1])
 }
 
 /// The decode GEMV (see `abi::exl3_linear`): 1..=8 rows of x `[rows][16·kts]` f32 into y `[rows][16·nts]`.
@@ -163,7 +179,7 @@ pub fn exl3_linear_split(rows: u32, x: *const f32, trellis: *const u16, suh: *co
     use abi::exl3_linear::{lds_bytes, BLOCK, COLS};
     // the rows checked before they are split (`exl3_chunks` divides by their chunks)
     if !(1..=8).contains(&rows) || !(2..=5).contains(&k) || kts % 8 != 0 || nts % 8 != 0 || ksplit == 0 || (kts / 8) % ksplit != 0
-        || lds_bytes(kts / ksplit, exl3_chunks(rows).0) > 65536 {
+        || !exl3_lds_fits(kts / ksplit, exl3_chunks(rows).0) {
         return Err(format!("exl3_linear: {rows} rows, K={k}, {kts} x {nts} tiles, ksplit {ksplit} (rows 1..=8, K 2..=5, both \
                             multiples of 8, ksplit dividing kts/8 within 64 KiB of LDS)"));
     }
@@ -182,14 +198,14 @@ pub const EXL3_IDS_SLOTS: u32 = 8;
 /// `exl3_linear_ids`'s split for a [kts, nts] expert trellis, one per shape whatever the slot count (as `exl3_ksplit`):
 /// the split of `EXL3_IDS_SLOTS` slots.
 pub fn exl3_ksplit_ids(kts: u32, nts: u32) -> u32 {
-    use abi::exl3_linear::{lds_bytes, COLS};
-    exl3_split(kts, nts.div_ceil(COLS) * EXL3_IDS_SLOTS, |d| lds_bytes(kts / d, 1) <= 65536)
+    use abi::exl3_linear::COLS;
+    exl3_split(kts, nts.div_ceil(COLS) * EXL3_IDS_SLOTS, |d| exl3_lds_fits(kts / d, 1))
 }
 
 /// Floats `exl3_linear_ids` needs in `part`.
 pub fn exl3_part_floats_ids(kts: u32, nts: u32, slots: u32) -> usize {
     use abi::exl3_linear::COLS;
-    (slots * nts.div_ceil(COLS) * exl3_ksplit_ids(kts, nts) * COLS * 16) as usize
+    scratch(&[slots, nts.div_ceil(COLS), exl3_ksplit_ids(kts, nts), COLS, 16])
 }
 
 /// The expert GEMV (see `abi::exl3_linear_ids`).
@@ -242,6 +258,7 @@ pub fn kda_win(conv_in: *mut f32, qkv: *const f32, win: *const f32, desc: *const
                d_conv: u32, entries: u32) -> Result<Dispatch, String> {
     use abi::kda_win::{grid, BLOCK, LDS_BYTES};
     if entries == 0 || entries as usize > abi::kda_scan::ENTRIES || d_conv < 2 { return Err(format!("kda_win: {entries} entries, d_conv {d_conv}")); }
+    count("kda_win", &[rows, chans])?;
     let geom = Geom { grid: [grid(rows, chans), 1, 1], block: BLOCK, lds: LDS_BYTES };
     let args = k::kda_win::Args { conv_in: Out(conv_in.cast()), qkv: In(qkv.cast()), win: In(win.cast()),
                                   desc: In(desc), rows, chans, d_conv, entries };
@@ -457,7 +474,7 @@ pub fn exl3_moe_gu(x: *const f32, ids: *const i32, trellis: [*const u16; 2], suh
     moe_route(&mut ds, ids, meta, slots, experts, true)?;
     for p in 0..2 {
         moe_gather(&mut ds, x, ids, meta, suh[p], a16, slots, experts, kts, x_div)?;
-        let gu = gu.wrapping_add(p * (slots * 16 * nts) as usize);
+        let gu = gu.wrapping_add(p * scratch(&[slots, 16, nts]));
         moe_gemm(&mut ds, a16, trellis[p], meta, svh[p], gu, slots, experts, kts, nts, k, true, true)?;
     }
     Ok(ds)
@@ -486,7 +503,7 @@ fn moe_check(what: &str, slots: u32, experts: u32, kts: u32, nts: u32, k: u32, x
     use abi::exl3_moe_gemm::{KS, MAX_EXPERTS, MAX_INF, NT, NT2};
     let nt = if v2 { NT2 } else { NT };
     if !(2..=5).contains(&k) || kts % KS != 0 || nts % (nt / 16) != 0 || experts == 0 || experts > MAX_EXPERTS || slots == 0
-        || slots >= 1 << 16 || 16 * kts > MAX_INF || x_div == 0 || slots % x_div != 0 {
+        || slots >= 1 << 16 || kts > MAX_INF / 16 || x_div == 0 || slots % x_div != 0 {
         return Err(format!("{what}: K={k}, {kts} x {nts} tiles, {experts} experts, {slots} slots by {x_div}"));
     }
     Ok(())
@@ -536,7 +553,9 @@ fn moe_gemm<const N: usize>(ds: &mut Dispatches<N>, a16: *const u16, trellis: *c
 pub fn hc_mix(x: *const f32, fnw: *const u16, scale: *const f32, base: *const f32, dst: *mut f32, nt: u32, d: u32,
               rms_eps: f32, eps: f32, iters: u32) -> Result<Dispatch, String> {
     use abi::hc_mix::{BLOCK, HC, LDS_BYTES, TOKENS};
-    if nt == 0 || iters == 0 || (HC * d) % (16 * (BLOCK / 32)) != 0 { return Err(format!("hc_mix: {nt} tokens of {d}, {iters} iterations")); }
+    if nt == 0 || iters == 0 || count("hc_mix", &[HC, d])? % (16 * (BLOCK / 32)) != 0 {
+        return Err(format!("hc_mix: {nt} tokens of {d}, {iters} iterations"));
+    }
     let geom = Geom { grid: [nt.div_ceil(TOKENS), 1, 1], block: BLOCK, lds: LDS_BYTES };
     let args = k::hc_mix::Args { x: In(x), fnw: In(fnw.cast()), scale: In(scale), base: In(base), dst: Out(dst), nt, d,
                                  rms_eps, eps, iters };
@@ -547,7 +566,9 @@ pub fn hc_mix(x: *const f32, fnw: *const u16, scale: *const f32, base: *const f3
 /// part `[SLICES][nt][MIX + 1]`.
 pub fn hc_mix_part(x: *const f32, fnw: *const u16, part: *mut f32, nt: u32, d: u32) -> Result<Dispatch, String> {
     use abi::hc_mix::{BLOCK, DEC_ROWS, HC, LDS_PART, SLICES};
-    if nt == 0 || nt > DEC_ROWS || (HC * d) % (SLICES * 16 * (BLOCK / 32)) != 0 { return Err(format!("hc_mix_part: {nt} tokens of {d}")); }
+    if nt == 0 || nt > DEC_ROWS || count("hc_mix_part", &[HC, d])? % (SLICES * 16 * (BLOCK / 32)) != 0 {
+        return Err(format!("hc_mix_part: {nt} tokens of {d}"));
+    }
     let geom = Geom { grid: [SLICES, 1, 1], block: BLOCK, lds: LDS_PART };
     let args = k::hc_mix_part::Args { x: In(x), fnw: In(fnw.cast()), part: Out(part), nt, d };
     Dispatch::new(KernelId::hc_mix_part, geom, &args, "hc_mix_part")
@@ -621,7 +642,8 @@ pub fn kda_gate(x: *const f32, dt_bias: *const f32, a: *const f32, y: *mut f32, 
         return Err(format!("kda_gate: {n} elements, {d_inner} channels, heads of {head_dim}, beta {n_head} at stride {b_stride}"));
     }
     let nb = n / d_inner * n_head;
-    let geom = Geom { grid: [grid(n + nb), 1, 1], block: BLOCK, lds: LDS_BYTES };
+    let all = n.checked_add(nb).ok_or_else(|| format!("kda_gate: {n} and {nb} elements: more than a u32 holds"))?;
+    let geom = Geom { grid: [grid(all), 1, 1], block: BLOCK, lds: LDS_BYTES };
     let args = k::kda_gate::Args { x: In(x), dt_bias: In(dt_bias), a: In(a), y: Out(y), n, d_inner, head_dim, lower,
                                    b: In(b), b_stride, n_head, nb };
     Dispatch::new(KernelId::kda_gate, geom, &args, "kda_gate")
@@ -684,7 +706,7 @@ pub fn embed_q8(table: *const u8, row_bytes: u32, ids: *const i32, y: *mut f32, 
 /// The mean over the mHC streams (see `abi::hc_mean`): y [d, rows] from x [d, hc, rows].
 pub fn hc_mean(x: *const f32, y: *mut f32, d: u32, hc: u32, rows: u32) -> Result<Dispatch, String> {
     use abi::hc_mean::{grid, BLOCK, LDS_BYTES};
-    let n = d * rows;
+    let n = count("hc_mean", &[d, rows])?;
     if n == 0 || hc == 0 { return Err(format!("hc_mean: {rows} rows of {d}, {hc} streams")); }
     let geom = Geom { grid: [grid(n), 1, 1], block: BLOCK, lds: LDS_BYTES };
     let args = k::hc_mean::Args { x: In(x), y: Out(y), d, hc, n, inv: 1.0 / hc as f32 };
@@ -732,8 +754,9 @@ pub fn sel_expand(mode: usize, sel: *const i32, pc_i: *const i32, cbase: *const 
                   tail_i: *const i32, tail_f: *const f32, pos: *const f32, out: *mut u32, select_k: u32, kpool: u32,
                   queries: u32) -> Result<Dispatch, String> {
     use abi::sel_expand::{BLOCK, LDS_BYTES};
-    let slots = select_k * kpool + kpool - 1;
     if mode > 2 || kpool == 0 || queries == 0 { return Err(format!("sel_expand: mode {mode}, {queries} queries, kpool {kpool}")); }
+    let slots = count("sel_expand", &[select_k, kpool])?.checked_add(kpool - 1)
+        .ok_or_else(|| format!("sel_expand: {select_k} pools of {kpool}: more cells than a u32 holds"))?;
     let id = [KernelId::sel_expand_cells, KernelId::sel_expand_mask, KernelId::sel_expand_valid][mode];
     let geom = Geom { grid: [slots.div_ceil(BLOCK), queries, 1], block: BLOCK, lds: LDS_BYTES };
     // `cbase` is null where the queries have no slot bases
@@ -763,7 +786,7 @@ pub fn gdn_scan(q: *const f32, k: *const f32, v: *const f32, g: *const f32, beta
 pub fn indexer_pool(key: *const u16, gate: *const u16, row: u32, ape: *const f32, cells: *const i32, y: *mut f32,
                     hd: u32, pools: u32) -> Result<Dispatch, String> {
     use abi::indexer_pool::{grid, BLOCK, LDS_BYTES};
-    let n = hd * pools;
+    let n = count("indexer_pool", &[hd, pools])?;
     if n == 0 || row < hd { return Err(format!("indexer_pool: {pools} pools of {hd}, cache rows {row} apart")); }
     let geom = Geom { grid: [grid(n), 1, 1], block: BLOCK, lds: LDS_BYTES };
     let args = k::indexer_pool::Args { key: In(key.cast()), gate: In(gate.cast()), row, ape: In(ape), cells: In(cells),
@@ -819,7 +842,7 @@ pub fn kda_keep(qkv: *const c_void, state: *const f32, y: *mut f32, ch: u32, end
 pub fn hc_post(x: *const c_void, res: *const f32, post: *const f32, comb: *const f32, y: *mut f32, d: u32, hc: u32,
                rows: u32, strides: [u32; 8], x16: bool) -> Result<Dispatch, String> {
     use abi::hc_post::{grid, BLOCK, LDS_BYTES};
-    let n = d * hc * rows;
+    let n = count("hc_post", &[d, hc, rows])?;
     if n == 0 { return Err(format!("hc_post: {rows} rows of {d}, {hc} streams")); }
     let [sx1, sr1, sr2, sp0, sp1, sc0, sc1, sc2] = strides;
     let geom = Geom { grid: [grid(n), 1, 1], block: BLOCK, lds: LDS_BYTES };
@@ -978,7 +1001,7 @@ pub fn moe_router(logits: *const f32, bias: *const f32, out: *mut u32, rows: u32
 pub fn moe_combine(d: *const f32, w: *const f32, s: *const f32, y: *mut f32, n_embd: u32, n_used: u32, rows: u32)
                    -> Result<Dispatch, String> {
     use abi::moe_combine::{grid, BLOCK, LDS_BYTES};
-    let n = n_embd * rows;
+    let n = count("moe_combine", &[n_embd, rows])?;
     if n == 0 || n_used == 0 { return Err(format!("moe_combine: {rows} rows of {n_embd}, {n_used} experts")); }
     let geom = Geom { grid: [grid(n), 1, 1], block: BLOCK, lds: LDS_BYTES };
     let args = k::moe_combine::Args { d: In(d), w: In(w), s: Maybe(s), y: Out(y), n_embd, n_used, n };

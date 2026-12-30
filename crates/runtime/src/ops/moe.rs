@@ -1,7 +1,7 @@
 //! The moe builders: the router, the EXL3 expert stacks at prefill (one stack at a time, or the routed FFN in two
 //! halves) and the combine. Their launches are ops.rs's.
 
-use super::ins;
+use super::{fits, ins};
 use super::weights::{same_recording, Exl3Dims, Exl3Stack};
 use crate::lk::{DstEff, Eff, Lk};
 use crate::rec::{Desc, Out, Rec, Recording, Tn};
@@ -25,11 +25,11 @@ pub unsafe fn exl3_moe_gemm(ctx: &Rec, x: Tn, ids: Tn, w: Exl3Stack, v2: bool) -
         && (1..=MAX_EXPERTS as i64).contains(&experts) && slots < 1 << 16
         && dx.contiguous() && dids.contiguous();
     if !ok { return Err(format!("moe::exl3_moe_gemm: x F32 [in, 1|n_used, nt], ids I32 [n_used, nt], contiguous; {slots} slots, {experts} experts")); }
-    let meta = ctx.leaf(Ty::I32, &[meta_ints(slots as u32, experts as u32) as i64])?;
+    let meta = ctx.leaf(Ty::I32, &[meta_ints(fits(slots)?, fits(experts)?) as i64])?;
     let a16 = ctx.leaf(Ty::F16, &[slots * 16 * kts])?;
     let src = [(x, Eff::In), (trellis, Eff::In), (ids, Eff::In), (meta, Eff::Scratch), (a16, Eff::Scratch),
                (suh, Eff::In), (svh, Eff::In)];
-    ctx.node(Lk::Exl3MoeGemm { x_div: x_div as u32, v2 }, Ty::F32, &[16 * nts, n_used, nt], &src,
+    ctx.node(Lk::Exl3MoeGemm { x_div: fits(x_div)?, v2 }, Ty::F32, &[16 * nts, n_used, nt], &src,
              Out::New, DstEff::Full, "exl3_moe")
 }
 
@@ -47,7 +47,7 @@ pub unsafe fn moe_router(ctx: &Rec, logits: Tn, bias: Tn, n_used: i64, clamp: f3
         && (1..=32).contains(&n_used);
     if !ok { return Err(format!("moe::moe_router: logits F32 [{EXPERTS}, rows] and bias F32 [{EXPERTS}], contiguous; 1 to 32 used")); }
     let (ty, ne) = if ids { (Ty::I32, [n_used, rows, 1, 1]) } else { (Ty::F32, [1, n_used, rows, 1]) };
-    ctx.node(Lk::MoeRouter { n_used: n_used as u32, clamp, scale }, ty, &ne, &ins(&[logits, bias]), Out::New,
+    ctx.node(Lk::MoeRouter { n_used: fits(n_used)?, clamp, scale }, ty, &ne, &ins(&[logits, bias]), Out::New,
              DstEff::Full, if ids { "moe_router_ids" } else { "moe_router_w" })
 }
 
@@ -136,12 +136,12 @@ pub unsafe fn exl3_moe_gu(ctx: &Rec, x: Tn, ids: Tn, gate: Exl3Stack, up: Exl3St
         && dids.ty == Ty::I32 && dids.contiguous() && kts % KS as i64 == 0 && nts % 16 == 0
         && 16 * kts <= MAX_INF as i64 && (1..=MAX_EXPERTS as i64).contains(&experts) && slots < 1 << 16 && alike;
     if !ok { return Err(format!("moe::exl3_moe_gu: x F32 [in, 1, nt], ids I32 [n_used, nt], gate and up stacks alike, contiguous; {slots} slots")); }
-    let meta = ctx.leaf(Ty::I32, &[meta_ints(slots as u32, experts as u32) as i64])?;
+    let meta = ctx.leaf(Ty::I32, &[meta_ints(fits(slots)?, fits(experts)?) as i64])?;
     // rows of gate and up's inputs here and of down's in exl3_moe_down, which are as wide as their outputs
     let a16 = ctx.leaf(Ty::F16, &[slots * 16 * kts.max(nts)])?;
     let src = [(x, Eff::In), (ids, Eff::In), (gate[0], Eff::In), (up[0], Eff::In), (gate[1], Eff::In), (up[1], Eff::In),
                (gate[2], Eff::In), (up[2], Eff::In), (meta, Eff::Out), (a16, Eff::Scratch)];
-    let gu = ctx.node(Lk::Exl3MoeGu { n_used: n_used as u32 }, Ty::F32, &[2 * 16 * nts, n_used, nt], &src, Out::New,
+    let gu = ctx.node(Lk::Exl3MoeGu { n_used: fits(n_used)? }, Ty::F32, &[2 * 16 * nts, n_used, nt], &src, Out::New,
                       DstEff::Full, "exl3_moe_gu")?;
     Ok(Gu { gu, ids, meta, a16, experts, of: ctx.recording() })
 }

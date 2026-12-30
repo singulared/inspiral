@@ -1,5 +1,5 @@
 //! The recorder: a graph's tensors as its builders make them (`Rec`), and the plan made of them (`Planned`). It works
-//! on the host alone: its code holds no unsafe, names no device and does not depend on ggml.
+//! on the host alone: its code holds no unsafe block, names no device and does not depend on ggml.
 //!
 //! A tensor is a `Desc` -- type, shape and byte strides -- and a `Mem`, where its bytes are: a root the plan places, a
 //! view some bytes into a root, a persistent tensor at its own address (`Ext`), or a root of another plan (`Import`).
@@ -199,6 +199,13 @@ impl Desc {
         })
     }
 
+    /// Whether `at`, an address or an offset from one that is, begins a whole element: a multiple of the type's size.
+    /// Any does for Q8_0, whose blocks are read a byte at a time.
+    pub(super) fn whole_at(&self, at: usize) -> bool {
+        let (size, block) = self.ty.block();
+        block > 1 || at % size == 0
+    }
+
     /// ggml_is_contiguous_m_n(m, 4) (ggml.c:1515-1533): dim 0 at the type's size, unless it is one block; each dim past
     /// `m` right after the one before it, but a dim of 1, at any stride; and dims 1 to `m` at any stride, each starting
     /// the count again from its own ne * nb.
@@ -239,11 +246,14 @@ impl Desc {
     /// `self` (ggml.c:1819-1829): in `self`'s root, at the offsets' sum. Err where ggml asserts its view bound (1829):
     /// the view's contiguous bytes (`packed_bytes`), not its extent, past the root's end; never for a view of 0 bytes.
     /// ggml adds the offsets and the bytes in size_t, so an offset just below 2^64 passes its bound and lies before
-    /// the root. Here a sum past 2^64 is an Err, and so are a dim below 0 and bytes that do not fit.
+    /// the root. Here a sum past 2^64 is an Err, and so are a dim below 0 and bytes that do not fit. So is an offset
+    /// within an element, which ggml lets pass: with every root at a whole element (`Desc::whole_at`), every tensor of
+    /// a recording begins at one, as the kernels read and write whole elements.
     fn view_place(&self, at: Place, ne: [i64; 4], offs: usize) -> Result<Place, String> {
         let data = packed_bytes(self.ty, ne)?;
         let offs = at.offs.checked_add(offs)
             .ok_or_else(|| format!("a view {offs} B past an offset of {} B: a sum past 2^64", at.offs))?;
+        if !self.whole_at(offs) { return Err(format!("a view at {offs} B: within an element of {:?}", self.ty)); }
         if data != 0 && offs.checked_add(data).is_none_or(|end| end > at.root_bytes) {
             return Err(format!("a view of {data} B at {offs} in a root of {} B: past its end, which \
                                 ggml_new_tensor_impl asserts", at.root_bytes));
@@ -905,8 +915,9 @@ impl Planned {
 /// allocates only what the layout's own calls do: check_with's tree small blocks, its sorts and pack_into's being
 /// unstable (plan.rs's rec_walks_a_deep_chain counts them).
 ///
-/// A launch is recorded by one of ops/'s builders. Each is unsafe: its caller answers for what the builder does not
-/// check, which differs from one to the next. `cast_f16` alone is safe: it checks where its launch reads.
+/// A launch is recorded by one of ops/'s builders. One whose checks are shown to be enough is safe, as `add` is, and so
+/// is `cast_f16`, which checks where its launch reads. Any other is unsafe: its caller answers for what the builder
+/// does not check, which differs from one to the next.
 ///
 /// ```
 /// # use inspiral_runtime::{ops::copy::cast, rec::{Rec, Tn}, tensor::Ty};
@@ -1270,21 +1281,34 @@ impl Rec {
             let (ne, nb) = (d.ne, d.nb);
             return Err(format!("ne {ne:?} at strides {nb:?}, {offs} B into '{name}': past its {have} B"));
         }
-        // a plan's own roots, and its producer's, begin at whole elements (ALIGN)
-        let at = match g.nodes[of.index()].mem {
-            Mem::External(e) => g.externals[e as usize].at.0.get() as usize,
-            _ => 0,
-        };
-        if at.wrapping_add(offs) % d.ty.size() == 0 { return Ok(()); }
+        let at = begin(&g.nodes, &g.externals, of);
+        if d.whole_at(at.wrapping_add(offs)) { return Ok(()); }
         Err(format!("{offs} B into '{name}' at {at:#x}: within an element of {:?}", d.ty))
     }
+
+    /// Where `t` begins, but for a multiple of ALIGN: an address in a persistent tensor, else an offset in a plan's
+    /// root.
+    fn begins(&self, t: Tn) -> usize {
+        let g = self.inner.borrow();
+        begin(&g.nodes, &g.externals, root(&g.nodes, t)).wrapping_add(offset(&g.nodes, t))
+    }
+
+    /// Whether `t` begins at a multiple of `n` B, for a kernel that reads more than one element at a time. `n` divides
+    /// ALIGN.
+    pub(super) fn begins_at(&self, t: Tn, n: usize) -> bool { self.begins(t) % n == 0 }
 
     /// A launch's node, the ops/ builders': `lk`'s launch and params, of `ty` and shape `ne`, over `src` with what the
     /// launch does to each, named `name` unless it is empty, its memory as `out` says. Err where the declarations'
     /// structure does not hold (`declared`): shapes, types and strides are the builder's to check, or its caller's to
     /// answer for. The recording holds an `Out::Into`'s Ext as it does one that `external` takes.
+    ///
+    /// # Safety
+    /// In every run, what `lk`'s launch makes of these tensors reads and writes inside the extents they declare alone
+    /// (`Desc::checked_nbytes`): the output's and each source's. The rest is held elsewhere: each extent lies within
+    /// its root where the recording is planned (`held_lives`, `held_roots`), and each tensor begins at a whole element
+    /// (`Desc::whole_at`). A builder shows it, or is `unsafe` itself and hands it on.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn node(&self, lk: Lk, ty: Ty, ne: &[i64], src: &[(Tn, Eff)], out: Out, dst: DstEff, name: &str)
+    pub(super) unsafe fn node(&self, lk: Lk, ty: Ty, ne: &[i64], src: &[(Tn, Eff)], out: Out, dst: DstEff, name: &str)
                 -> Result<Tn, String> {
         let n = self.launch(lk, ty, ne, src, out, dst, name)?;
         Ok(self.push(n))
@@ -1439,6 +1463,13 @@ impl Rec {
         declared(name, ne, src, out, dst, |b| matches!(self.inner.borrow().nodes[b.index()].mem, Mem::View { .. }))?;
         packed_bytes(ty, padded(ne)).map_err(|e| format!("{name}: {e}"))?;
         let mut d = Desc::new(ty, ne);
+        // over other memory, whose type may be another
+        let over = match out {
+            Out::New => 0,
+            Out::Alias(k) | Out::Within(k) => self.begins(src[k as usize].0),
+            Out::Into(e) => e.at.0.get() as usize,
+        };
+        if !d.whole_at(over) { return Err(format!("{name}: an output at {over:#x}: within an element of {ty:?}")); }
         let mem = match out {
             Out::New => Mem::Owned,
             Out::Alias(k) => {
@@ -1513,6 +1544,15 @@ fn root_bytes(nodes: &[Node], externals: &[Ext], r: Id) -> usize {
     match nodes[r.index()].mem {
         Mem::External(e) => externals[e as usize].d.nbytes(),
         _ => nodes[r.index()].d.nbytes(),
+    }
+}
+
+/// Where root `r` begins: a persistent tensor's address; 0 for a plan's own root and for its producer's, which lie at
+/// multiples of ALIGN.
+fn begin(nodes: &[Node], externals: &[Ext], r: Id) -> usize {
+    match nodes[r.index()].mem {
+        Mem::External(e) => externals[e as usize].at.0.get() as usize,
+        _ => 0,
     }
 }
 
@@ -2187,6 +2227,21 @@ pub fn golden(dir: &str, name: &str, frozen: &str, lines: &[String]) -> Result<(
                 frozen.lines().nth(at), lines.get(at), lines.len()))
 }
 
+#[cfg(test)]
+mod made {
+    use super::{DstEff, Eff, Lk, Out, Rec, Tn, Ty};
+
+    impl Rec {
+        /// `node` for the tests, whose recordings run on no GPU
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn made(&self, lk: Lk, ty: Ty, ne: &[i64], src: &[(Tn, Eff)], out: Out, dst: DstEff, name: &str)
+                           -> Result<Tn, String> {
+            // SAFETY: no launch of it is issued
+            unsafe { self.node(lk, ty, ne, src, out, dst, name) }
+        }
+    }
+}
+
 /// The size functions and the views by hand, on the host with no device; the Rec's makers, finish, finish_ordered and
 /// resolve by hand; the lives check and the effect checks, each with plants it must refuse. plan.rs's tests hold
 /// what the makers and the plans give to goldens/dags.tsv.
@@ -2376,7 +2431,7 @@ mod tests {
                                             ("five dims", 1, 5, true), ("the control", MAX_SRC, 4, false)] {
             let r = Rec::new();
             let t = r.leaf(Ty::F32, &ROOT).expect("a root");
-            let got = r.node(Lk::Copy, Ty::F32, &[2; 5][..dims], &vec![(t, Eff::In); srcs], Out::New, DstEff::Full,
+            let got = r.made(Lk::Copy, Ty::F32, &[2; 5][..dims], &vec![(t, Eff::In); srcs], Out::New, DstEff::Full,
                              name);
             assert_eq!(got.is_err(), refused, "{name}: {got:?}");
         }
@@ -2386,12 +2441,12 @@ mod tests {
     /// root: an offset whose end or whose sum with the source's passes 2^64 (ggml's size_t wraps both, and the view
     /// lies before the root), a dim below 0 (also [2, -2^61], whose bytes ggml wraps to 0, a view past no bound), bytes
     /// that wrap to 48 and an element count that wraps to the root's 12. A view of 0 bytes is held to no bound, at the
-    /// root's end, past it and up to 2^64.
+    /// root's end, past it and up to 2^64, but it begins at a whole element as every other, where ggml's need not.
     #[test]
     fn views_that_do_not_fit_by_hand() {
         const MAX: usize = usize::MAX;
         let tail = Op::View1(8, 16);
-        let cases: [(&str, &[Op], bool); 17] = [
+        let cases: [(&str, &[Op], bool); 20] = [
             ("16 B up to the end", &[Op::View1(4, 32)], false),
             ("16 B, 4 past the end", &[Op::View1(4, 36)], true),
             ("16 B, their end at 2^64", &[Op::View1(4, MAX - 15)], true),
@@ -2403,7 +2458,10 @@ mod tests {
             ("a view's view, 8 B back", &[tail, Op::View1(4, MAX - 7)], true),
             ("a view's view, back past the root", &[tail, Op::View1(4, MAX - 23)], true),
             ("0 B at the end", &[Op::View1(0, 48)], false),
-            ("0 B far past it", &[tail, Op::View1(0, MAX - 16)], false),
+            ("0 B far past it", &[tail, Op::View1(0, MAX - 19)], false),
+            ("0 B within an element", &[tail, Op::View1(0, MAX - 16)], true),
+            ("16 B within an element", &[Op::View1(4, 2)], true),
+            ("rows within an element", &[tail, Op::View2([1, 2], 4, 1)], true),
             ("0 B at a sum of 2^64", &[tail, Op::View1(0, MAX - 15)], true),
             ("no element of -1 rows", &[Op::View2([0, -1], 16, 0)], true),
             ("-2^61 rows of 8 B", &[Op::View2([2, -(1 << 61)], 4, 0)], true),
@@ -2451,7 +2509,7 @@ mod tests {
         for (ne, refused) in cases {
             let r = Rec::new();
             let x = r.leaf(Ty::F32, &ROOT).expect("a root");
-            let node = r.node(Lk::Copy, Ty::F32, ne, &[(x, Eff::In)], Out::New, DstEff::Full, "y");
+            let node = r.made(Lk::Copy, Ty::F32, ne, &[(x, Eff::In)], Out::New, DstEff::Full, "y");
             for (made, got) in [("leaf", r.leaf(Ty::F32, ne)), ("input", r.input(Ty::F32, ne)), ("node", node)] {
                 assert_eq!(got.is_err(), refused, "{made} {ne:?}: {got:?}");
             }
@@ -2463,7 +2521,7 @@ mod tests {
         for (ne, fits) in [(&[half, half - 32][..], true), (&[half; 2], false), (&[half; 4], false)] {
             let (r, mut p) = (Rec::new(), Planned::default());
             let src: Vec<_> = ne.iter().map(|&n| (r.input(Ty::F32, &[n]).expect("an input"), Eff::In)).collect();
-            r.out(r.node(Lk::Copy, Ty::F32, &[0], &src, Out::New, DstEff::Full, "y").expect("y"));
+            r.out(r.made(Lk::Copy, Ty::F32, &[0], &src, Out::New, DstEff::Full, "y").expect("y"));
             let got = r.finish(None, &mut p);
             let want = format!("plan {:?}: its {} roots come to more than {} B", p.id, ne.len() + 1, isize::MAX);
             assert_eq!(got, if fits { Ok(Fit::Fits) } else { Err(want) }, "{ne:?}");
@@ -2616,7 +2674,7 @@ mod tests {
         assert_eq!(node_of(&r, r.reshape(x, &[32]).expect("a reshape")).op, NodeOp::View(ViewOp::Reshape));
         assert_eq!(node_of(&r, r.permute(x, [1, 0, 2, 3]).expect("a permute")).op, NodeOp::View(ViewOp::Permute));
         let lk = Lk::RmsNorm { eps: 1e-6 };
-        let y = r.node(lk, Ty::F32, &[8, 4], &[(x, Eff::In), (w, Eff::Scratch), (x, Eff::In)], Out::New, DstEff::Part,
+        let y = r.made(lk, Ty::F32, &[8, 4], &[(x, Eff::In), (w, Eff::Scratch), (x, Eff::In)], Out::New, DstEff::Part,
                        "y").expect("a launch");
         let n = node_of(&r, y);
         assert_eq!((n.mem, n.op, n.d, n.dst), (Mem::Owned, NodeOp::Launch(lk), Desc::new(Ty::F32, &[8, 4]),
@@ -2624,15 +2682,15 @@ mod tests {
         assert_eq!((&n.src[..4], &n.eff[..4]), (&[Some(x), Some(w), Some(x), None][..],
                                                 &[Eff::In, Eff::Scratch, Eff::In, Eff::In][..]));
         // copy's output in place on a row of the cache (its src 1), set_rows' on the cache itself (its src 0)
-        let copy = r.node(Lk::Copy, Ty::F16, &[16], &[(y, Eff::In), (row, Eff::Out)], Out::Alias(1), DstEff::Full,
+        let copy = r.made(Lk::Copy, Ty::F16, &[16], &[(y, Eff::In), (row, Eff::Out)], Out::Alias(1), DstEff::Full,
                           "copy").expect("a copy");
         let n = node_of(&r, copy);
         assert_eq!((n.mem, n.d.nb), (Mem::View { root: c, offs: 96 }, r.d(row).nb));
-        let set = r.node(Lk::SetRows, Ty::F16, &[16, 8], &[(c, Eff::OutPart), (y, Eff::In), (w, Eff::In)],
+        let set = r.made(Lk::SetRows, Ty::F16, &[16, 8], &[(c, Eff::OutPart), (y, Eff::In), (w, Eff::In)],
                          Out::Alias(0), DstEff::Part, "set_rows").expect("a set_rows");
         assert_eq!(node_of(&r, set).mem, Mem::View { root: c, offs: 0 });
         let mut on_y = r.view_1d(y, 4, 16).expect("a view of y");
-        on_y = r.node(Lk::Copy, Ty::F32, &[4], &[(w, Eff::In), (on_y, Eff::Out)], Out::Alias(1), DstEff::Full,
+        on_y = r.made(Lk::Copy, Ty::F32, &[4], &[(w, Eff::In), (on_y, Eff::Out)], Out::Alias(1), DstEff::Full,
                       "in place").expect("in place");
         assert_eq!(node_of(&r, on_y).mem, Mem::View { root: y, offs: 16 });
         assert!(r.view_1d(row, 81, 0).is_err(), "162 B at 96: past the cache's 256");
@@ -2651,7 +2709,7 @@ mod tests {
         let e = ext(0x40, Ty::F32, &[64, 16], 0x9000, "sink");
         let sink = r.external(&e);
         let rows = r.view_2d(gu, 64, 2, 256, 512).expect("gu's last rows");
-        let node = |src: &[(Id, Eff)], out, dst| r.node(Lk::Exl3MoeDown { limit: 7.0 }, Ty::F32, &[64, 4], src, out,
+        let node = |src: &[(Id, Eff)], out, dst| r.made(Lk::Exl3MoeDown { limit: 7.0 }, Ty::F32, &[64, 4], src, out,
                                                         dst, "n");
         let refused = |src: &[(Id, Eff)], out, dst, why: &str| {
             let err = node(src, out, dst).expect_err(why);
@@ -2676,7 +2734,7 @@ mod tests {
         assert_eq!((n.mem, n.d), (Mem::View { root: gu, offs: 0 }, Desc::new(Ty::F32, &[64, 4])));
         let on_ext = node(&[(sink, Eff::Out)], Out::Within(0), DstEff::Full).expect("within an external");
         assert_eq!(node_of(&r, on_ext).mem, Mem::View { root: sink, offs: 0 });
-        let into = |name| r.node(Lk::KdaPut { entries: 1, state_len: 64, restore: true }, Ty::F32, &[1],
+        let into = |name| r.made(Lk::KdaPut { entries: 1, state_len: 64, restore: true }, Ty::F32, &[1],
                                  &[(gu, Eff::OutPart)], Out::Into(&e), DstEff::Unwritten, name).expect("an Into");
         let (a, b) = (into("put.0"), into("put.1"));
         assert!(a != b && a != sink && b != sink, "two Intos into one sink: {a:?} {b:?}, its node {sink:?}");
@@ -2731,15 +2789,15 @@ mod tests {
             r.input(Ty::I32, &[4]).and_then(|t| r.name(t, "pos")).expect("pos");
         }
         let xs = r.view_2d(x, 64, 4, 256, 0).expect("x");
-        let h = r.node(Lk::Exl3Linear, Ty::F32, &[64, 4], &[(xs, Eff::In), (part, Eff::Scratch)], Out::New,
+        let h = r.made(Lk::Exl3Linear, Ty::F32, &[64, 4], &[(xs, Eff::In), (part, Eff::Scratch)], Out::New,
                        DstEff::Full, "h").expect("h");
-        let ids = r.node(Lk::MoeRouter { n_used: 2, clamp: 0.0, scale: 1.0 }, Ty::I32, &[2, 4], &[(h, Eff::In)],
+        let ids = r.made(Lk::MoeRouter { n_used: 2, clamp: 0.0, scale: 1.0 }, Ty::I32, &[2, 4], &[(h, Eff::In)],
                          Out::New, DstEff::Full, "ids").expect("ids");
         let kv = r.view_2d(c, 64, 4, 256, 1024).expect("kv rows");
-        let put = r.node(Lk::Copy, Ty::F32, &[64, 4], &[(h, Eff::In), (kv, Eff::Out)], Out::Alias(1), DstEff::Full,
+        let put = r.made(Lk::Copy, Ty::F32, &[64, 4], &[(h, Eff::In), (kv, Eff::Out)], Out::Alias(1), DstEff::Full,
                          "put").expect("put");
         let last = r.view_1d(h, 64, 768).expect("h's last row");
-        let y = r.node(Lk::Exl3Linear, Ty::F32, &[64], &[(last, Eff::In), (part, Eff::Scratch)], Out::New,
+        let y = r.made(Lk::Exl3Linear, Ty::F32, &[64], &[(last, Eff::In), (part, Eff::Scratch)], Out::New,
                        DstEff::Full, "y").expect("y");
         r.pin(part);
         r.out(y);
@@ -2805,7 +2863,7 @@ mod tests {
         let all = [r.input(Ty::F32, &[4]), r.view_1d(t, 4, 0), r.view_2d(t, 4, 1, 16, 0),
                    r.view_3d(t, [4, 1, 1], 16, 16, 0), r.view_4d(t, [4, 1, 1, 1], [16, 16, 16], 0), r.reshape(t, &[4]),
                    r.permute(t, [1, 0, 2, 3]), r.name(t, "x")];
-        let node = r.node(Lk::Copy, Ty::F32, &[4], &[(t, Eff::In)], Out::New, DstEff::Full, "y");
+        let node = r.made(Lk::Copy, Ty::F32, &[4], &[(t, Eff::In)], Out::New, DstEff::Full, "y");
         let made: Vec<usize> = all.into_iter().chain([node]).map(|m| m.expect("recorded").index()).collect();
         assert_eq!(made, [1, 2, 3, 4, 5, 6, 7, 0, 8], "each maker's node, name's its own");
         assert_eq!((r.d(t), r.recorded(t).name.to_string()), (Desc::new(Ty::F32, &[4]), "x".to_string()));
@@ -2844,7 +2902,7 @@ mod tests {
         let plan = |lk: Lk, eff: [Eff; 2], out: Out, dst: DstEff| {
             let r = Rec::new();
             let (a, b) = (r.input(Ty::F32, &[64]).expect("a"), r.leaf(Ty::F32, &[64]).expect("b"));
-            let t = r.node(lk, Ty::F32, &[64], &[(a, eff[0]), (b, eff[1])], out, dst, "t").expect("a launch");
+            let t = r.made(lk, Ty::F32, &[64], &[(a, eff[0]), (b, eff[1])], out, dst, "t").expect("a launch");
             held(&r, t)
         };
         let linear = |counters: Eff, part: Eff| {
@@ -2853,7 +2911,7 @@ mod tests {
             let scale = || t(Ty::F32, &[128], Eff::In);
             let src = [scale(), t(Ty::I16, &[32, 8, 8], Eff::In), scale(), scale(), t(Ty::I32, &[1], counters),
                        t(Ty::F32, &[512], part)];
-            let y = r.node(Lk::Exl3Linear, Ty::F32, &[128], &src, Out::New, DstEff::Full, "t").expect("a launch");
+            let y = r.made(Lk::Exl3Linear, Ty::F32, &[128], &src, Out::New, DstEff::Full, "t").expect("a launch");
             held(&r, y)
         };
         assert_eq!(plan(Lk::Add, [Eff::In, Eff::In], Out::New, DstEff::Full), Ok(()));
@@ -2892,7 +2950,7 @@ mod tests {
             let src = [t(Ty::F32, &[3, 8], eff[0]), t(Ty::F32, &[16], eff[1]), t(Ty::F32, &[16], eff[2]),
                        t(Ty::F32, &[4, 8], eff[3]), t(Ty::I32, &[4, 8], Eff::In)];
             let lk = Lk::KdaPut { entries: 1, state_len: 16, restore };
-            let y = r.node(lk, Ty::F32, &[1], &src, Out::New, DstEff::Unwritten, "t").expect("a launch");
+            let y = r.made(lk, Ty::F32, &[1], &src, Out::New, DstEff::Unwritten, "t").expect("a launch");
             held(&r, y)
         };
         let (order, whole) = ([Eff::OutPart, Eff::Order, Eff::Order, Eff::In],
@@ -2914,7 +2972,7 @@ mod tests {
                        t(Ty::F32, &[32, 16], Eff::In), t(Ty::F32, &[16], Eff::In), t(Ty::I32, &[1536], scratch),
                        t(Ty::I32, &[16], Eff::In)];
             let lk = Lk::Lid(LidParams { k: 24, splits, layer: 3, decode: false, p_slot: 4096 });
-            held(&r, r.node(lk, Ty::I32, &[24, 16], &src, Out::New, dst, "t").expect("a launch"))
+            held(&r, r.made(lk, Ty::I32, &[24, 16], &src, Out::New, dst, "t").expect("a launch"))
         };
         assert_eq!((lid(1, Eff::Scratch, DstEff::Full), lid(2, Eff::Scratch, DstEff::Full)), (Ok(()), Ok(())));
         for (splits, scratch, dst) in [(1, Eff::Out, DstEff::Full), (1, Eff::Scratch, DstEff::Unwritten),
@@ -2955,7 +3013,7 @@ mod tests {
         }
         let r = Rec::new();
         let (a, b) = (r.input(Ty::F32, &[64]).expect("a"), r.input(Ty::F32, &[64]).expect("b"));
-        let t = r.node(Lk::Add, Ty::F32, &[64], &[(a, Eff::In), (b, Eff::In)], Out::New, DstEff::Full, "sum");
+        let t = r.made(Lk::Add, Ty::F32, &[64], &[(a, Eff::In), (b, Eff::In)], Out::New, DstEff::Full, "sum");
         r.out(t.expect("a launch"));
         let mut p = Planned::default();
         assert_eq!(r.finish(None, &mut p), Ok(Fit::Fits));
@@ -3086,10 +3144,10 @@ mod tests {
         assert!(at.is_sorted(), "finish's lives check: {at:?}");
     }
 
-    /// The one safe way to a launch, `cast_f16`, over views of a persistent tensor of 64 f32 and of an import of as
-    /// many: whole, its last value alone and every other one are cast; one value past its end, by the stride and by the
-    /// offset, far past it, and a start within a value are refused, and no node recorded. finish takes a view past the
-    /// persistent tensor from an unsafe builder, whose caller answers for it
+    /// `cast_f16`, a cast that checks first, over views of a persistent tensor of 64 f32 and of an import of as many:
+    /// whole, its last value alone and every other one are cast; one value past its end, by the stride and by the
+    /// offset, and far past it are refused, and no node recorded; and a view that begins within a value is not made.
+    /// finish takes a view past the persistent tensor from an unsafe builder, whose caller answers for it
     #[test]
     fn a_safe_cast_stays_within_its_root() {
         let r = Rec::new();
@@ -3111,19 +3169,26 @@ mod tests {
                 assert_eq!(r.inner.borrow().nodes.len(), nodes, "no node");
             }
             for offs in [1, 2, 251] {
-                let e = r.cast_f16(view(1, 4, offs)).expect_err("within an element");
-                assert!(e.contains(&format!("{offs} B into '{name}' at ")) && e.ends_with("an element of F32"), "{e}");
+                let e = r.view_2d(t, 1, 1, 4, offs).expect_err("within an element");
+                assert_eq!(e, format!("a view at {offs} B: within an element of F32"));
             }
         }
-        // a persistent tensor's own address counts: half a f32 in, and a whole f16
+        // a persistent tensor's own address counts, which no owner gives (`Packed::ext`): half a f32 in, a whole f16
         let half = r.external(&ext(0x11, Ty::F32, &[8], 0x8002, "half"));
-        assert!(r.cast_f16(half).is_err() && r.cast_f16(r.view_1d(half, 7, 2).expect("a view")).is_ok());
+        let e = r.cast_f16(half).expect_err("within an element");
+        assert!(e.contains("0 B into 'half' at 0x8002: ") && e.ends_with("within an element of F32"), "{e}");
         assert!(r.cast_f16(r.external(&ext(0x12, Ty::F16, &[8], 0x8002, "h"))).is_ok());
+        // a persistent tensor's own bytes count, not those it takes with ALIGN's padding: 32 of 128
+        let few = r.external(&ext(0x14, Ty::F32, &[8], 0xa000, "few"));
+        for (step, ok) in [(28, true), (32, false)] {
+            let x = r.view_2d(few, 1, 2, step, 0).expect("a view");
+            assert_eq!(r.cast_f16(x).is_ok(), ok, "a value {step} B in, of 32");
+        }
         // a restore's output has its sink's bytes, not its own
         let sink = ext(0x13, Ty::F32, &[64], 0x9000, "sink");
         for (n, ok) in [(64, true), (65, false)] {
             let put = Lk::KdaPut { entries: 1, state_len: 64, restore: true };
-            let y = r.node(put, Ty::F32, &[n], &[(half, Eff::In)], Out::Into(&sink), DstEff::Unwritten, "y");
+            let y = r.made(put, Ty::F32, &[n], &[(half, Eff::In)], Out::Into(&sink), DstEff::Unwritten, "y");
             assert_eq!(r.cast_f16(y.expect("y")).is_ok(), ok, "{n} of the sink's 64");
         }
         let r = Rec::new();
@@ -3131,6 +3196,50 @@ mod tests {
         let wide = r.view_2d(w, 1, 64, 1 << 30, 0).expect("a view");
         r.out(unsafe { copy::cast(&r, wide, Ty::F16) }.expect("a builder's"));
         assert_eq!(r.finish(None, &mut Planned::default()), Ok(Fit::Fits));
+    }
+
+    /// Every tensor of a recording begins at a whole element of its type. A view of each kind within one is refused, at
+    /// whatever offset its source has, and one of Q8_0 is not, whose blocks are bytes; so is a launch into a sink that
+    /// begins within an element of the launch's type, whatever the sink's. `begins_at` counts from the root's address
+    #[test]
+    fn a_tensor_begins_at_a_whole_element() {
+        let r = Rec::new();
+        for (ty, whole) in [(Ty::F32, 4), (Ty::F16, 2), (Ty::I64, 8), (Ty::I8, 1), (Ty::Q8_0, 1)] {
+            let (t, row) = (r.leaf(ty, &[64, 4]).expect("a leaf"), Desc::new(ty, &[32]).nbytes());
+            for offs in 0..=16 {
+                let views = [r.view_1d(t, 32, offs), r.view_2d(t, 32, 1, row, offs),
+                             r.view_3d(t, [32, 1, 1], row, row, offs), r.view_4d(t, [32, 1, 1, 1], [row; 3], offs)];
+                for v in views {
+                    assert_eq!(v.is_ok(), offs % whole == 0, "{ty:?} at {offs}: {v:?}");
+                    let Ok(v) = v else { continue };
+                    for more in 0..=8 {
+                        assert_eq!(r.view_1d(v, 32, more).is_ok(), more % whole == 0, "{ty:?} at {offs} + {more}");
+                    }
+                }
+            }
+        }
+        let put = Lk::KdaPut { entries: 1, state_len: 64, restore: true };
+        for (at, ty, ok) in [(0x9000, Ty::F16, true), (0x9002, Ty::F16, false), (0x9002, Ty::F32, false)] {
+            let r = Rec::new();
+            let x = r.leaf(Ty::F32, &[64]).expect("a leaf");
+            let sink = ext(at as usize, ty, &[64], at, "sink");
+            let y = r.made(put, Ty::F32, &[8], &[(x, Eff::In)], Out::Into(&sink), DstEff::Unwritten, "y");
+            assert!(y.as_ref().err().is_none_or(|e| e == "y: an output at 0x9002: within an element of F32"), "{y:?}");
+            assert_eq!(y.is_ok(), ok, "into {ty:?} at {at:#x}");
+            // and an output over a source, whole or a view of it
+            let t = r.external(&sink);
+            let view = r.view_1d(t, 32, ty.size()).expect("a view");
+            for (over, out, ok) in [(t, Out::Alias(0), ok), (t, Out::Within(0), ok),
+                                    (view, Out::Alias(0), (at as usize + ty.size()) % 4 == 0)] {
+                let y = r.made(Lk::Copy, Ty::F32, &[8], &[(over, Eff::Out)], out, DstEff::Full, "y");
+                assert_eq!(y.is_ok(), ok, "over {ty:?} at {at:#x}: {y:?}");
+            }
+        }
+        let w = r.external(&ext(0x20, Ty::F16, &[64], 0x8002, "w"));
+        let at = |t, offs| r.begins_at(r.view_1d(t, 8, offs).expect("a view"), 4);
+        assert_eq!([at(w, 0), at(w, 2), at(w, 4), at(w, 6)], [false, true, false, true], "from 0x8002");
+        let h = r.leaf(Ty::F16, &[64]).expect("a leaf");
+        assert_eq!([at(h, 0), at(h, 2), at(h, 4), at(h, 6)], [true, false, true, false], "from a plan's root");
     }
 
     /// The lives check's extent rule through finish: a launch's source a view_3d 256 B into x, its planes 640 B apart,
@@ -3152,19 +3261,19 @@ mod tests {
         let r = Rec::new();
         let x = r.input(Ty::F32, &[64, 4]).expect("x");
         let v = r.view_3d(x, [16, 2, 2], 128, 640, 256).expect("x's rows apart");
-        r.out(r.node(Lk::Copy, Ty::F32, &[16, 2, 2], &[(v, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
+        r.out(r.made(Lk::Copy, Ty::F32, &[16, 2, 2], &[(v, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
         let (e, life) = (r.finish(None, &mut p), "owned root 0 (node 0) Life { size: 1024, from: 0, to: 1 }");
         assert_eq!(e, Err(format!("lives: plan {:?}: launch 0 'y' at step 1 touches 832 B at 256: {life}", p.id)));
         let r = Rec::new();
         let g = r.leaf(Ty::F32, &[16]).expect("g");
-        r.out(r.node(Lk::Copy, Ty::F32, &[64], &[(g, Eff::Out)], Out::Within(0), DstEff::Full, "w").expect("w"));
+        r.out(r.made(Lk::Copy, Ty::F32, &[64], &[(g, Eff::Out)], Out::Within(0), DstEff::Full, "w").expect("w"));
         let (e, life) = (r.finish(None, &mut p), "owned root 0 (node 0) Life { size: 128, from: 0, to: 0 }");
         assert_eq!(e, Err(format!("lives: plan {:?}: launch 0 'w' at step 0 touches 256 B at 0: {life}", p.id)));
         // two rows of 4 B, the second 8 B before the first and so 4 B before the root: an extent that fits, its end at
         // 2^64
         let r = Rec::new();
         let v = r.input(Ty::F32, &[64]).and_then(|x| r.view_2d(x, 1, 2, usize::MAX - 7, 4)).expect("x's rows back");
-        r.out(r.node(Lk::Copy, Ty::F32, &[1, 2], &[(v, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
+        r.out(r.made(Lk::Copy, Ty::F32, &[1, 2], &[(v, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
         let (e, life) = (r.finish(None, &mut p), "owned root 0 (node 0) Life { size: 256, from: 0, to: 1 }");
         let past = format!("lives: plan {:?}: launch 0 'y' at step 1 touches {} B at 4: {life}", p.id, usize::MAX - 3);
         assert_eq!(e, Err(past));
@@ -3178,7 +3287,7 @@ mod tests {
             (ne[k.max(1)], nbs[k.max(1) - 1]) = (n, nb);
             let v = r.view_4d(x, ne, nbs, 0).and_then(|v| if k > 0 { Ok(v) } else { r.permute(v, [1, 0, 2, 3]) });
             let v = v.expect("x's first 16 B, and 16 B at the stride");
-            r.out(r.node(Lk::Copy, Ty::F32, &r.d(v).ne, &[(v, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
+            r.out(r.made(Lk::Copy, Ty::F32, &r.d(v).ne, &[(v, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
             assert_eq!((r.d(v).nbytes(), r.d(v).checked_nbytes()), (wrapped, None), "dim {k}: {n} at {nb}");
             let (e, life) = (r.finish(None, &mut p), format!("Life {{ size: 128, from: 0, to: {i} }}"));
             let want = format!("lives: plan {:?}: launch 0 'y' at step {i} touches an extent ggml_nbytes wraps at 0: \
@@ -3188,7 +3297,7 @@ mod tests {
         let r = Rec::new();
         let x = r.input(Ty::Q8_0, &[32, 4]).expect("x");
         let v = r.view_2d(x, 32, 2, usize::MAX - 15, 0).and_then(|v| r.permute(v, [1, 0, 2, 3])).expect("x's rows");
-        r.out(r.node(Lk::Copy, Ty::F32, &[2, 32], &[(v, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
+        r.out(r.made(Lk::Copy, Ty::F32, &[2, 32], &[(v, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
         let (e, life) = (r.finish(None, &mut p), "owned root 0 (node 0) Life { size: 768, from: 0, to: 2 }");
         let want = format!("lives: plan {:?}: launch 0 'y' at step 2 touches an extent ggml_nbytes wraps at 0: \
                             {life}", p.id);
@@ -3199,7 +3308,7 @@ mod tests {
         let past = [r.view_2d(e, 4, 4, 64, 0), r.view_1d(x, 0, 4096), r.view_2d(x, 4, 2, 96, 0),
                     r.view_2d(x, 4, 1, usize::MAX - 15, 0), r.permute(g, [1, 0, 2, 3])];
         let src = past.map(|v| (v.expect("a view"), Eff::In));
-        r.out(r.node(Lk::Copy, Ty::F32, &[4], &src, Out::New, DstEff::Full, "y").expect("y"));
+        r.out(r.made(Lk::Copy, Ty::F32, &[4], &src, Out::New, DstEff::Full, "y").expect("y"));
         assert_eq!(r.finish(None, &mut p), Ok(Fit::Fits), "an external's, empty, within the life, a dim of 1's");
     }
 
@@ -3272,7 +3381,7 @@ mod tests {
         let o = Rec::new();
         let it = o.import(&planes);
         let (row, lane) = (o.view_1d(it, 64, 256).expect("row 1"), o.external(&ext(0x60, Ty::F32, &[64], 0x9000, "s")));
-        let snap = o.node(Lk::Copy, Ty::F32, &[64], &[(row, Eff::In), (lane, Eff::Out)], Out::Alias(1), DstEff::Full,
+        let snap = o.made(Lk::Copy, Ty::F32, &[64], &[(row, Eff::In), (lane, Eff::Out)], Out::Alias(1), DstEff::Full,
                           "snap").expect("the copy");
         o.finish_ordered(&[row, snap], planes.from, &mut p).expect("an ordered plan");
         assert!(p.slots.is_empty() && p.at.is_none(), "an ordered plan's slots, its bases");
@@ -3329,9 +3438,9 @@ mod tests {
         let c = r.external(&kv);
         let from = r.view_1d(c, 64, 2048).expect("row 8");
         let to = r.view_1d(c, 64, 256).expect("row 1");
-        let back = r.node(Lk::Copy, Ty::F32, &[64], &[(from, Eff::In), (to, Eff::Out)], Out::Alias(1), DstEff::Full,
+        let back = r.made(Lk::Copy, Ty::F32, &[64], &[(from, Eff::In), (to, Eff::Out)], Out::Alias(1), DstEff::Full,
                           "rollback").expect("the copy");
-        let restore = r.node(Lk::KdaPut { entries: 1, state_len: 64, restore: true }, Ty::F32, &[1],
+        let restore = r.made(Lk::KdaPut { entries: 1, state_len: 64, restore: true }, Ty::F32, &[1],
                              &[(c, Eff::OutPart), (from, Eff::In)], Out::Into(&kv), DstEff::Unwritten, "restore")
             .expect("the put");
         let mut p = Planned::default();
@@ -3378,7 +3487,7 @@ mod tests {
         let rollback = |r: &Rec, planes: Id| {
             let lane = r.external(&ext(0x60, Ty::F32, &[64], 0x9000, "state"));
             let snap = r.view_1d(planes, 64, 256).expect("row 1");
-            [snap, r.node(Lk::Copy, Ty::F32, &[64], &[(snap, Eff::In), (lane, Eff::Out)], Out::Alias(1), DstEff::Full,
+            [snap, r.made(Lk::Copy, Ty::F32, &[64], &[(snap, Eff::In), (lane, Eff::Out)], Out::Alias(1), DstEff::Full,
                           "snap").expect("the copy")]
         };
         let r = Rec::new();
@@ -3454,14 +3563,14 @@ mod tests {
         let kv = ext(0x30, Ty::F32, &[64, 16], 0x8000, "kv");
         let read = |r: &Rec, of: Id| {
             let n = r.d(of).nelements();
-            r.out(r.node(Lk::Copy, Ty::F32, &[n], &[(of, Eff::In)], Out::New, DstEff::Full, "read").expect("read"));
+            r.out(r.made(Lk::Copy, Ty::F32, &[n], &[(of, Eff::In)], Out::New, DstEff::Full, "read").expect("read"));
         };
         let put_at = |offs: usize, of: Option<Ext>, through: bool| {
             let r = Rec::new();
             let (x, c) = (r.input(Ty::F32, &[64]).expect("x"), r.external(&kv));
             let row = r.view_1d(c, 64, offs).expect("a row");
             let src = [(x, Eff::In), (row, Eff::Out)];
-            let put = r.node(Lk::Copy, Ty::F32, &[64], &src, Out::Alias(1), DstEff::Full, "put").expect("put");
+            let put = r.made(Lk::Copy, Ty::F32, &[64], &src, Out::Alias(1), DstEff::Full, "put").expect("put");
             r.pin(put);
             read(&r, if through { put } else { of.map_or(c, |e| r.external(&e)) });
             effects_of(&r)
@@ -3483,7 +3592,7 @@ mod tests {
             let (x, c) = (r.input(Ty::F32, &[64]).expect("x"), r.external(&counters));
             for (k, f) in f.into_iter().enumerate() {
                 let src = [(x, Eff::In), (c, f)];
-                r.out(r.node(Lk::Exl3Linear, Ty::F32, &[64], &src, Out::New, DstEff::Full, ["a", "b"][k]).expect("a"));
+                r.out(r.made(Lk::Exl3Linear, Ty::F32, &[64], &src, Out::New, DstEff::Full, ["a", "b"][k]).expect("a"));
             }
             effects_of(&r)
         };
@@ -3493,8 +3602,8 @@ mod tests {
         let in_place = |f: Eff, pin: bool, through: bool| {
             let r = Rec::new();
             let x = r.input(Ty::F32, &[64]).expect("x");
-            let g = r.node(Lk::Copy, Ty::F32, &[64], &[(x, Eff::In)], Out::New, DstEff::Full, "g").expect("g");
-            let down = r.node(Lk::Copy, Ty::F32, &[32], &[(g, f)], Out::Within(0), DstEff::Full, "down");
+            let g = r.made(Lk::Copy, Ty::F32, &[64], &[(x, Eff::In)], Out::New, DstEff::Full, "g").expect("g");
+            let down = r.made(Lk::Copy, Ty::F32, &[32], &[(g, f)], Out::Within(0), DstEff::Full, "down");
             let down = down.expect("down");
             if pin { r.pin(down) } else { r.sink(down) }
             read(&r, if through { down } else { g });
@@ -3511,12 +3620,12 @@ mod tests {
             let (x, c) = (r.input(Ty::F32, &[64]).expect("x"), r.external(&kv));
             let row = r.view_1d(c, 64, 0).expect("row 0");
             let src = [(x, Eff::In), (row, Eff::In)];
-            let conv = r.node(Lk::Copy, Ty::F32, &[64], &src, Out::New, DstEff::Full, "conv").expect("conv");
+            let conv = r.made(Lk::Copy, Ty::F32, &[64], &src, Out::New, DstEff::Full, "conv").expect("conv");
             let src = [(x, Eff::In), (conv, Eff::Order)];
-            let keep = || r.node(Lk::Copy, Ty::F32, &[64], &src, Out::New, DstEff::Full, "keep");
+            let keep = || r.made(Lk::Copy, Ty::F32, &[64], &src, Out::New, DstEff::Full, "keep");
             let first = if order { keep() } else { Ok(x) };
             let src = [(first.expect("keep"), Eff::In), (row, Eff::Out)];
-            let put = r.node(Lk::Copy, Ty::F32, &[64], &src, Out::Alias(1), DstEff::Full, "put").expect("put");
+            let put = r.made(Lk::Copy, Ty::F32, &[64], &src, Out::Alias(1), DstEff::Full, "put").expect("put");
             if pin { r.pin(put) } else { r.sink(put) }
             r.out(conv);
             effects_of(&r)
@@ -3549,9 +3658,9 @@ mod tests {
             let mut src = vec![(x.unwrap_or(c), Eff::In)];
             src.extend(rows.iter().map(|&k| (r.view_1d(c, 64, 256 * k).expect("a row"), Eff::Out)));
             let to = Out::Alias(rows.len() as u8);
-            r.pin(r.node(Lk::Copy, Ty::F32, &[wide], &src, to, dst, "put").expect("put"));
+            r.pin(r.made(Lk::Copy, Ty::F32, &[wide], &src, to, dst, "put").expect("put"));
             let row1 = r.external(&ext(0x40, Ty::F32, &[64], 0x8100, "row 1"));
-            r.out(r.node(Lk::Copy, Ty::F32, &[64], &[(row1, Eff::In)], Out::New, DstEff::Full, "read").expect("read"));
+            r.out(r.made(Lk::Copy, Ty::F32, &[64], &[(row1, Eff::In)], Out::New, DstEff::Full, "read").expect("read"));
             effects_of(&r)
         };
         let wide = put(128, DstEff::Full, &[0]);
@@ -3568,11 +3677,11 @@ mod tests {
         let in_root = |wide: i64, beside: Eff| {
             let r = Rec::new();
             let x = r.input(Ty::F32, &[64, 4]).expect("x");
-            let g = r.node(Lk::Copy, Ty::F32, &[64, 4], &[(x, Eff::In)], Out::New, DstEff::Full, "g").expect("g");
+            let g = r.made(Lk::Copy, Ty::F32, &[64, 4], &[(x, Eff::In)], Out::New, DstEff::Full, "g").expect("g");
             let p = r.external(&ext(0x50, Ty::F32, &[256], 0x80, "p"));
             let src = [(p, beside), (r.view_1d(g, 64, 256).expect("g's row 1"), Eff::Out)];
-            let put = r.node(Lk::Copy, Ty::F32, &[wide], &src, Out::Alias(1), DstEff::Full, "put").expect("put");
-            r.out(r.node(Lk::Copy, Ty::F32, &[wide], &[(put, Eff::In)], Out::New, DstEff::Full, "read").expect("read"));
+            let put = r.made(Lk::Copy, Ty::F32, &[wide], &src, Out::Alias(1), DstEff::Full, "put").expect("put");
+            r.out(r.made(Lk::Copy, Ty::F32, &[wide], &[(put, Eff::In)], Out::New, DstEff::Full, "read").expect("read"));
             effects_of(&r)
         };
         for beside in [Eff::In, Eff::Out] {
@@ -3583,14 +3692,14 @@ mod tests {
         assert_eq!(in_root(64, Eff::In), Ok(()), "g's row 1");
         let r = Rec::new();
         let x = r.input(Ty::F32, &[64]).expect("x");
-        let g = r.node(Lk::Copy, Ty::F32, &[64], &[(x, Eff::In)], Out::New, DstEff::Full, "g").expect("g");
-        let down = r.node(Lk::Copy, Ty::F32, &[32], &[(g, Eff::InOut)], Out::Within(0), DstEff::Full, "down");
+        let g = r.made(Lk::Copy, Ty::F32, &[64], &[(x, Eff::In)], Out::New, DstEff::Full, "g").expect("g");
+        let down = r.made(Lk::Copy, Ty::F32, &[32], &[(g, Eff::InOut)], Out::Within(0), DstEff::Full, "down");
         r.out(down.expect("down"));
         assert_eq!(effects_of(&r), Ok(()), "within its root, narrower");
         let r = Rec::new();
         let row = r.external(&ext(0x40, Ty::F32, &[64], 0x8100, "row 1"));
         let src = [(row, Eff::OutPart)];
-        r.sink(r.node(Lk::Copy, Ty::F32, &[128], &src, Out::Within(0), DstEff::Part, "down").expect("down"));
+        r.sink(r.made(Lk::Copy, Ty::F32, &[128], &src, Out::Within(0), DstEff::Part, "down").expect("down"));
         let wider = effects_of(&r);
         assert!(refused(&wider, &["launch 'down' (node 1)", "over 'row 1' (node 0) 0x8100..0x8300"]), "{wider:?}");
         let planes = Import { from: PlanId::next(), key: ExtKey(0x40), d: Desc::new(Ty::F32, &[64, 3]), offs: 0x1_0000,
@@ -3601,7 +3710,7 @@ mod tests {
             let x = r.external(&ext(0x60, Ty::F32, &[128], 0x9000, "x"));
             let row = r.view_1d(p, 64, 256).expect("row 1");
             let src = [(x, Eff::In), (row, Eff::Out)];
-            let put = r.node(Lk::Copy, Ty::F32, &[wide], &src, Out::Alias(1), DstEff::Full, "put").expect("put");
+            let put = r.made(Lk::Copy, Ty::F32, &[wide], &src, Out::Alias(1), DstEff::Full, "put").expect("put");
             let mut q = Planned::default();
             r.finish_ordered(&[row, put], planes.from, &mut q).expect("an ordered plan");
             r.effects(&q, &mut Effects::default())
@@ -3616,8 +3725,8 @@ mod tests {
             let c = r.external(&kv);
             let mut src = vec![(x, Eff::In), (r.view_1d(c, n, 0).expect("row 0's first n"), Eff::Out)];
             src.extend(f.map(|f| (c, f)));
-            r.pin(r.node(Lk::Copy, Ty::F32, &[wide], &src, Out::Alias(1), DstEff::Full, "put").expect("put"));
-            r.out(r.node(Lk::Copy, Ty::F32, &[64], &[(x, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
+            r.pin(r.made(Lk::Copy, Ty::F32, &[wide], &src, Out::Alias(1), DstEff::Full, "put").expect("put"));
+            r.out(r.made(Lk::Copy, Ty::F32, &[64], &[(x, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
             effects_of(&r)
         };
         for f in [Eff::Order, Eff::Restoring] {
@@ -3641,8 +3750,8 @@ mod tests {
             let r = Rec::new();
             let (x, l) = (r.input(Ty::F32, &[64]).expect("x"), r.leaf(Ty::F32, &[64]).expect("l"));
             r.name(l, "l").expect("named");
-            let a = r.node(Lk::Copy, Ty::F32, &[64], &[(x, Eff::In), (l, first)], Out::New, DstEff::Full, "a");
-            let b = r.node(Lk::Copy, Ty::F32, &[64], &[(a.expect("a"), Eff::In), (l, then)], Out::New, DstEff::Full,
+            let a = r.made(Lk::Copy, Ty::F32, &[64], &[(x, Eff::In), (l, first)], Out::New, DstEff::Full, "a");
+            let b = r.made(Lk::Copy, Ty::F32, &[64], &[(a.expect("a"), Eff::In), (l, then)], Out::New, DstEff::Full,
                            "b").expect("b");
             r.out(b);
             effects_of(&r)
@@ -3657,15 +3766,15 @@ mod tests {
         assert!(refused(&two(Eff::Scratch, Eff::In), &scratched));
         let r = Rec::new();
         let x = r.input(Ty::F32, &[64]).expect("x");
-        let part = r.node(Lk::KdaWin { entries: 1 }, Ty::F32, &[64], &[(x, Eff::In)], Out::New, DstEff::Part, "win");
+        let part = r.made(Lk::KdaWin { entries: 1 }, Ty::F32, &[64], &[(x, Eff::In)], Out::New, DstEff::Part, "win");
         let src = [(part.expect("win"), Eff::In)];
-        r.out(r.node(Lk::Copy, Ty::F32, &[64], &src, Out::New, DstEff::Full, "conv").expect("conv"));
+        r.out(r.made(Lk::Copy, Ty::F32, &[64], &src, Out::New, DstEff::Full, "conv").expect("conv"));
         assert_eq!(effects_of(&r), Ok(()), "an output Part a definition");
         for scratch in [false, true] {
             let r = Rec::new();
             let x = r.input(Ty::F32, &[64]).and_then(|x| r.name(x, "x")).expect("x");
             let of = if scratch { r.external(&ext(0x30, Ty::F32, &[64], 0x8000, "kv")) } else { x };
-            r.out(r.node(Lk::Copy, Ty::F32, &[64], &[(x, Eff::In), (of, Eff::Scratch)], Out::New, DstEff::Full, "a")
+            r.out(r.made(Lk::Copy, Ty::F32, &[64], &[(x, Eff::In), (of, Eff::Scratch)], Out::New, DstEff::Full, "a")
                 .expect("a"));
             let name = if scratch { "takes 'kv'" } else { "takes 'x'" };
             assert!(refused(&effects_of(&r), &[name, "not a scratch leaf the plan owns"]), "{:?}", effects_of(&r));
@@ -3676,9 +3785,9 @@ mod tests {
             let planes = r.leaf(Ty::F32, &[64]).and_then(|l| r.name(l, "planes")).expect("planes");
             let lk = Lk::KdaPut { entries: 1, state_len: 64, restore: false };
             let src = [(win, Eff::OutPart), (planes, planes_eff), (x, Eff::In)];
-            r.pin(r.node(lk, Ty::F32, &[1], &src, Out::New, DstEff::Unwritten, "kda_put").expect("kda_put"));
+            r.pin(r.made(lk, Ty::F32, &[1], &src, Out::New, DstEff::Unwritten, "kda_put").expect("kda_put"));
             let src = [(x, Eff::In), (planes, Eff::OutPart)];
-            r.out(r.node(Lk::Copy, Ty::F32, &[64], &src, Out::New, DstEff::Part, "kda_scan").expect("kda_scan"));
+            r.out(r.made(Lk::Copy, Ty::F32, &[64], &src, Out::New, DstEff::Part, "kda_scan").expect("kda_scan"));
             effects_of(&r)
         };
         assert_eq!(put_first(Eff::Order), Ok(()), "kda_put's Order and Unwritten output");
@@ -3696,9 +3805,9 @@ mod tests {
         let lost = |f: Eff| {
             let r = Rec::new();
             let (x, c) = (r.input(Ty::F32, &[64]).expect("x"), r.external(&kv));
-            r.out(r.node(Lk::Copy, Ty::F32, &[64], &[(x, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
+            r.out(r.made(Lk::Copy, Ty::F32, &[64], &[(x, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
             let row = r.view_1d(c, 64, 0).expect("row 0");
-            r.node(Lk::Exl3Linear, Ty::F32, &[64], &[(x, Eff::In), (row, f)], Out::New, DstEff::Full, "lost")
+            r.made(Lk::Exl3Linear, Ty::F32, &[64], &[(x, Eff::In), (row, f)], Out::New, DstEff::Full, "lost")
                 .expect("lost");
             effects_of(&r)
         };
@@ -3716,7 +3825,7 @@ mod tests {
                 let (snap, lane) = (r.view_1d(p, 64, 256 * row).expect("a row"), r.external(&lane));
                 let src = [(snap, Eff::In), (lane, Eff::Out)];
                 let name = if row == 1 { "back" } else { "other" };
-                (snap, r.node(Lk::Copy, Ty::F32, &[64], &src, Out::Alias(1), DstEff::Full, name).expect("a copy"))
+                (snap, r.made(Lk::Copy, Ty::F32, &[64], &src, Out::Alias(1), DstEff::Full, name).expect("a copy"))
             };
             let (snap, back) = copy(1, ext(0x60, Ty::F32, &[64], 0x9000, "state"));
             let other = copy(2, ext(0x68, Ty::F32, &[64], 0x9100, "conv"));
@@ -3724,7 +3833,7 @@ mod tests {
             let lk = Lk::KdaPut { entries: 1, state_len: 64, restore: true };
             let put = |key, at| {
                 let src = [(r.external(&ext(key, Ty::F32, &[64], at, "win_all")), Eff::OutPart), (snap, Eff::In)];
-                r.node(lk, Ty::F32, &[1], &src, Out::Into(&sink), DstEff::Unwritten, "restore").expect("a put")
+                r.made(lk, Ty::F32, &[1], &src, Out::Into(&sink), DstEff::Unwritten, "restore").expect("a put")
             };
             let (puts, other) = ([put(0x78, 0xb000), put(0x80, 0xb100)], [other.0, other.1]);
             let order = [&[snap, back][..], &puts[..n], if listed { &other } else { &[] }].concat();
@@ -3763,7 +3872,7 @@ mod tests {
         let (o, mut q) = (Rec::new(), Planned::default());
         let c = o.external(&ext(0x30, Ty::F32, &[64, 16], 0x8000, "kv"));
         let (from, to) = (o.view_1d(c, 64, 2048).expect("row 8"), o.view_1d(c, 64, 256).expect("row 1"));
-        let back = o.node(Lk::Copy, Ty::F32, &[64], &[(from, Eff::In), (to, Eff::Out)], Out::Alias(1), DstEff::Full,
+        let back = o.made(Lk::Copy, Ty::F32, &[64], &[(from, Eff::In), (to, Eff::Out)], Out::Alias(1), DstEff::Full,
                           "back").expect("the copy");
         o.finish_ordered(&[from, to, back], PlanId::next(), &mut q).expect("an ordered plan");
         q.checked = true;

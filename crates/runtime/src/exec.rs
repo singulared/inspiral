@@ -362,7 +362,7 @@ mod tests {
 
     impl Step {
         /// A launch's or a product's text, a refusal's its place among the tape's
-        fn text(&self) -> String {
+        pub(crate) fn text(&self) -> String {
             match self { Step::Kernel(d) => d.text(), Step::Blas(b) => b.text(), Step::Refused(k) => format!("{k}") }
         }
     }
