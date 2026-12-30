@@ -111,6 +111,10 @@ fn kda_entries_ok(entries: u32) -> Result<(), String> {
 /// `kda_win`: the convolution's input `[d_conv, chans, rows]` -- a one-token sequence per row -- from the rows' q|k|v
 /// `[chans, rows]`, the lanes' windows `[d_conv - 1, chans, lanes]` and the descriptor.
 /// The first `entries` entries are read; a row none of them names is not written.
+///
+/// # Safety
+/// In every run, each of those entries of `desc` whose row count is not 0 names a lane of `win`: 0 <= lane < lanes. The
+/// kernel reads the lane's window and does not check it. It takes no row past `rows`, whatever the entry says.
 pub unsafe fn kda_win(ctx: &Rec, qkv: Tn, win: Tn, desc: Tn, entries: u32) -> Result<Tn, String> {
     kda_entries_ok(entries)?;
     let f = Ty::F32;
@@ -126,7 +130,16 @@ pub unsafe fn kda_win(ctx: &Rec, qkv: Tn, win: Tn, desc: Tn, entries: u32) -> Re
 /// contiguous, v the same shape and possibly a view with its own row step, beta `[1, H, rows]`, `state` the lanes'
 /// states (`S*S*H` elements a lane, updated in place), `planes` `S*S*H` elements a plane (the state after each row but
 /// an entry's last), the descriptor. The scores `[S, H, rows]`. `variant` other than 0 launches `kda_scan_mutant`, the
-/// scan with one site changed: a control that a test of the scan must catch.
+/// scan with one site changed: a control that a test of the scan must catch. No lane, row or plane belongs to two
+/// entries: their blocks would write it at once, and its values would not be defined.
+///
+/// # Safety
+/// In every run, for each of the first `entries` entries of `desc`, (lane, row0, n, plane0), either n = 0 or:
+/// - 0 <= lane < the lanes in `state`;
+/// - 0 <= row0, 0 < n and row0 + n <= rows;
+/// - with n > 1, 0 <= plane0 and plane0 + n − 1 <= the planes in `planes`.
+///
+/// The kernel reads and writes there and does not check any of it.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn kda_scan(ctx: &Rec, q: Tn, k: Tn, v: Tn, g: Tn, beta: Tn, state: Tn, planes: Tn, desc: Tn, entries: u32,
                        layer: u32, variant: u32) -> Result<Tn, String> {
@@ -156,7 +169,17 @@ pub unsafe fn kda_scan(ctx: &Rec, q: Tn, k: Tn, v: Tn, g: Tn, beta: Tn, state: T
 
 /// `kda_put`: each entry's lane keeps its window as of the entry's last row, and with `restore` its state from that
 /// row's plane (`abi::kda_put`). The node's own output is one unused element: it is built as a sink, a fresh one, or at
-/// `sink`'s address (`Out::Into`: for a plan that restores lanes, whose sink is a persistent tensor).
+/// `sink`'s address (`Out::Into`: for a plan that restores lanes, whose sink is a persistent tensor). No lane belongs
+/// to two entries, as in `kda_scan`.
+///
+/// # Safety
+/// In every run, for each of the first `entries` entries of `desc`, (lane, row0, n, plane0), either n = 0 or:
+/// - 0 <= lane < the lanes in `win`;
+/// - 0 <= row0 + n − 1 < the rows of `conv_in`;
+/// - with `restore`, also lane < the states in `state`, and 0 <= plane0 + n − 1 < the planes in `planes`, both of
+///   `state_len` elements each.
+///
+/// The kernel reads and writes there and does not check any of it.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn kda_put(ctx: &Rec, win: Tn, state: Tn, planes: Tn, conv_in: Tn, desc: Tn, entries: u32, state_len: u32,
                       restore: bool, sink: Option<&Ext>) -> Result<Tn, String> {

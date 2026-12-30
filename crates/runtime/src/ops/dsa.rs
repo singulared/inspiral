@@ -12,6 +12,10 @@ use crate::tensor::Ty;
 /// or −inf), 2 visible (F32), each [select_k · kpool + kpool − 1, queries]. sel I32 [select_k, queries], pool cells I32
 /// and F32 [kpool · pools], cbase F32 `[queries]` or None, tails I32 and F32 [kpool − 1, queries], pos F32 `[queries]`;
 /// all contiguous.
+///
+/// # Safety
+/// In every run, each of `sel` is a pool that lies whole in the pool cells: 0 <= sel and (sel + 1) · kpool <= the
+/// elements of `pc_i`. The kernel reads the pool's cells and does not check it. The cells themselves it only passes on.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn sel_expand(ctx: &Rec, mode: u32, sel: Tn, pc_i: Tn, cbase: Option<Tn>, pc_f: Tn, tail_i: Tn, tail_f: Tn,
                          pos: Tn, kpool: i64) -> Result<Tn, String> {
@@ -32,6 +36,10 @@ pub unsafe fn sel_expand(ctx: &Rec, mode: u32, sel: Tn, pc_i: Tn, cbase: Option<
 
 /// Record the fused `sparse_attn` kernel after checking the shapes, types and contiguity of the query,
 /// cache, selected cells and mask. The kernel geometry is defined in `inspiral_kernel_abi::sparse_attn`.
+///
+/// # Safety
+/// In every run, each of `cells` is a row of `kv`: 0 <= cell < `kv`'s dim 1, also where `mask` is −inf. The kernel does
+/// not check it, and reads the rows of masked cells too.
 pub unsafe fn sparse_attn(ctx: &Rec, q: Tn, kv: Tn, cells: Tn, mask: Tn, scale: f32, layer: u32) -> Result<Tn, String> {
     use inspiral_kernel_abi::sparse_attn::{HEADS, LATENT};
     let (dq, dkv, dcells, dmask) = (ctx.d(q), ctx.d(kv), ctx.d(cells), ctx.d(mask));
@@ -48,6 +56,10 @@ pub unsafe fn sparse_attn(ctx: &Rec, q: Tn, kv: Tn, cells: Tn, mask: Tn, scale: 
 /// The sparse attention on the tensor cores: the query is cast to f16 by a node first (`cast`), then the kernel reads
 /// it, the cache, the cells and the mask. Same contract and output as `sparse_attn`; the numbers differ in the last
 /// bits (f16 query and weights).
+///
+/// # Safety
+/// `sparse_attn`'s. In every run, each of `cells` is a row of `kv`: 0 <= cell < `kv`'s dim 1, also where `mask` is
+/// −inf.
 pub unsafe fn sparse_attn_wmma(ctx: &Rec, q: Tn, kv: Tn, cells: Tn, mask: Tn, scale: f32, layer: u32)
                                -> Result<Tn, String> {
     use inspiral_kernel_abi::sparse_attn_wmma::{HEADS, LATENT};

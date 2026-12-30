@@ -1349,12 +1349,13 @@ impl Rec {
         Ok((at + offs, g.nodes[t.index()].d))
     }
 
-    /// The persistent tensor whose memory `t`'s is, where it is External: an external's node, an Into node.
+    /// What the persistent tensor is whose memory `t`'s is, where it is External: an external's node, an Into node. Not
+    /// its Ext, by which a copy could write a tensor that its owner gives to nobody (`Exl3Counters`)
     #[cfg(any(test, feature = "test-support"))]
-    pub fn ext(&self, t: Tn) -> Option<Ext> {
+    pub fn ext(&self, t: Tn) -> Option<Seen> {
         let g = self.inner.borrow();
         match g.nodes[t.index()].mem {
-            Mem::External(i) => Some(g.externals[i as usize].clone()),
+            Mem::External(i) => Some(*g.externals[i as usize]),
             _ => None,
         }
     }
@@ -2604,7 +2605,7 @@ mod tests {
                    (NodeOp::Leaf(Leaf::Scratch), Mem::Owned, Name::default(), [Eff::In; MAX_SRC], DstEff::Full));
         let ce = node_of(&r, c);
         assert_eq!((ce.op, ce.mem, ce.d, ce.name), (NodeOp::Leaf(Leaf::External), Mem::External(0), e.d, e.name));
-        assert_eq!((r.ext(c), r.ext(alias).map(|a| a.name), r.ext(x)), (Some(e), Some(Name::new("win_all")), None));
+        assert_eq!((r.ext(c), r.ext(alias).map(|a| a.name), r.ext(x)), (Some(*e), Some(Name::new("win_all")), None));
         // rows 2 and 3 of the cache, then the second of them: 64 + 32 B into it
         let rows = r.view_2d(c, 16, 2, 32, 64).expect("rows");
         let row = r.view_1d(rows, 16, 32).expect("a row");
@@ -2681,7 +2682,7 @@ mod tests {
         assert!(a != b && a != sink && b != sink, "two Intos into one sink: {a:?} {b:?}, its node {sink:?}");
         for t in [a, b] {
             let n = node_of(&r, t);
-            assert_eq!((n.d, n.dst, r.ext(t)), (Desc::new(Ty::F32, &[1]), DstEff::Unwritten, Some(e.clone())));
+            assert_eq!((n.d, n.dst, r.ext(t)), (Desc::new(Ty::F32, &[1]), DstEff::Unwritten, Some(*e)));
             assert!(matches!(n.mem, Mem::External(_)), "{:?}", n.mem);
         }
         r.out(a);

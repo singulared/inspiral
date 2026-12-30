@@ -493,6 +493,13 @@ pub fn lid(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
 // The kernels' module is loaded with the GPU backend (`kernels::load`, from `Backend::new`), before any node is built:
 // a builder needs nothing from it, and a launch finds it loaded or fails.
 //
+// A builder checks what a recording holds: its tensors' types, shapes and strides. It cannot check their contents,
+// which are there only when the plan runs. Some kernels take an index from there and use it as it is, so a wrong one
+// reads or writes other memory. The builders of those have a `# Safety` text that says which values the index may have.
+// Their caller answers for that in every run of the plan, whatever the run is fed. A rule whose breach gives wrong
+// numbers and stays inside the sources is in the builder's own text, not under `# Safety`. No such text means that no
+// rule is known: those builders are `unsafe` until each one's checks have been shown to be enough.
+//
 // A builder makes its node through the recorder: `Rec::node` with the typed launch (`Lk`, whose params are the bytes
 // that the launch reads by position), what the launch does to each source (`Eff`) and to its output (`DstEff`), where
 // the output lives (`Out`) and its name; its scratch through `Rec::leaf`. A builder reads its tensors as the recorder
@@ -504,6 +511,7 @@ fn ins(srcs: &[Tn]) -> Vec<(Tn, Eff)> { srcs.iter().map(|&t| (t, Eff::In)).colle
 pub mod elem;
 pub mod norm;
 pub mod copy;
+pub mod counters;
 pub mod exl3;
 pub mod moe;
 pub mod weights;
@@ -561,6 +569,7 @@ mod lk {
     use std::ptr::{null_mut, without_provenance_mut};
 
     use super::blas::{dense_gemm, dense_gemm_rb, hgemm, mm_f16, sgemm};
+    use super::counters::Exl3Counters;
     use super::copy::{cast, concat_rows, cont, copy, set_rows, to_f16, widen};
     use super::dsa::{sel_expand, sparse_attn, sparse_attn_wmma};
     use super::elem::{add, embed_q8, gather_rows, mmv, scale, softmax_rows, swiglu};
@@ -616,6 +625,14 @@ mod lk {
         fn t(&mut self, label: &str, ty: Ty, ne: &[i64]) -> Tn {
             let t = self.r.leaf(ty, ne).expect("a tensor of 1 to 4 dims");
             self.label(label, t)
+        }
+
+        /// `n` counters, their node in the recording under "counters"
+        fn counters(&mut self, n: usize) -> Exl3Counters {
+            // SAFETY: nothing copies, runs over or reads them
+            let c = unsafe { Exl3Counters::fake(1 << 40, n) };
+            self.label("counters", c.tensor(&self.r));
+            c
         }
 
         /// A view of `of` shaped `ne`, `offs` bytes in: rows `nb1` apart, the dims past them at one stride
@@ -714,9 +731,8 @@ mod lk {
                    decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
                    call: |b| unsafe {
                        let (x, trellis) = (b.t("x", F32, &[384, 1]), b.t("trellis", I16, &[32, 40, 24]));
-                       let (suh, svh, counters) = (b.t("suh", F32, &[384]), b.t("svh", F32, &[640]),
-                                                   b.t("counters", I32, &[12]));
-                       exl3_linear(&b.r, x, Exl3Matrix::new(&b.r, trellis, suh, svh)?, counters)
+                       let (suh, svh, counters) = (b.t("suh", F32, &[384]), b.t("svh", F32, &[640]), b.counters(12));
+                       exl3_linear(&b.r, x, Exl3Matrix::new(&b.r, trellis, suh, svh)?, &counters)
                    },
                    line: "exl3_linear p=- d=F32[640,1,1,1][4,2560,2560,2560] s0=x s1=trellis s2=suh s3=svh s4=counters \
                           s5=leaf:F32[3072,1,1,1] v=- n=exl3_linear" },
@@ -724,9 +740,8 @@ mod lk {
                    decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
                    call: |b| unsafe {
                        let (x, trellis) = (b.t("x", F32, &[384, 3, 2]), b.t("trellis", I16, &[32, 40, 24]));
-                       let (suh, svh, counters) = (b.t("suh", F32, &[384]), b.t("svh", F32, &[640]),
-                                                   b.t("counters", I32, &[12]));
-                       exl3_linear(&b.r, x, Exl3Matrix::new(&b.r, trellis, suh, svh)?, counters)
+                       let (suh, svh, counters) = (b.t("suh", F32, &[384]), b.t("svh", F32, &[640]), b.counters(12));
+                       exl3_linear(&b.r, x, Exl3Matrix::new(&b.r, trellis, suh, svh)?, &counters)
                    },
                    line: "exl3_linear p=- d=F32[640,6,1,1][4,2560,15360,15360] s0=x s1=trellis s2=suh s3=svh \
                           s4=counters s5=leaf:F32[18432,1,1,1] v=- n=exl3_linear" },
@@ -734,9 +749,8 @@ mod lk {
                    decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
                    call: |b| unsafe {
                        let (x, trellis) = (b.t("x", F32, &[384, 2, 2, 2]), b.t("trellis", I16, &[32, 40, 24]));
-                       let (suh, svh, counters) = (b.t("suh", F32, &[384]), b.t("svh", F32, &[640]),
-                                                   b.t("counters", I32, &[12]));
-                       exl3_linear(&b.r, x, Exl3Matrix::new(&b.r, trellis, suh, svh)?, counters)
+                       let (suh, svh, counters) = (b.t("suh", F32, &[384]), b.t("svh", F32, &[640]), b.counters(12));
+                       exl3_linear(&b.r, x, Exl3Matrix::new(&b.r, trellis, suh, svh)?, &counters)
                    },
                    line: "exl3_linear p=- d=F32[640,8,1,1][4,2560,20480,20480] s0=x s1=trellis s2=suh s3=svh \
                           s4=counters s5=leaf:F32[24576,1,1,1] v=- n=exl3_linear" },
@@ -779,8 +793,8 @@ mod lk {
                        let (x, ids) = (b.t("x", F32, &[4096, 1, 3]), b.t("ids", I32, &[8, 3]));
                        let (trellis, suh, svh) = (b.t("trellis", I16, &[48, 128, 256, 9]), b.t("suh", F32, &[4096, 9]),
                                                   b.t("svh", F32, &[2048, 9]));
-                       let counters = b.t("counters", I32, &[100]);
-                       exl3_linear_ids(&b.r, x, ids, Exl3Stack::new(&b.r, trellis, suh, svh)?, counters)
+                       let counters = b.counters(100);
+                       exl3_linear_ids(&b.r, x, ids, Exl3Stack::new(&b.r, trellis, suh, svh)?, &counters)
                    },
                    line: "exl3_linear_ids p=08 d=F32[2048,8,3,1][4,8192,65536,196608] s0=x s1=trellis s2=suh s3=svh \
                           s4=counters s5=leaf:F32[196608,1,1,1] s6=ids v=- n=exl3_linear_ids" },
@@ -1759,8 +1773,8 @@ mod lk {
     unsafe fn linear(b: &mut Tensors, rows: i64, trellis: [i64; 3]) -> Result<Tn, String> {
         let (ins, outs) = (16 * trellis[2], 16 * trellis[1]);
         let (x, trellis) = (b.t("x", F32, &[ins, rows]), b.t("trellis", I16, &trellis));
-        let (suh, svh, counters) = (b.t("suh", F32, &[ins]), b.t("svh", F32, &[outs]), b.t("counters", I32, &[350]));
-        exl3_linear(&b.r, x, Exl3Matrix::new(&b.r, trellis, suh, svh)?, counters)
+        let (suh, svh, counters) = (b.t("suh", F32, &[ins]), b.t("svh", F32, &[outs]), b.counters(350));
+        exl3_linear(&b.r, x, Exl3Matrix::new(&b.r, trellis, suh, svh)?, &counters)
     }
 
     /// exl3_linear_ids over 6 experts' stacks of 512 inputs and 640 outputs (32 k tiles, 40 n tiles, K 5), 5 used of 3
@@ -1772,8 +1786,8 @@ mod lk {
         let (x, ids) = (b.t("x", F32, &[512, per_token, 3]), b.t("ids", I32, &[5, 3, 7]));
         let (trellis, suh, svh) = (b.t("trellis", I16, &[80, 40, 32, 6]), b.t("suh", F32, &[512, 6]),
                                    b.t("svh", F32, &[640, 6]));
-        let counters = b.t("counters", I32, &[30]);
-        exl3_linear_ids(&b.r, x, ids, Exl3Stack::new(&b.r, trellis, suh, svh)?, counters)
+        let counters = b.counters(30);
+        exl3_linear_ids(&b.r, x, ids, Exl3Stack::new(&b.r, trellis, suh, svh)?, &counters)
     }
 
     /// exl3_rot over x of 256 columns in three dims more, `pre` and `post` given or not, f16 out or not
@@ -2061,7 +2075,7 @@ mod lk {
                 _ => Mem::View { root: src(k)?, offs: 0 },
             },
             Out::Within(k) => Mem::View { root: src(k)?, offs: 0 },
-            Out::Into(e) if r.ext(t).as_ref() == Some(e) => n.mem,
+            Out::Into(e) if r.ext(t) == Some(**e) => n.mem,
             Out::Into(e) => return Err(format!("not into {}", e.name)),
         };
         let mut want = [Eff::In; MAX_SRC];
@@ -2113,6 +2127,73 @@ mod lk {
 
     /// The builder a case's name begins with
     fn builder(what: &str) -> &str { what.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("") }
+
+    /// The builders whose kernels take an index from a tensor's content and use it unchecked: they have a `# Safety`
+    /// text, each with the conditions below, and no other builder has one. A builder that loses its rule leaves this
+    /// list, and one that gets a rule enters it. The conditions are here word for word, since a wrong bound in a text
+    /// is a caller's bad access: who changes one compares it with the kernel
+    #[test]
+    fn the_unchecked_indices_have_their_rules() {
+        let rules: [(&str, &str); 13] = [
+            ("embed_q8", "In every run, each of `ids` is a row of `table`: 0 <= id < vocab."),
+            ("gather_rows", "In every run, each of `idx` is a row of `x`: 0 <= idx < n."),
+            ("set_rows", "In every run, each of `idx` is a row of `a`: 0 <= idx < a's dim 1."),
+            ("exl3_linear_ids", "In every run, each of `ids` is an expert of `w`: 0 <= id < `w.experts()`."),
+            ("kda_win", "In every run, each of those entries of `desc` whose row count is not 0 names a lane of `win`: \
+                           0 <= lane < lanes."),
+            ("kda_scan", "In every run, for each of the first `entries` entries of `desc`, (lane, row0, n, plane0), \
+                            either n = 0 or: - 0 <= lane < the lanes in `state`; - 0 <= row0, 0 < n and row0 + n <= \
+                            rows; - with n > 1, 0 <= plane0 and plane0 + n − 1 <= the planes in `planes`."),
+            ("kda_put", "In every run, for each of the first `entries` entries of `desc`, (lane, row0, n, plane0), \
+                           either n = 0 or: - 0 <= lane < the lanes in `win`; - 0 <= row0 + n − 1 < the rows of \
+                           `conv_in`; - with `restore`, also lane < the states in `state`, and 0 <= plane0 + n − 1 < \
+                           the planes in `planes`, both of `state_len` elements each."),
+            ("indexer_pool", "In every run, each of `cells` is a row of both caches: 0 <= cell < dim 1 of `key`, and \
+                                of `gate`, whose rows the builder does not hold to `key`'s."),
+            ("lid", "In every run of a graph of fewer than 16 queries, each query's slot lies in `cache`: 0 <= \
+                       `pbase` and `pbase` + `p_slot` <= p, the cache's rows."),
+            ("lid_wmma", "In every run, with any number of queries, each query's slot lies in `cache`: 0 <= `pbase` \
+                            and `pbase` + `p_slot` <= p, the cache's rows."),
+            ("sel_expand", "In every run, each of `sel` is a pool that lies whole in the pool cells: 0 <= sel and \
+                              (sel + 1) · kpool <= the elements of `pc_i`."),
+            ("sparse_attn", "In every run, each of `cells` is a row of `kv`: 0 <= cell < `kv`'s dim 1, also where \
+                               `mask` is −inf."),
+            ("sparse_attn_wmma", "In every run, each of `cells` is a row of `kv`: 0 <= cell < `kv`'s dim 1, also \
+                                    where `mask` is −inf."),
+        ];
+        let (mut found, mut builders) = (Vec::new(), 0);
+        for (f, text) in SOURCES.iter().filter(|(f, _)| f.starts_with("ops/")) {
+            let mut doc: Vec<&str> = Vec::new();
+            for l in text.lines() {
+                if let Some(said) = l.strip_prefix("///") { doc.push(said.trim()); }
+                if l.starts_with("///") || l.starts_with("#[") { continue; }
+                if let Some(sig) = l.strip_prefix("pub unsafe fn ") {
+                    // each is a builder, its first argument spelled as `roundtrip` looks for it
+                    let (name, _) = sig.split_once("(ctx: &Rec, ").unwrap_or_else(|| panic!("{f}: {l}"));
+                    builders += 1;
+                    let rule = doc.iter().position(|l| *l == "# Safety").map(|k| doc[k + 1..].join(" "));
+                    found.extend(rule.map(|rule| (name, rule)));
+                }
+                doc.clear();
+            }
+        }
+        assert_eq!(builders, 52, "the builders read");
+        assert_eq!(found.iter().map(|(f, _)| *f).collect::<Vec<_>>(), rules.map(|(f, _)| f), "who has a rule");
+        for ((f, rule), (_, said)) in found.iter().zip(rules) {
+            assert!(rule.contains(said), "{f}'s rule: {rule}\nnot as here: {said}");
+        }
+    }
+
+    /// The experts' grouped GEMMs have no rule on their ids, since their kernels clamp each one where they read it: the
+    /// three reads in the kernels' exl3.rs, as text. No test of this crate runs a kernel
+    #[test]
+    fn the_grouped_gemms_clamp_their_ids() {
+        let kernels = include_str!("../../../kernels-rs/gpu/src/exl3.rs");
+        let reads: Vec<&str> = kernels.lines().map(str::trim).filter(|l| l.contains("ids.add(")).collect();
+        let clamped = "let e = (unsafe { *ids.add(s) }.max(0) as usize).min(experts as usize - 1);";
+        assert_eq!(reads, ["let expert = |s: usize| (unsafe { *ids.add(s) }.max(0) as usize).min(experts - 1);",
+                           clamped, clamped]);
+    }
 
     /// A Gu is exl3_moe_gu's node, as exl3_moe_down takes it: its fields are private to ops/moe.rs, whose code makes
     /// one in exl3_moe_gu alone, a function by function count of its struct expressions
@@ -2244,19 +2325,21 @@ mod lk {
     /// types and sizes. The text is the same whichever recordings they are
     #[test]
     fn no_builder_takes_what_another_recording_checked() {
-        type Call = unsafe fn(&Rec, [Tn; 3], Exl3Matrix, Exl3Stack) -> Result<Tn, String>;
+        type Call = unsafe fn(&Rec, [Tn; 2], &Exl3Counters, Exl3Matrix, Exl3Stack) -> Result<Tn, String>;
         let calls: [(&str, Call); 6] = [
-            ("exl3::exl3_linear", |r, [x, _, c], w, _| unsafe { exl3_linear(r, x, w, c) }),
-            ("exl3::exl3_linear_ids", |r, [x, ids, c], _, w| unsafe { exl3_linear_ids(r, x, ids, w, c) }),
-            ("exl3::exl3_fold", |r, _, w, _| unsafe { exl3_fold(r, w) }),
-            ("exl3::exl3_fold_t", |r, _, w, _| unsafe { exl3_fold_t(r, w) }),
-            ("moe::exl3_moe_gemm", |r, [x, ids, _], _, w| unsafe { exl3_moe_gemm(r, x, ids, w, true) }),
-            ("moe::exl3_moe_gu", |r, [x, ids, _], _, w| unsafe { exl3_moe_gu(r, x, ids, w, w).map(|g| g.gu()) }),
+            ("exl3::exl3_linear", |r, [x, _], c, w, _| unsafe { exl3_linear(r, x, w, c) }),
+            ("exl3::exl3_linear_ids", |r, [x, ids], c, _, w| unsafe { exl3_linear_ids(r, x, ids, w, c) }),
+            ("exl3::exl3_fold", |r, _, _, w, _| unsafe { exl3_fold(r, w) }),
+            ("exl3::exl3_fold_t", |r, _, _, w, _| unsafe { exl3_fold_t(r, w) }),
+            ("moe::exl3_moe_gemm", |r, [x, ids], _, _, w| unsafe { exl3_moe_gemm(r, x, ids, w, true) }),
+            ("moe::exl3_moe_gu", |r, [x, ids], _, _, w| unsafe { exl3_moe_gu(r, x, ids, w, w).map(|g| g.gu()) }),
         ];
-        // x, ids and counters that fit both kinds, then a matrix's tensors and a stack's, `good` or scales that are not
+        // SAFETY: nothing copies, runs over or reads them
+        let counters = unsafe { Exl3Counters::fake(1 << 40, 8) };
+        // x and ids that fit both kinds, then a matrix's tensors and a stack's, `good` or scales that are not
         let record = |r: &Rec, good: bool| {
             let t = |ty, ne: &[i64]| r.input(ty, ne).expect("an input");
-            let given = [t(F32, &[256, 1, 1]), t(I32, &[1, 1]), t(I32, &[8])];
+            let given = [t(F32, &[256, 1, 1]), t(I32, &[1, 1])];
             let scale = |ne: &[i64]| if good { t(F32, ne) } else { t(I32, &[5]) };
             let m = [t(I16, &[32, 16, 16]), scale(&[256]), scale(&[256])];
             (given, m, [t(I16, &[32, 16, 16, 6]), scale(&[256, 6]), scale(&[256, 6])])
@@ -2279,12 +2362,14 @@ mod lk {
         for (what, call) in calls {
             let (a, b) = (Rec::new(), Rec::new());
             let (given, m, s) = checked(&a);
-            assert_eq!(unsafe { call(&a, given, m, s) }.map(|_| ()), Ok(()), "{what} in its own recording");
+            assert_eq!(unsafe { call(&a, given, &counters, m, s) }.map(|_| ()), Ok(()), "{what} in its own recording");
             assert_eq!(record(&b, false).0, given, "the same places");
-            assert_eq!(unsafe { call(&b, given, m, s) }.map(|_| ()), Err(refused(what)), "{what} in another Rec");
+            let other = unsafe { call(&b, given, &counters, m, s) }.map(|_| ());
+            assert_eq!(other, Err(refused(what)), "{what} in another Rec");
             a.clear();
             record(&a, false);
-            assert_eq!(unsafe { call(&a, given, m, s) }.map(|_| ()), Err(refused(what)), "{what} after a clear");
+            let cleared = unsafe { call(&a, given, &counters, m, s) }.map(|_| ());
+            assert_eq!(cleared, Err(refused(what)), "{what} after a clear");
         }
         let what = "moe::exl3_moe_down";
         let (a, b) = (Rec::new(), Rec::new());
@@ -2298,19 +2383,6 @@ mod lk {
         a.clear();
         let (_, down) = gu_of(&a);
         assert_eq!(unsafe { exl3_moe_down(&a, gu, down, 6.5) }.map(|_| ()), Err(refused(what)), "a Gu after a clear");
-    }
-
-    /// exl3_linear and exl3_linear_ids count in I32: counters of their size in another type are refused
-    #[test]
-    fn the_counters_are_i32() {
-        for (ty, builds) in [(I32, true), (F32, false), (I16, false)] {
-            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
-            let (one, six) = (matrix(&mut b, "one", [32, 40, 24, 1]).expect("one"), stack(&mut b, "six", [32, 40, 24, 6]));
-            let (x, ids, counters) = (b.t("x", F32, &[384, 1, 3]), b.t("ids", I32, &[5, 3]), b.t("counters", ty, &[30]));
-            let linear = unsafe { exl3_linear(&b.r, x, one, counters) };
-            let linear_ids = unsafe { exl3_linear_ids(&b.r, x, ids, six.expect("six"), counters) };
-            assert_eq!((linear.is_ok(), linear_ids.is_ok()), (builds, builds), "{ty:?}: {linear:?}, {linear_ids:?}");
-        }
     }
 
     /// Checking weights allocates nothing, a prefill chunk's hundreds of them, nor does the clear that ends a

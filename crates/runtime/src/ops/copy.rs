@@ -59,7 +59,11 @@ pub(crate) fn cast_f16(r: &Rec, x: Tn) -> Result<Tn, String> {
 
 /// ggml's `set_rows(a, b, idx)`: b's f32 rows (contiguous) into a (f32 or f16) at rows idx (i32 or i64; idx [b's rows,
 /// broadcast over b's dims 2 and 3]), converted to a's type (`kernels::set_rows`); in place on a, as ggml's is.
-/// Refused: an idx empty in dim 1 or 2 (no broadcast fits it) or with dim 3 other than 1 (ggml asserts it).
+/// Refused: an idx empty in dim 1 or 2 (no broadcast fits it) or with dim 3 other than 1 (ggml asserts it). Where two
+/// of b's rows go to one row of a, each element of it is one of the two, and which one is not defined.
+///
+/// # Safety
+/// In every run, each of `idx` is a row of `a`: 0 <= idx < a's dim 1. The kernel writes there and does not check it.
 pub unsafe fn set_rows(ctx: &Rec, a: Tn, b: Tn, idx: Tn) -> Result<Tn, String> {
     let (ta, tb, ti) = (ctx.d(a), ctx.d(b), ctx.d(idx));
     let ie = match ti.ty { Ty::I32 => 4, Ty::I64 => 8, _ => 0 };

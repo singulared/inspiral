@@ -10,6 +10,10 @@ use crate::tensor::Ty;
 /// The DSA indexer's key pooling as one Rust kernel, bit for bit with ggml's get_rows, add, soft_max, mul and sum_rows
 /// (`kernels::indexer_pool`): key and gate the F16 caches (as `set_rows` returns them, so this runs after this chunk's
 /// writes), ape F32 [hd, KP] (any shape of that many), cells I32 [KP · pools]; y F32 [hd, pools].
+///
+/// # Safety
+/// In every run, each of `cells` is a row of both caches: 0 <= cell < dim 1 of `key`, and of `gate`, whose rows the
+/// builder does not hold to `key`'s. The kernel does not check it.
 pub unsafe fn indexer_pool(ctx: &Rec, key: Tn, gate: Tn, ape: Tn, cells: Tn) -> Result<Tn, String> {
     use inspiral_kernel_abi::indexer_pool::KP;
     let (dkey, dape, dcells) = (ctx.d(key), ctx.d(ape), ctx.d(cells));
@@ -39,6 +43,10 @@ pub fn lid_fits(n_head: Option<u64>, head_dim: Option<u64>) -> bool {
 /// plane's rows, the top-k and the scratch all take it, never the cache tensor's length, which over a pool of N slots
 /// is N times wider. `pbase` I32 `[t]` is each query's first pool row in `cache`; the decode path's score kernel reads
 /// it, the prefill kernel (16 queries or more) has none and must be given a view that starts at its slot.
+///
+/// # Safety
+/// In every run of a graph of fewer than 16 queries, each query's slot lies in `cache`: 0 <= `pbase` and
+/// `pbase` + `p_slot` <= p, the cache's rows. The kernel reads there and does not check it.
 pub unsafe fn lid(ctx: &Rec, q: Tn, w: Tn, cache: Tn, pos: Tn, pbase: Tn, p_slot: i64, k: u32, layer: u32)
                   -> Result<Tn, String> {
     use inspiral_kernel_abi::lid_select::{HEADS, HEAD_DIM};
@@ -72,7 +80,12 @@ pub unsafe fn lid(ctx: &Rec, q: Tn, w: Tn, cache: Tn, pos: Tn, pbase: Tn, p_slot
 
 /// The indexer on the tensor cores, the inexact form of `lid`: the same inputs and selection, the score plane by the
 /// tensor-core kernel (`kernels::lid_wmma_plane`) for 256-query slabs, each slab's rows then through the decode path's
-/// select. The plane is a scratch src of p × min(t, SLAB) f32.
+/// select. The plane is a scratch src of p × min(t, SLAB) f32. With 16 queries or more the kernel scores them in groups
+/// of `lid_wmma::NQ` and takes the first one's `pbase` for all of a group, so those must be of one slot.
+///
+/// # Safety
+/// In every run, with any number of queries, each query's slot lies in `cache`: 0 <= `pbase` and
+/// `pbase` + `p_slot` <= p, the cache's rows. The kernel reads there and does not check it.
 pub unsafe fn lid_wmma(ctx: &Rec, q: Tn, w: Tn, cache: Tn, pos: Tn, pbase: Tn, p_slot: i64, k: u32, layer: u32)
                        -> Result<Tn, String> {
     use inspiral_kernel_abi::lid_wmma::{HEADS, HEAD_DIM, SLAB};

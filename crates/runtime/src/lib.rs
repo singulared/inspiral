@@ -71,7 +71,7 @@ pub mod registry;
 
 /// The runtime's sources, this file first: the instruments' (capture.rs, corpus.rs, registry.rs) are read apart.
 #[cfg(test)]
-pub(crate) const SOURCES: [(&str, &str); 29] = [
+pub(crate) const SOURCES: [(&str, &str); 30] = [
     ("lib.rs", include_str!("lib.rs")), ("hip.rs", include_str!("hip.rs")), ("mem.rs", include_str!("mem.rs")),
     ("kernels.rs", include_str!("kernels.rs")),
     ("funnel.rs", include_str!("funnel.rs")), ("legacy.rs", include_str!("legacy.rs")),
@@ -83,7 +83,8 @@ pub(crate) const SOURCES: [(&str, &str); 29] = [
     ("blaslt.rs", include_str!("blaslt.rs")),
     ("rocblas.rs", include_str!("rocblas.rs")),
     ("ops/elem.rs", include_str!("ops/elem.rs")), ("ops/norm.rs", include_str!("ops/norm.rs")),
-    ("ops/copy.rs", include_str!("ops/copy.rs")), ("ops/exl3.rs", include_str!("ops/exl3.rs")),
+    ("ops/copy.rs", include_str!("ops/copy.rs")), ("ops/counters.rs", include_str!("ops/counters.rs")),
+    ("ops/exl3.rs", include_str!("ops/exl3.rs")),
     ("ops/moe.rs", include_str!("ops/moe.rs")), ("ops/weights.rs", include_str!("ops/weights.rs")),
     ("ops/kda.rs", include_str!("ops/kda.rs")),
     ("ops/lid.rs", include_str!("ops/lid.rs")), ("ops/dsa.rs", include_str!("ops/dsa.rs")),
@@ -465,9 +466,10 @@ pub(crate) mod tests {
     /// makes or changes an Import but by `Plan::export`. Held as text, since a `compile_fail` holds one case: rec.rs's
     /// `node`, `Out`, `ExtKey::import` and each field of `Import` are the crate's alone; `node` is called in ops/
     /// alone, each time in an `unsafe fn`, and the `launch` it calls by it alone; ops/ calls one builder in an `unsafe`
-    /// block, in copy.rs's `cast_f16`, and rec.rs, which has no `unsafe`, is the one file to name a builders' module;
-    /// an Import is made in plan.rs, once. Not seen here: a call that a macro spells, and a new `pub fn` that gives out
-    /// an Import which another fn made.
+    /// block, in copy.rs's `cast_f16` (the one other block there is the fixtures' `Exl3Counters::fake`, which records
+    /// nothing), and rec.rs, which has no `unsafe`, is the one file to name a builders' module; an Import is made in
+    /// plan.rs, once. Not seen here: a call that a macro spells, and a new `pub fn` that gives out an Import which
+    /// another fn made.
     #[test]
     fn launches_come_from_unsafe_builders() {
         let sources: Vec<(String, String)> = crate_sources().into_iter().map(|(f, text)| {
@@ -509,7 +511,9 @@ pub(crate) mod tests {
             }
         }
         assert!(nodes >= 45, "the builders' nodes read: {nodes}");
-        assert_eq!(calls, [("ops/copy.rs", "unsafe { cast(r, x, Ty::F16) }")], "a builder called in ops/");
+        let fake = "Exl3Counters(unsafe { Packed::fake(at, d.nbytes()) }.ext(0, d).named(NAME))";
+        assert_eq!(calls, [("ops/copy.rs", "unsafe { cast(r, x, Ty::F16) }"), ("ops/counters.rs", fake)],
+                   "a builder called in ops/");
         let checked = "    r.within_root(x).map_err(|e| format!(\"cast_f16: {e}\"))?;\n    unsafe { cast(r, x, ";
         assert!(code_of("ops/copy.rs").contains(checked), "cast_f16 checks first");
         assert_eq!(named, [("lk.rs", "use super::ops::{self, LidParams, Lower};"),
@@ -525,7 +529,9 @@ pub(crate) mod tests {
     /// as `launches_come_from_unsafe_builders` is: an Ext's two fields are rec.rs's, and an ExtKey's number is the
     /// crate's; `Ext::held` is called in mem.rs alone, by `Packed::ext`, which bounds the entry, and by the unsafe
     /// `Ext::foreign`; a Packed is made there alone, from the allocation funnel, from host memory in the tests, or by
-    /// the unsafe `fake`; and no copy takes a stream from its caller.
+    /// the unsafe `fake`; no copy takes a stream from its caller; and no other public function gives an Ext out, nor
+    /// a public field, nor a trait's associated type, so that an owner that keeps its own to itself (`Exl3Counters`)
+    /// is the only one to write there. Not seen here: an Ext in another type that a function gives.
     #[test]
     fn handles_come_from_their_owners() {
         let code = |name: &str| {
@@ -555,6 +561,32 @@ pub(crate) mod tests {
                                               "mem.rs: Ok(Packed(Rc::new(Owner { entry, bytes, name: Name::new(what), \
                                                stream })))"], "who makes a Packed");
         assert_eq!(calls("Packed::new("), ["backend.rs: Some(stream) => Packed::new(entries, what, tabled, stream),"]);
+        let mut given = Vec::new();
+        for (f, text) in crate_sources() {
+            // blaslt.rs's own `Ext` is another type, hipBLASLt's extension
+            if f == "blaslt.rs" { continue; }
+            let code = non_test(&text).unwrap_or_else(|e| panic!("{f}: {e}"));
+            let code: String = code.lines().filter(|l| !l.trim_start().starts_with("//")).map(|l| format!("{l}\n"))
+                .collect();
+            for (at, _) in code.match_indices("pub ") {
+                // a fn's head, to the `{` of its body, over as many lines as it has
+                let item = code[at..].split('{').next().unwrap_or_default();
+                let head = item.split_whitespace().collect::<Vec<_>>().join(" ");
+                let Some((name, _)) = head.split_once('(').filter(|(name, _)| name.contains("fn ")) else { continue };
+                if name.contains([';', '=', '}']) { continue; }
+                if head.split_once("-> ").is_some_and(|(_, to)| words(to, "Ext").next().is_some()) {
+                    given.push(format!("{f}: {name}"));
+                }
+            }
+            let held = |l: &&str| {
+                let l = l.trim_start();
+                let field = l.starts_with("pub ") && !l.contains("fn ") && !l.starts_with("pub struct Ext ");
+                (field || l.starts_with("type ")) && words(l, "Ext").next().is_some()
+            };
+            given.extend(code.lines().filter(held).map(|l| format!("{f}: {}", l.trim())));
+        }
+        assert_eq!(given, ["mem.rs: pub fn ext", "mem.rs: pub fn exts<const N: usize>", "mem.rs: pub unsafe fn foreign",
+                           "ops/counters.rs: pub struct Exl3Counters(Ext);", "rec.rs: pub fn named"], "who gives one");
         for copy in ["h2d", "d2h", "fill", "d2d"] {
             let head = mem.lines().find(|l| l.starts_with(&format!("pub fn {copy}("))).expect("a copy");
             assert!(head.contains("&Ext") && !head.contains("Stream"), "{head}");

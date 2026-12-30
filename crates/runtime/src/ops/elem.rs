@@ -8,6 +8,9 @@ use crate::tensor::Ty;
 
 /// The embedding, ggml's get_rows on the Q8_0 table then its repeat into `copies` streams, as one Rust kernel, bit for
 /// bit (`kernels::embed_q8`): table Q8_0 [d, vocab], ids I32 `[rows]` contiguous; y F32 [d, copies, rows].
+///
+/// # Safety
+/// In every run, each of `ids` is a row of `table`: 0 <= id < vocab. The kernel does not check it.
 pub unsafe fn embed_q8(ctx: &Rec, table: Tn, ids: Tn, copies: i64) -> Result<Tn, String> {
     let (t, dids) = (ctx.d(table), ctx.d(ids));
     let d = t.ne[0];
@@ -30,6 +33,9 @@ pub unsafe fn add(ctx: &Rec, a: Tn, b: Tn) -> Result<Tn, String> {
 
 /// ggml's get_rows into f32 as a Rust kernel (`kernels::gather_rows`): x F32 or F16 [d, n] (rows at one stride; f16
 /// converts exactly), idx I32 `[m]` contiguous; y F32 [d, m].
+///
+/// # Safety
+/// In every run, each of `idx` is a row of `x`: 0 <= idx < n. The kernel does not check it.
 pub unsafe fn gather_rows(ctx: &Rec, x: Tn, idx: Tn) -> Result<Tn, String> {
     let t = ctx.d(x);
     let didx = ctx.d(idx);

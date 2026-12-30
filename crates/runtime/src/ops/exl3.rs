@@ -1,6 +1,7 @@
 //! The exl3 builders: the EXL3 weights' decode, the linears at decode, the dense linears' Hadamards and their folded
 //! weights. The experts' grouped GEMMs are moe.rs's. Their launches are ops.rs's.
 
+use super::counters::Exl3Counters;
 use super::ins;
 use super::weights::{whole_rate, Exl3Dims, Exl3Matrix, Exl3Stack};
 use crate::kernels::{exl3_counters, exl3_part_floats, exl3_part_floats_ids};
@@ -22,17 +23,17 @@ pub unsafe fn exl3_dequant(ctx: &Rec, trellis: Tn) -> Result<Tn, String> {
 }
 
 /// An EXL3 linear at decode: x F32 [in, rows] with 1..=8 rows, into F32 [out, rows] — the whole of
-/// y = H(H(x ⊙ suh)/√128 · W_hat)/√128 ⊙ svh in one launch of `exl3_linear` (kernels-rs/gpu/src/exl3.rs). `counters` is
-/// a persistent tensor, zero before the first launch and left zero by every launch; the split-k partials live in a
-/// scratch src its plan places.
-pub unsafe fn exl3_linear(ctx: &Rec, x: Tn, w: Exl3Matrix, counters: Tn) -> Result<Tn, String> {
+/// y = H(H(x ⊙ suh)/√128 · W_hat)/√128 ⊙ svh in one launch of `exl3_linear` (kernels-rs/gpu/src/exl3.rs). Every
+/// launch finds `counters` zero and leaves them zero; the split-k partials live in a scratch src its plan places.
+pub unsafe fn exl3_linear(ctx: &Rec, x: Tn, w: Exl3Matrix, counters: &Exl3Counters) -> Result<Tn, String> {
     let [trellis, suh, svh] = w.tensors(ctx, "exl3::exl3_linear")?;
     let Exl3Dims { kts, nts, .. } = w.dims();
-    let (dx, dcounters) = (ctx.d(x), ctx.d(counters));
+    let dx = ctx.d(x);
     let rows = dx.ne[1] * dx.ne[2] * dx.ne[3];
     let ok = dx.ty == Ty::F32 && dx.ne[0] == 16 * kts && (1..=8).contains(&rows) && dx.contiguous()
-        && dcounters.ty == Ty::I32 && dcounters.ne[0] >= exl3_counters(nts as u32, rows as u32) as i64;
-    if !ok { return Err("exl3::exl3_linear: x F32 [in, 1..=8] contiguous, I32 counters".into()); }
+        && counters.count() >= exl3_counters(nts as u32, rows as u32) as i64;
+    if !ok { return Err("exl3::exl3_linear: x F32 [in, 1..=8] contiguous, counters for its groups".into()); }
+    let counters = counters.tensor(ctx);
     let part = ctx.leaf(Ty::F32, &[exl3_part_floats(kts as u32, nts as u32, rows as u32) as i64])?;
     let src = [(x, Eff::In), (trellis, Eff::In), (suh, Eff::In), (svh, Eff::In), (counters, Eff::Restoring),
                (part, Eff::Scratch)];
@@ -40,19 +41,29 @@ pub unsafe fn exl3_linear(ctx: &Rec, x: Tn, w: Exl3Matrix, counters: Tn) -> Resu
 }
 
 /// An EXL3 expert stack at decode: x F32 [in, 1 or n_used, nt] (one input per token, or per slot), ids I32
-/// [n_used, nt], into F32 [out, n_used, nt] — every slot through its own expert with `exl3_linear_ids`.
-pub unsafe fn exl3_linear_ids(ctx: &Rec, x: Tn, ids: Tn, w: Exl3Stack, counters: Tn) -> Result<Tn, String> {
+/// [n_used, nt], into F32 [out, n_used, nt] — every slot through its own expert with `exl3_linear_ids`. `counters` as
+/// `exl3_linear`'s.
+///
+/// # Safety
+/// In every run, each of `ids` is an expert of `w`: 0 <= id < `w.experts()`. The kernel does not check it, where the
+/// experts' grouped GEMMs (moe.rs) clamp theirs.
+pub unsafe fn exl3_linear_ids(ctx: &Rec, x: Tn, ids: Tn, w: Exl3Stack, counters: &Exl3Counters)
+                              -> Result<Tn, String> {
     let [trellis, suh, svh] = w.tensors(ctx, "exl3::exl3_linear_ids")?;
     let Exl3Dims { kts, nts, .. } = w.dims();
-    let (dx, dids, dcounters) = (ctx.d(x), ctx.d(ids), ctx.d(counters));
+    let (dx, dids) = (ctx.d(x), ctx.d(ids));
     let (n_used, nt) = (dids.ne[0], dids.ne[1]);
     let slots = n_used * nt;
     let x_div = if dx.ne[1] == 1 { n_used } else { 1 };
     let groups = (nts + 31) / 32;
     let ok = dx.ty == Ty::F32 && dx.ne[0] == 16 * kts && (dx.ne[1] == 1 || dx.ne[1] == n_used) && dx.ne[2] == nt
-        && dids.ty == Ty::I32 && dcounters.ty == Ty::I32 && dcounters.ne[0] >= slots * groups
+        && dids.ty == Ty::I32 && counters.count() >= slots * groups
         && dx.contiguous() && dids.contiguous();
-    if !ok { return Err(format!("exl3::exl3_linear_ids: x F32 [in, 1|n_used, nt], ids I32 [n_used, nt], contiguous; {slots} slots × {groups} groups of I32 counters")); }
+    if !ok {
+        return Err(format!("exl3::exl3_linear_ids: x F32 [in, 1|n_used, nt], ids I32 [n_used, nt], contiguous; \
+                            {slots} slots × {groups} groups of counters"));
+    }
+    let counters = counters.tensor(ctx);
     let part = ctx.leaf(Ty::F32, &[exl3_part_floats_ids(kts as u32, nts as u32, slots as u32) as i64])?;
     let src = [(x, Eff::In), (trellis, Eff::In), (suh, Eff::In), (svh, Eff::In), (counters, Eff::Restoring),
                (part, Eff::Scratch), (ids, Eff::In)];
