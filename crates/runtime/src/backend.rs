@@ -5,14 +5,15 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::exec::LAUNCHES;
-use super::funnel::Stream;
 use super::lk::{DstEff, Eff, Lk};
 use super::rec::{Desc, Effects, Id, Io, Mem, Op, Planned, Rec, Tn};
 use super::tensor::MAX_SRC;
-use super::{hip, kernels, mem::Packed};
+use super::mem::{OwnedStream, Packed};
+use super::{hip, kernels};
 
 /// Shift mode, a test instrument: every region one step along before each run that reads no plan's bytes (`toggle`), so
 /// that a link keyed by anything but where its bytes are now reads the wrong place. Not for use with the dumps or in a
@@ -86,6 +87,8 @@ pub struct Backend {
     /// the executor's own stream, null on a CPU backend, the tests' alone (their seam: `feeds`, `d2h`, `synced`,
     /// `vacate`, `run_tape`)
     pub(super) stream: *mut c_void,
+    /// that stream's owner, which every persistent owner made here holds too; None with none
+    pub(super) queue: Option<Rc<OwnedStream>>,
     /// the plan of a graph computed once: each prefill chunk's, one-off's, reserve's and measure's recording finished
     /// into it (`ours`), refilled in place, a chunk and a one-off placed by it and run on its resolved tape --
     /// default-path memory, which the finishes of the caller's sweep of chunks at startup grow to a chunk's, so that no
@@ -127,7 +130,7 @@ impl Backend {
         };
         if !prefer_gpu && !cfg!(any(test, feature = "test-support")) { return Err("backend init failed".into()); }
         // the executor runs the graphs on a stream of its own
-        let mut stream = null_mut();
+        let mut queue = None;
         if prefer_gpu {
             // the kernels' module and its table load with the GPU backend, so every entry that launches has them before
             // it builds anything; a launch only finds them: no module loads after startup or in the middle of a run.
@@ -135,20 +138,19 @@ impl Backend {
             hip::open(None)?;
             kernels::load()?;
             hip::device()?;
-            let hip = hip::get()?;
-            hip.check(unsafe { (hip.stream_create_with_flags)(&mut stream, hip::STREAM_NON_BLOCKING) },
-                      "hipStreamCreateWithFlags")?;
+            queue = Some(Rc::new(OwnedStream::new(hip::get()?)?));
         }
+        let stream = queue.as_ref().map_or(null_mut(), |q| q.as_ptr());
         let name = if prefer_gpu { DEVICE } else { "CPU" }.to_string();
-        Ok(Backend { name, id: BackendId::next(), stream, held: RefCell::new(Planned::default()), opts,
+        Ok(Backend { name, id: BackendId::next(), stream, queue, held: RefCell::new(Planned::default()), opts,
                      shift: Cell::new(0), effects, audit })
     }
 
     pub fn name(&self) -> &str { &self.name }
 
-    /// The executor's stream, None on a CPU backend (the tests'): what a persistent owner made on this Backend copies
-    /// its tensors' bytes on (mem.rs's `h2d`, `d2h`, `fill` and `d2d`)
-    pub fn stream(&self) -> Option<Stream> { Stream::new(self.stream) }
+    /// The executor's stream with its owner, None on a CPU backend (the tests'): what a persistent tensor made on this
+    /// Backend is copied on (mem.rs's `h2d`, `d2h`, `fill` and `d2d`), and holds
+    pub(super) fn queue(&self) -> Option<Rc<OwnedStream>> { self.queue.clone() }
 }
 
 impl Backend {
@@ -373,9 +375,13 @@ impl Backend {
     /// moved by copies alone, so a plan that read one is refused). In the tests, with no stream, host memory.
     pub fn packed(&self, entries: impl IntoIterator<Item = Desc>, what: &str, read: bool) -> Result<Packed, String> {
         let tabled = read && self.effects.is_some();
-        #[cfg(any(test, feature = "test-support"))]
-        if self.stream.is_null() { return Packed::host(entries, what, tabled); }
-        Packed::new(entries, what, tabled)
+        match self.queue() {
+            Some(stream) => Packed::new(entries, what, tabled, stream),
+            #[cfg(any(test, feature = "test-support"))]
+            None => Packed::host(entries, what, tabled),
+            #[cfg(not(any(test, feature = "test-support")))]
+            None => Err(format!("could not allocate {what}: a Backend with no stream")),
+        }
     }
 }
 
@@ -446,12 +452,6 @@ impl Backend {
         if self.stream.is_null() { return Ok(()); }
         let hip = hip::get()?;
         hip.check((hip.stream_synchronize)(self.stream), what)
-    }
-}
-
-impl Drop for Backend {
-    fn drop(&mut self) {
-        if !self.stream.is_null() { if let Ok(hip) = hip::get() { unsafe { (hip.stream_destroy)(self.stream) }; } }
     }
 }
 

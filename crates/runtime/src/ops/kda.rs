@@ -159,7 +159,7 @@ pub unsafe fn kda_scan(ctx: &Rec, q: Tn, k: Tn, v: Tn, g: Tn, beta: Tn, state: T
 /// `sink`'s address (`Out::Into`: for a plan that restores lanes, whose sink is a persistent tensor).
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn kda_put(ctx: &Rec, win: Tn, state: Tn, planes: Tn, conv_in: Tn, desc: Tn, entries: u32, state_len: u32,
-                      restore: bool, sink: Option<Ext>) -> Result<Tn, String> {
+                      restore: bool, sink: Option<&Ext>) -> Result<Tn, String> {
     kda_entries_ok(entries)?;
     let f = Ty::F32;
     let (dwin, dstate, dplanes) = (ctx.d(win), ctx.d(state), ctx.d(planes));

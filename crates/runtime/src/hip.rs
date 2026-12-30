@@ -375,6 +375,7 @@ impl Drop for DevBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::ffi::OsStr;
     use std::fs::read_link;
     use std::io::{stdin, Write};
@@ -393,9 +394,10 @@ mod tests {
     use crate::backend::{Backend, Checks, ExecOpts, Shift};
     use crate::corpus::tests::corpus_dir;
     use crate::lk::{DstEff, Eff, Lk};
-    use crate::mem::in_table;
+    use crate::mem::{d2d, d2h, fill, h2d, in_table, owners_in_table, Unreleased};
+    use crate::ops::copy;
     use crate::plan::Scratch;
-    use crate::rec::{Out, Rec};
+    use crate::rec::{Desc, Ext, ExtKey, Out, Rec};
     use crate::tensor::Ty;
     use crate::{blaslt, hipblas, kernels, rocblas};
 
@@ -583,44 +585,57 @@ mod tests {
     }
 
     /// A false HIP that works, on host memory. It counts its calls, each kind by a letter, and the operations begun
-    /// that no wait came after, on the stream (`left`) and on the null stream (`null_left`), for which a wait for the
-    /// stream is none. The `nth` call of the kind `which` fails, and the operation it was to begin
-    /// counts as begun, since an Err does not say that nothing was. Before a free it calls `told`.
+    /// that no wait came after, on each stream (`left`) and on the null stream (`null_left`), for which a wait for
+    /// another stream is none. Each stream is one of its own: `lost` counts what is asked of one that was destroyed,
+    /// and `held` the allocations there when one was last destroyed. The `nth` call of the kind `which` fails, and the
+    /// operation it was to begin counts as begun, since an Err does not say that nothing was. Before a free it calls
+    /// `told`.
     const WORKING: &str = r#"
         static char room[1 << 25] __attribute__((aligned(4096)));
         static long used;
-        static int live, left, null_left, nth, which, at[128];
+        static char queue[1 << 16], dead[1 << 16];
+        static int left[1 << 16], queues, lost, held, live, null_left, nth, which, at[128];
         static void (*told)();
         static int call(int c) { return ++at[c] == nth && c == which; }
-        static int begun(int c) { left++; return call(c); }
+        static int on(void* s) { int q = (char*)s - queue; lost += dead[q]; return q; }
+        static int begun(int c, void* s) { left[on(s)]++; return call(c); }
         static void put(void* to, const void* from, long n) {
             for (long i = 0; i < n; i++) ((char*)to)[i] = ((const char*)from)[i];
         }
         static void set(void* to, int v, long n) { for (long i = 0; i < n; i++) ((char*)to)[i] = v; }
         extern "C" int false_calls(int c) { return at[c]; }
-        extern "C" int false_left() { return left + null_left; }
+        extern "C" int false_left() {
+            int all = null_left;
+            for (int q = 0; q < queues; q++) all += left[q];
+            return all;
+        }
+        extern "C" int false_lost() { return lost; }
+        extern "C" int false_held() { return held; }
         extern "C" void false_start(int c, int n, void (*f)()) {
-            which = c; nth = n; told = f; left = null_left = 0;
+            which = c; nth = n; told = f; null_left = 0;
+            for (int& l : left) l = 0;
             for (int& a : at) a = 0;
         }
         extern "C" const char* hipGetErrorString(int) { return "a false HIP"; }
         #define F(name, args, ...) extern "C" int hip##name args { __VA_ARGS__ }
-        F(MemcpyAsync, (void* to, const void* from, long n, int, void*), put(to, from, n); return begun('C');)
-        F(MemsetAsync, (void* to, int v, long n, void*), set(to, v, n); return begun('A');)
+        F(MemcpyAsync, (void* to, const void* from, long n, int, void* s), put(to, from, n); return begun('C', s);)
+        F(MemsetAsync, (void* to, int v, long n, void* s), set(to, v, n); return begun('A', s);)
         F(Memset, (void* to, int v, long n), set(to, v, n); null_left++; return call('M');)
         F(Memcpy, (void* to, const void* from, long n, int), put(to, from, n); return 0;)
-        F(ModuleLaunchKernel, (void*, int, int, int, int, int, int, int, void*, void**, void**), return begun('K');)
-        F(StreamSynchronize, (void*), if (call('S')) return 1; left = 0; return 0;)
-        F(DeviceSynchronize, (), if (call('D')) return 1; left = null_left = 0; return 0;)
+        F(ModuleLaunchKernel, (void*, int, int, int, int, int, int, int, void* s, void**, void**),
+          return begun('K', s);)
+        F(StreamSynchronize, (void* s), int q = on(s); if (call('S')) return 1; left[q] = 0; return 0;)
+        F(DeviceSynchronize, (), if (call('D')) return 1; null_left = 0;
+          for (int& l : left) l = 0; return 0;)
         F(Malloc, (void** p, long n),
           if (call('N') || used + n > (long)sizeof room) return 1;
           *p = room + used; used += (n + 4095) / 4096 * 4096; live++; return 0;)
         F(Free, (void*), told(); if (--live == 0) used = 0; return call('F');)
         F(ModuleLoadData, (void** m, const void*), *m = room; return 0;)
         F(ModuleGetFunction, (void** f, void*, const char*), *f = room; return 0;)
-        F(StreamCreate, (void** s), *s = room; return 0;)
-        F(StreamCreateWithFlags, (void** s, unsigned), *s = room; return 0;)
-        F(StreamDestroy, (void*), return 0;)
+        F(StreamCreate, (void** s), *s = queue + queues++; return 0;)
+        F(StreamCreateWithFlags, (void** s, unsigned), *s = queue + queues++; return 0;)
+        F(StreamDestroy, (void* s), dead[on(s)] = 1; held = live; return call('X');)
         F(GetDeviceCount, (int* n), *n = 1; return 0;)
         F(SetDevice, (int), return 0;)
     "#;
@@ -629,7 +644,9 @@ mod tests {
     /// stays. In four modes, each with the calls it is there for: everything is Ok while no call fails; then, with
     /// each call failed in turn, no call of a Backend returns with an operation begun and not waited for, but where a
     /// wait is what failed; and each allocation is freed once. Then a scratch's end: its memory freed once, after its
-    /// region left the table, by `release` and by a drop, and `release` gives hipFree's Err.
+    /// region left the table, by `release` and by a drop, and `release` gives hipFree's Err. Then persistent tensors: a
+    /// copy waits as a run does; their memory and their Backend's stream live as long as the last that holds them, the
+    /// memory freed first; and tensors of two Backends, or of host and device memory, are kept apart.
     #[test]
     fn every_call_waits_and_every_region_is_freed_once() {
         let root = corpus_dir("working", id());
@@ -645,9 +662,9 @@ mod tests {
         assert!(out.status.success() && said.contains(SAID), "the child ended {}: {said}{err}", out.status);
     }
 
-    /// The regions in the table when the false HIP was last asked to free
+    /// The regions and the persistent owners in the table when the false HIP was last asked to free
     static AT_FREE: AtomicU64 = AtomicU64::new(0);
-    extern "C" fn freeing() { AT_FREE.store(in_table() as u64, Relaxed); }
+    extern "C" fn freeing() { AT_FREE.store((in_table() + owners_in_table()) as u64, Relaxed); }
 
     /// every_call_waits_and_every_region_is_freed_once's child; in a test run that is not its child, it returns at once
     #[test]
@@ -725,7 +742,135 @@ mod tests {
                 assert_eq!((calls('F'), AT_FREE.load(Relaxed)), (1, 0), "freed once, out of the table: {released}");
             }
         }
+        drop(be);
+        weights(&fail, &calls, &|| left(), of);
         println!("{SAID}{failed} calls failed in turn");
+    }
+
+    /// child_working's persistent tensors
+    fn weights(fail: &dyn Fn(char, c_int), calls: &dyn Fn(char) -> c_int, left: &dyn Fn() -> c_int,
+               of: impl Fn(&CStr) -> *mut c_void) {
+        let count = |name| unsafe { transmute::<*mut c_void, extern "C" fn() -> c_int>(of(name)) };
+        let (lost, held) = (count(c"false_lost"), count(c"false_held"));
+        let (d, gpu) = (Desc::new(Ty::F32, &[64]), || Backend::new(true, ExecOpts::default()).expect("a Backend"));
+        let made = |be: &Backend, what: &str| {
+            let p = be.packed([d, d], what, true).expect("an owner");
+            let es = p.exts([d, d]);
+            (p, es)
+        };
+        // each copy, and each call of it failed in turn: nothing left in flight but where the wait failed
+        let be = gpu();
+        let (p, [a, b]) = made(&be, "w");
+        let copies = |ok: &dyn Fn(Result<(), String>)| {
+            ok(fill(&a, 0, 256, 7));
+            ok(h2d(&a, 4, &[1; 8]));
+            ok(d2d((&a, 0), (&b, 0), 256));
+            ok(d2h(&b, 0, &mut [0; 256]));
+        };
+        fail(' ', 0);
+        copies(&|gave| assert_eq!((gave, left()), (Ok(()), 0)));
+        assert_eq!((calls('A'), calls('C'), calls('S')), (1, 3, 4), "each copy, and a wait after it");
+        for (kind, n) in [('A', 1), ('C', 3), ('S', 4)] {
+            for k in 1..=n {
+                fail(kind, k);
+                let failed = Cell::new(0);
+                copies(&|gave| {
+                    failed.set(failed.get() + gave.is_err() as i32);
+                    assert!(left() == 0 || kind == 'S', "{kind} {k} failed");
+                });
+                assert_eq!(failed.get(), 1, "{kind} {k}'s Err, given back");
+            }
+        }
+        // a plan's launch reads `a`: it holds the memory without the Packed, the Exts and the Backend that made them,
+        // and so does the last Ext, whose copies find their stream
+        let r = Rec::new();
+        let x = r.external(&a);
+        r.out(unsafe { copy::cast(&r, x, Ty::F32) }.expect("a cast"));
+        let plan = be.plan_with(r).expect("a plan");
+        fail(' ', 0);
+        drop((p, a));
+        assert_eq!(be.run(&plan, &[]).map(drop), Ok(()), "a run without its Packed");
+        drop(plan);
+        assert_eq!((calls('F'), calls('X')), (1, 0), "the plan's region alone freed");
+        drop(be);
+        let mut got = [0; 256];
+        assert_eq!((d2h(&b, 0, &mut got), got[..12].to_vec()), (Ok(()), [&[7; 4][..], &[1; 8]].concat()));
+        assert_eq!((calls('F'), calls('X'), lost()), (1, 0, 0), "the owner and its stream live");
+        drop(b);
+        assert_eq!((calls('F'), calls('X'), held(), lost()), (2, 1, 0, 0), "both gone, the memory first");
+        // the same order by release, where the owner is the stream's last holder
+        let be = gpu();
+        let (p, es) = made(&be, "w");
+        drop((es, be));
+        fail(' ', 0);
+        p.release().expect("no one else");
+        assert_eq!((calls('F'), calls('X'), held(), lost()), (1, 1, 0, 0), "both gone by release, the memory first");
+        // release: refused while an Ext lives, then hipFree's own Err, freed once
+        let (be, other) = (gpu(), gpu());
+        let (p, [a, b]) = made(&be, "w");
+        fail('F', 1);
+        drop(a);
+        let Err(Unreleased::Held { owner, why }) = p.release() else { panic!("released under an Ext") };
+        assert_eq!((why.as_str(), calls('F')), ("release 'w': its 0 KiB are held by others too, 1 of them", 0));
+        drop(b);
+        let failed = owner.release().err().map(|e| e.to_string());
+        assert_eq!((failed.as_deref(), calls('F')), (Some(concat!("release 'w': hip", "Free: a false HIP")), 1));
+        // under the effect checks an owner is in the table until just before its memory is freed, either way
+        let opts = ExecOpts { checks: Checks::Effects, ..ExecOpts::default() };
+        let checked = Backend::new(true, opts).expect("a Backend");
+        for released in [true, false] {
+            let (p, es) = made(&checked, "w");
+            drop(es);
+            fail(' ', 0);
+            assert_eq!(owners_in_table(), 1, "the owner in the table");
+            if released { p.release().expect("no one else") } else { drop(p) }
+            assert_eq!((calls('F'), AT_FREE.load(Relaxed)), (1, 0), "freed once, out of the table: {released}");
+        }
+        // memory that is not the runtime's goes on the stream of the Backend its caller names
+        let (_p, [a, _b]) = made(&be, "w");
+        // SAFETY: the bytes are `a`'s, which lives past this one's use
+        let f = unsafe { Ext::foreign(&be, ExtKey::fresh(), d, a.at, "f") };
+        fail(' ', 0);
+        assert_eq!((h2d(&f, 0, &[5; 4]), d2d((&a, 0), (&f, 128), 64)), (Ok(()), Ok(())));
+        assert_eq!((calls('C'), calls('S'), left(), lost()), (2, 2, 0, 0), "its copies, and one with its Backend's");
+        // tensors of two Backends, one of them a host's: no copy between them begins, and no plan holds the other kind
+        let host = Backend::new(false, ExecOpts::default()).expect("a CPU Backend");
+        let [(_p, [a, _]), (_q, [b, _]), (_h, [c, _])] = [(&be, "a"), (&other, "b"), (&host, "c")].map(|(be, n)| {
+            let (p, es) = made(be, n);
+            (p, es.map(|e| e.named(n)))
+        });
+        fail(' ', 0);
+        for (from, to) in [(&a, &b), (&b, &a), (&a, &c), (&c, &a)] {
+            let err = format!("d2d: '{}' and '{}' are not of one Backend", from.name, to.name);
+            assert_eq!(d2d((from, 0), (to, 0), 4), Err(err));
+        }
+        assert_eq!((calls('C'), calls('S')), (0, 0), "no copy of theirs");
+        let reads = |e: &Ext| {
+            let r = Rec::new();
+            let x = r.external(e);
+            r.out(unsafe { copy::cast(&r, x, Ty::F32) }.expect("a cast"));
+            r
+        };
+        assert_eq!(other.measure(&reads(&a)).map(drop), Ok(()), "two Backends on one GPU share a tensor");
+        let apart = |be: &Backend, e: &Ext, is: &str, on: &str| {
+            let want = format!("layout: measure '': '{}' at {:#x}: {is} memory, for a plan on {on} memory", e.name,
+                               e.at.0.get());
+            assert_eq!(be.measure(&reads(e)).map(drop), Err(want));
+        };
+        apart(&be, &c, "host", "device");
+        apart(&host, &a, "device", "host");
+        // a reader's too
+        let r = Rec::new();
+        let x = r.input(Ty::F32, &[64]).expect("x");
+        let y = unsafe { copy::cast(&r, x, Ty::F32) }.expect("a cast");
+        r.out(y);
+        let producer = host.plan_with(r).expect("a producer");
+        let r = Rec::new();
+        let (from, to) = (r.import(&producer.export(y).expect("an export")), r.external(&a));
+        let put = unsafe { copy::copy(&r, from, to) }.expect("a copy");
+        let at = a.at.0.get();
+        let want = format!("layout: plan_nodes '': 'a' at {at:#x}: device memory, for a plan on host memory");
+        assert_eq!(host.plan_nodes(r, &[put], &producer).map(drop), Err(want));
     }
 
     /// The ROCm installed here, found as a program finds it, with its three BLAS libraries. By hand, where one is

@@ -591,7 +591,7 @@ mod lk {
     #[derive(Clone, Copy)]
     struct Decl {
         eff: &'static [(usize, Eff)],
-        out: Out,
+        out: Out<'static>,
         dst: DstEff,
     }
 
@@ -1907,7 +1907,7 @@ mod lk {
         let (r, from) = (Rec::new(), PlanId::next());
         let ext = |at: usize, ty: Ty, ne: &[i64]| {
             let place = DevPtr(NonZeroU64::new(at as u64).expect("a place"));
-            Ext { key: ExtKey(at), d: Desc::new(ty, ne), at: place, name: Name::new("") }
+            Ext::fixture(ExtKey(at), Desc::new(ty, ne), place, Name::new(""))
         };
         let (sink, desc) = (ext(1 << 38, F32, &[1]), r.external(&ext(1 << 39, I32, &[4, 8])));
         let put = |l: usize| {
@@ -1916,7 +1916,7 @@ mod lk {
             let [planes, conv_in] = [(2 * l, [1 << 20, kept, 1]), (2 * l + 1, [4, 24576, 8])].map(|(k, ne)| {
                 r.import(&Import { from, key: ExtKey(k), d: Desc::new(F32, &ne), offs: k << 28, name: Name::new("") })
             });
-            unsafe { kda_put(&r, win, state, planes, conv_in, desc, entries, 1 << 20, true, Some(sink)) }
+            unsafe { kda_put(&r, win, state, planes, conv_in, desc, entries, 1 << 20, true, Some(&sink)) }
         };
         let (puts, mut p) = ([1, 2, 3].map(|l| put(l).expect("a put")), Planned::default());
         r.finish_ordered(&puts, from, &mut p).expect("an ordered plan");
@@ -1997,7 +1997,7 @@ mod lk {
 
     /// The table of effects: what `builder`'s launch `lk` does to each of its `n` sources and to its output. Every
     /// source and output it does not name is In, and New and Full
-    fn effects_table(builder: &str, lk: &Lk, n: usize) -> (Vec<Eff>, Out, DstEff) {
+    fn effects_table(builder: &str, lk: &Lk, n: usize) -> (Vec<Eff>, Out<'static>, DstEff) {
         let mut eff = vec![Eff::In; n];
         let out = match (builder, lk) {
             ("copy", _) => {
@@ -2060,7 +2060,7 @@ mod lk {
                 _ => Mem::View { root: src(k)?, offs: 0 },
             },
             Out::Within(k) => Mem::View { root: src(k)?, offs: 0 },
-            Out::Into(e) if r.ext(t) == Some(e) => n.mem,
+            Out::Into(e) if r.ext(t).as_ref() == Some(e) => n.mem,
             Out::Into(e) => return Err(format!("not into {}", e.name)),
         };
         let mut want = [Eff::In; MAX_SRC];

@@ -293,19 +293,22 @@ impl Backend {
     /// finalizer decides what it means: `alone` refuses the plan; the four that plan into `held` read the need alone, a
     /// chunk's Short its need past the room, and an unread input is refused at its feed (`Planned::slot`).
     ///
-    /// The outer Err is any other Err of finish, its lives check's among them (rec.rs's `held_lives`), or, where the
-    /// effect checks are on, one of theirs (`Rec::effects`, mem.rs's `outside`), each prefixed
-    /// `layout: {fin} '{label}': `, so that a log names the finalizer and the label: ours is finish's only caller
-    /// outside the tests.
+    /// The outer Err is any other Err of finish, its lives check's among them (rec.rs's `held_lives`), a launch's
+    /// tensor past the end of a persistent one or of an import (`held_roots`), or, where the effect checks are on, one
+    /// of theirs (`Rec::effects`, mem.rs's `outside`), each prefixed `layout: {fin} '{label}': `, so that a log names
+    /// the finalizer and the label: ours is finish's only caller outside the tests.
     ///
     /// finish's lives are rounded to ALIGN, and its lives check takes that as given. No alignment is checked here:
     /// every region and owner is held to ALIGN at its making.
     fn ours(&self, r: &Rec, limit: Option<usize>, fin: Fin, label: &str, out: &mut Planned)
             -> Result<Result<Fit, String>, String> {
         let unit = || format!("layout: {} '{label}'", FIN[fin as usize]);
+        #[cfg(any(test, feature = "test-support"))]
+        r.held_as(self.stream.is_null()).map_err(|e| format!("{}: {e}", unit()))?;
         let fit = r.finish(limit, out);
         let hard = fit.as_ref().err().filter(|e| !e.starts_with("plan: input"));
         if let Some(e) = hard { return Err(format!("{}: {e}", unit())); }
+        r.held_roots(out.order()).map_err(|e| format!("{}: {e}", unit()))?;
         // the effect checks, where they are on: the plan's declared effects held, and its links to the own-bytes rule
         // (`checked`), the check's Err prefixed as finish's; then its persistent tensors outside every live plan region
         // (mem.rs's table), prefixed so too
@@ -554,11 +557,14 @@ impl Backend {
             return Err("plan_nodes: its producer owns no bytes: it reads another plan's".into());
         };
         region.made_by(self.id, format_args!("plan_nodes"))?;
+        #[cfg(any(test, feature = "test-support"))]
+        r.held_as(self.stream.is_null()).map_err(|e| format!("layout: {} '{label}': {e}", FIN[6]))?;
         let mut p = Planned::default();
         let fit = r.finish_ordered(nodes, reads.id, &mut p);
         if self.opts.alloc_log { eprintln!("  plan_nodes: {} nodes placed", nodes.len()); }
         census(self.opts.census, nodes.len());
         fit?;
+        r.held_roots(nodes).map_err(|e| format!("layout: {} '{label}': {e}", FIN[6]))?;
         // the effect checks, as `ours` holds a made plan, prefixed as its Errs are, the regions' rule too; not
         // `checked`: it owns no byte
         if let Some(e) = &self.effects {
@@ -1001,7 +1007,7 @@ mod tests {
     use crate::layout::{check_with, pack_into, Bufs, Layout, Life};
     use crate::ops::LidParams;
     use crate::lk::{DstEff, Eff, Lk};
-    use crate::mem::{in_table, owners, regions, Region};
+    use crate::mem::{in_table, owners, regions, Packed, Region};
     use crate::rec::{digests, golden, Desc, DevPtr, Ext, ExtKey, Fit, Id, Import, Io, Mem, Name, Op, Out,
                               PlanId, Planned, Rec, Tn, ALIGN};
     use crate::tests::{crate_sources, engine_thread, mid_tally, non_test, tally};
@@ -1073,10 +1079,10 @@ mod tests {
         /// A persistent tensor at a made-up address, never read
         fn external(&mut self, ty: Ty, ne: &[i64], name: &str) -> Id {
             let at = 0x10_0000 * (1 + self.exts.len() as u64);
-            let e = Ext { key: ExtKey(at as usize), d: Desc::new(ty, ne), at: DevPtr(NonZeroU64::new(at).expect("at")),
-                          name: Name::new(name) };
-            self.exts.push(e);
+            let place = DevPtr(NonZeroU64::new(at).expect("at"));
+            let e = Ext::fixture(ExtKey(at as usize), Desc::new(ty, ne), place, Name::new(name));
             let id = self.r.external(&e);
+            self.exts.push(e);
             self.add(id)
         }
 
@@ -1295,9 +1301,9 @@ mod tests {
                 }
                 14..=15 if !tw.exts.is_empty() => {
                     // into a persistent tensor, as the restore's kda_put: a node of its own each time
-                    let e = r.pick(&tw.exts);
+                    let e = tw.exts[r.below(tw.exts.len())].clone();
                     let src = if have == 0 { Vec::new() } else { sources(r, &tw, have) };
-                    let id = tw.launch(r.pick(&LKS), ty, &shape(r, ty), &src, Out::Into(e), DstEff::Unwritten,
+                    let id = tw.launch(r.pick(&LKS), ty, &shape(r, ty), &src, Out::Into(&e), DstEff::Unwritten,
                                        &format!("into{have}"));
                     intos.push((id, e.key));
                 }
@@ -1459,7 +1465,7 @@ mod tests {
     fn rec_chain(r: &Rec, depth: usize) {
         let ext = |key: usize, ty: Ty, ne: &[i64], name: &str| {
             let at = DevPtr(NonZeroU64::new(0x1000 * key as u64).expect("an address"));
-            Ext { key: ExtKey(key), d: Desc::new(ty, ne), at, name: Name::new(name) }
+            Ext::fixture(ExtKey(key), Desc::new(ty, ne), at, Name::new(name))
         };
         let x = r.input(Ty::F32, &[64]).and_then(|x| r.name(x, "x")).expect("x");
         let w = r.leaf(Ty::F32, &[64]).expect("w");
@@ -1618,14 +1624,14 @@ mod tests {
     /// launch k reading launch k - 1 (after every fifth, through a reshape of it), the leaf and `ws[k % ws.len()]`'s
     /// node, persistent's again from the second round on; the first launch pinned, a copy of the last in place into a
     /// view of kv, a sink. Each node's Id into `made`, a persistent tensor's again each time it is asked for.
-    fn persistent_chain(r: &Rec, kv: Ext, ws: &[Ext], depth: usize, made: &mut Vec<Tn>) {
+    fn persistent_chain(r: &Rec, kv: &Ext, ws: &[Ext], depth: usize, made: &mut Vec<Tn>) {
         let x = r.input(Ty::F32, &[64]).expect("x");
         let w = r.leaf(Ty::F32, &[64]).expect("w");
         let kv = persistent(r, kv).expect("kv");
         made.extend([x, w, kv]);
         let mut prev = x;
         for k in 0..depth {
-            let weight = persistent(r, ws[k % ws.len()]).expect("a weight");
+            let weight = persistent(r, &ws[k % ws.len()]).expect("a weight");
             let src = [(prev, Eff::In), (w, Eff::Scratch), (weight, Eff::In)];
             let t = r.node(Lk::Copy, Ty::F32, &[64], &src, Out::New, DstEff::Full, "").expect("a link");
             if k == 0 {
@@ -1665,14 +1671,14 @@ mod tests {
             let r = Rec::new();
             let mut made = Vec::new();
             let from = (tally(), mid_tally());
-            persistent_chain(&r, kv, &ws, ENGINE, &mut made);
+            persistent_chain(&r, &kv, &ws, ENGINE, &mut made);
             assert!(since(from).0 > 0, "the first recording allocated nothing: the count sees nothing");
             let mut p = Planned::default();
             assert_eq!(r.finish(None, &mut p), Ok(Fit::Fits));
             made.clear();
             let from = (tally(), mid_tally());
             r.clear();
-            persistent_chain(&r, kv, &ws, ENGINE, &mut made);
+            persistent_chain(&r, &kv, &ws, ENGINE, &mut made);
             assert_eq!(since(from), (0, 0), "a warm Rec allocated recording the chain again");
             let (mut elements, mut sources) = (0, 0);
             let from = (tally(), mid_tally());
@@ -1702,7 +1708,7 @@ mod tests {
             assert_eq!(r.finish(None, &mut p), Ok(Fit::Fits));
             let released = since(from);
             let fresh = Rec::new();
-            persistent_chain(&fresh, kv, &ws, ENGINE, &mut Vec::new());
+            persistent_chain(&fresh, &kv, &ws, ENGINE, &mut Vec::new());
             let from = (tally(), mid_tally());
             assert_eq!(fresh.finish(None, &mut p), Ok(Fit::Fits));
             assert_eq!((released, p.order()), (since(from), &order[..]), "a released Rec's finish, a fresh one's");
@@ -1754,13 +1760,13 @@ mod tests {
         let mut tw = Both::default();
         let x = tw.input(Ty::F32, &[64], "x");
         let kv = tw.external(Ty::F32, &[64, 4], "kv");
-        let e = tw.exts[0];
+        let e = tw.exts[0].clone();
         let row = tw.view(kv, View::V1(64, 256)).expect("row 1");
         let copy = tw.launch(Lk::Copy, Ty::F32, &[64], &[(x, Eff::In), (row, Eff::Out)], Out::Alias(1), DstEff::Full,
                              "copy");
         let (put, norm) = (Lk::KdaPut { entries: 1, state_len: 64, restore: true }, Lk::RmsNorm { eps: 1e-6 });
         for name in ["put0", "put1"] {
-            let t = tw.launch(put, Ty::F32, &[64], &[(x, Eff::In)], Out::Into(e), DstEff::Unwritten, name);
+            let t = tw.launch(put, Ty::F32, &[64], &[(x, Eff::In)], Out::Into(&e), DstEff::Unwritten, name);
             tw.sink(t);
         }
         let empty = tw.launch(norm, Ty::F32, &[0], &[(x, Eff::In)], Out::New, DstEff::Full, "empty");
@@ -1792,7 +1798,7 @@ mod tests {
         let from = tw.view(kv, View::V1(64, 768)).expect("row 3");
         let back = tw.launch(Lk::Copy, Ty::F32, &[64], &[(from, Eff::In), (row, Eff::Out)], Out::Alias(1), DstEff::Full,
                              "");
-        let restore = tw.launch(put, Ty::F32, &[64], &[(kv, Eff::OutPart), (from, Eff::In)], Out::Into(e),
+        let restore = tw.launch(put, Ty::F32, &[64], &[(kv, Eff::OutPart), (from, Eff::In)], Out::Into(&e),
                                 DstEff::Unwritten, "restore");
         let order = [back, row, from, restore];
         let mut q = Planned::default();
@@ -1824,7 +1830,7 @@ mod tests {
     /// A Backend with no device and so no stream, whose plan_nodes and run_into are tested where they refuse before
     /// reaching one; its copies are the seam's, in host memory
     fn no_device() -> Backend {
-        Backend { name: String::new(), id: BackendId::HAND, stream: null_mut(), held: RefCell::default(),
+        Backend { name: String::new(), id: BackendId::HAND, stream: null_mut(), queue: None, held: RefCell::default(),
                   opts: ExecOpts::default(), shift: Cell::new(0), effects: None, audit: None }
     }
 
@@ -1842,7 +1848,7 @@ mod tests {
     #[test]
     fn a_reader_moves_with_its_producer() {
         let r = Rec::new();
-        let w = persistent(&r, weight()).and_then(|w| r.name(w, "w")).expect("w");
+        let w = persistent(&r, &weight()).and_then(|w| r.name(w, "w")).expect("w");
         let x = r.input(Ty::F32, &[4]).and_then(|x| r.name(x, "x")).expect("x");
         let t = r.node(Lk::Copy, Ty::F32, &[4], &[(x, Eff::In)], Out::New, DstEff::Full, "t").expect("t");
         r.out(t);
@@ -1877,7 +1883,7 @@ mod tests {
         // a producer in host memory and its reader, joining an arena together or not at all
         let (be, (mut b, planes)) = (no_device(), planned_producer());
         let (lane, arena) = (weight(), Arena { buf: cpu(b.bytes()), slack: 0 });
-        let (r, nodes) = consumer(&b, planes, lane, |i| i).expect("the consumer");
+        let (r, nodes) = consumer(&b, planes, &lane, |i| i).expect("the consumer");
         let mut c = be.plan_nodes(r, &nodes, &b).expect("a reader");
         assert_eq!(b.readers(), 1, "counted on its producer");
         let short = ") ('') moves with 0 of the 1 ordered plans that read it";
@@ -1926,43 +1932,43 @@ mod tests {
         let measured = e.starts_with("layout: measure '': effects: plan PlanId(");
         assert!(measured && e.ends_with("before any launch wrote it"), "{e}");
         be.audit = Some(RefCell::new(Audit::new(false, 64, HELD)));
-        assert!(be.measure(&held_dag(w).0).is_ok(), "held_dag's plan");
+        assert!(be.measure(&held_dag(&w).0).is_ok(), "held_dag's plan");
         let inside = be.held.borrow_mut().resolve(0x1000, None).expect_err("w at the plan's first byte");
         let own = "a persistent tensor's 256 B at 0x1000, inside the plan's own bytes 0x1000..";
         assert!(inside.contains(own), "{inside}");
         assert_eq!(be.held.borrow_mut().resolve(0x1100, None), Ok(()), "w just before the plan's bytes");
         let (b, planes) = planned_producer();
-        let (r, nodes) = consumer(&b, planes, w, |i| i).expect("a rollback's shape");
+        let (r, nodes) = consumer(&b, planes, &w, |i| i).expect("a rollback's shape");
         be.plan_nodes(r, &nodes, &b).expect("a rollback's shape, held");
-        let (r, nodes) = consumer(&b, planes, w, |i| i).expect("a rollback's shape");
-        let lane = persistent(&r, w).and_then(|l| r.view_1d(l, 16, 0)).expect("the lane's first row");
+        let (r, nodes) = consumer(&b, planes, &w, |i| i).expect("a rollback's shape");
+        let lane = persistent(&r, &w).and_then(|l| r.view_1d(l, 16, 0)).expect("the lane's first row");
         let src = [(nodes[0], Eff::In), (lane, Eff::Out)];
         r.node(Lk::Copy, Ty::F32, &[16], &src, Out::Alias(1), DstEff::Full, "lost").expect("a copy left out");
         let e = be.plan_nodes(r, &nodes, &b).err().expect("the copy left out");
         assert!(e.starts_with("layout: plan_nodes '': effects: plan PlanId(") && e.contains("launch 'lost'"), "{e}");
         let tabled = regions();
-        let s = be.reserve(&held_dag(w).0).expect("a scratch reserved under the switch");
+        let s = be.reserve(&held_dag(&w).0).expect("a scratch reserved under the switch");
         let second = be.reserve(&copies(64, 1).0).expect("a second region, tabled after it");
         let (at, size) = (s.buf.base(), s.buf.size());
-        w.at = addr(at + size - 1);
+        w = w.with(|e| e.at = addr(at + size - 1));
         let last = format!("layout: measure '': regions: a persistent tensor's 256 B at {:#x} (''), inside a live plan \
                             region {at:#x}..{:#x}", at + size - 1, at + size);
-        assert_eq!(be.measure(&held_dag(w).0).err(), Some(last), "w over the scratch's last byte alone");
-        w.at = addr(at + 256);
+        assert_eq!(be.measure(&held_dag(&w).0).err(), Some(last), "w over the scratch's last byte alone");
+        w = w.with(|e| e.at = addr(at + 256));
         let inside = format!("regions: a persistent tensor's 256 B at {:#x} (''), inside a live plan region {at:#x}..\
                               {:#x}", at + 256, at + size);
-        let (r, [x, y, _]) = held_dag(w);
+        let (r, [x, y, _]) = held_dag(&w);
         let chunk = be.compute_in_into(&s, &r, &[(x, &[0; 512]), (y, &[0; 256])], &mut [&mut [0.0f32; 64]]);
         assert_eq!(chunk, Err(format!("layout: compute_in_into '': {inside}")), "a chunk over the scratch's bytes");
-        let (r, nodes) = consumer(&b, planes, w, |i| i).expect("a rollback's shape");
+        let (r, nodes) = consumer(&b, planes, &w, |i| i).expect("a rollback's shape");
         let e = be.plan_nodes(r, &nodes, &b).err();
         assert_eq!(e, Some(format!("layout: plan_nodes '': {inside}")), "a rollback's over the scratch's bytes");
         let checks = be.effects.take();
-        let mut early = be.plan_with(held_dag(w).0).expect("a plan made with the switch off");
+        let mut early = be.plan_with(held_dag(&w).0).expect("a plan made with the switch off");
         assert_eq!(regions()[0], tabled[0] + 2, "its region in no table");
         be.effects = checks;
-        w.at = addr(0x1000);
-        let mut late = be.plan_with(held_dag(w).0).expect("a plan made under the switch");
+        w = w.with(|e| e.at = addr(0x1000));
+        let mut late = be.plan_with(held_dag(&w).0).expect("a plan made under the switch");
         let e = be.place_in(&s, &mut [&mut late, &mut early]).err();
         assert_eq!(e, Some(format!("place '': {inside}")), "the second plan's move into the scratch");
         assert!([&late, &early].iter().all(|p| !Rc::ptr_eq(region_of(p), &s.buf)), "both left where they were");
@@ -1973,8 +1979,8 @@ mod tests {
         assert_eq!(in_table(), n - 1, "the scratch's region in it while a plan lives there");
         drop(late);
         assert_eq!(in_table(), n - 2, "out of it with the plan");
-        w.at = addr(at + 256);
-        assert!(be.measure(&held_dag(w).0).is_ok(), "the chunk's plan once the scratch is gone");
+        w = w.with(|e| e.at = addr(at + 256));
+        assert!(be.measure(&held_dag(&w).0).is_ok(), "the chunk's plan once the scratch is gone");
         let moved: Vec<u64> = counts().iter().zip(before).map(|(n, b)| n - b).collect();
         assert_eq!(moved, [1, 0, 0, 0, 2, 2, 1], "a check counted by its finalizer, an Err's not");
         let [made, live, held] = regions();
@@ -1983,12 +1989,13 @@ mod tests {
         let owner = be.packed([d], "an owner", true).expect("an owner, made under the switch");
         let ([entry], counted) = (owner.exts([d]), owners()[2]);
         assert_eq!(in_table(), 1, "the second region live");
-        let read = (be.measure(&held_dag(entry).0).map(drop), owners()[2]);
+        let read = (be.measure(&held_dag(&entry).0).map(drop), owners()[2]);
         assert_eq!(read, (Ok(()), counted + 1), "its entry inside it, counted, a region live");
         let at = entry.at.0.get() as usize + 256;
         let past = format!("layout: measure '': owners: an arena entry's 256 B at {at:#x} ('') lies whole inside 0 \
                             live persistent owners, not one");
-        assert_eq!(be.measure(&held_dag(Ext { at: addr(at), ..entry }).0).err(), Some(past), "an entry past its end");
+        let beyond = entry.clone().with(|e| e.at = addr(at));
+        assert_eq!(be.measure(&held_dag(&beyond).0).err(), Some(past), "an entry past its end");
         drop(owner);
         assert!(second.release().is_ok());
         assert_eq!(in_table(), 0, "no plan region live from here, the second's freed too");
@@ -2015,7 +2022,7 @@ mod tests {
 
     /// One of the audit's launches: what it records, its sources (`audit_plan`'s numbers) with their effects, its
     /// output's place and DstEff, and what runs in its place
-    type Audited<'a> = (Lk, &'a [(usize, Eff)], Out, DstEff, Own);
+    type Audited<'a> = (Lk, &'a [(usize, Eff)], Out<'a>, DstEff, Own);
 
     /// `p`, `r`'s plan, run by `be`'s audit as 'a', each launch `own`'s in the device's place
     fn audited(be: &Backend, r: &Rec, p: &Planned, own: &[Own]) -> Result<(), String> {
@@ -2032,10 +2039,11 @@ mod tests {
     /// `launches` recorded over sources 0 to 5 -- the input x (100 f32, fed), the persistent w (64 f32) and v (8 x 8
     /// f32), and the views xv (x's first 4), xr (x as 10 x 10) and wh (w's first half) -- and each launch's output, 6
     /// on, named l0, l1, .., the last sunk; finished, resolved at `own`, the plan's bytes
-    fn audit_plan(wv: [Ext; 2], own: usize, launches: &[Audited]) -> (Rec, Planned) {
+    fn audit_plan(wv: &[Ext; 2], own: usize, launches: &[Audited]) -> (Rec, Planned) {
         let r = Rec::new();
         let x = r.input(Ty::F32, &[100]).and_then(|x| r.name(x, "x")).expect("x");
-        let [w, v] = [(wv[0], "w"), (wv[1], "v")].map(|(t, n)| persistent(&r, t).and_then(|t| r.name(t, n)).expect(n));
+        let named = |t: &Ext, n: &str| persistent(&r, t).and_then(|t| r.name(t, n)).expect(n);
+        let (w, v) = (named(&wv[0], "w"), named(&wv[1], "v"));
         let views = [r.view_1d(x, 4, 0), r.reshape(x, &[10, 10]), r.view_1d(w, 32, 0)].map(|t| t.expect("a view"));
         let mut ts = [[x, w, v], views].concat();
         for (k, &(lk, src, out, dst, _)) in launches.iter().enumerate() {
@@ -2089,7 +2097,7 @@ mod tests {
         };
         // the run's Err, or "", the text its Err would begin with (the plan and its label), and the plan
         let run = |plant: bool, launches: &[Audited]| {
-            let (r, p) = audit_plan(wv, base, launches);
+            let (r, p) = audit_plan(&wv, base, launches);
             let own: Vec<Own> = launches.iter().map(|l| l.4).collect();
             let e = audited(&audit(plant, HELD), &r, &p, &own).err().unwrap_or_default();
             (e, format!("audit: plan {:?} 'a': ", p.id), p)
@@ -2102,7 +2110,7 @@ mod tests {
             let want = format!("{plan}launch 0 'l0' changed 'x' (node 0) {} (source 0, {f:?})", bytes(&p, 0, 0));
             assert_eq!(e, if held { want } else { String::new() }, "a source {f:?}");
         }
-        for out in [Out::New, Out::Into(wv[1])] {
+        for out in [Out::New, Out::Into(&wv[1])] {
             let (e, plan, p) = run(false, &[(Lk::Copy, &[(0, Eff::Out)], out, DstEff::Unwritten, flip)]);
             let out_bytes = bytes(&p, 0, MAX_SRC);
             assert_eq!(e, format!("{plan}launch 0 'l0' changed 'l0' (node 6) {out_bytes} (its output, Unwritten)"));
@@ -2158,7 +2166,7 @@ mod tests {
         // an ordered plan, a rollback's shape (its producer's planes copied into v as into a lane): counted as one,
         // the import it reads In, no persistent tensor's, held across its launch
         let (b, planes) = planned_producer();
-        let (r, nodes) = consumer(&b, planes, wv[1], |i| i).expect("a rollback's shape");
+        let (r, nodes) = consumer(&b, planes, &wv[1], |i| i).expect("a rollback's shape");
         let mut p = Planned::default();
         r.finish_ordered(&nodes, b.id, &mut p).expect("its ordered plan");
         p.resolve(0, Some(region_of(&b).base())).expect("at its producer");
@@ -2170,7 +2178,7 @@ mod tests {
         // lists of one entry: two persistent sources written, or two weights, the run's Err, no list grown
         for f in [Eff::Out, Eff::In] {
             let src = [(0, Eff::Out), (1, f), (2, f)];
-            let (r, p) = audit_plan(wv, base, &[(Lk::Copy, &src, Out::New, DstEff::Full, quiet)]);
+            let (r, p) = audit_plan(&wv, base, &[(Lk::Copy, &src, Out::New, DstEff::Full, quiet)]);
             let be = audit(false, 1);
             let full = format!("audit: plan {:?} 'a': more than 1 persistent sources, the entries the audit's lists \
                                 were made with", p.id);
@@ -2179,14 +2187,16 @@ mod tests {
             assert_eq!((a.written.capacity(), a.weights.capacity()), (1, 1), "a list grew");
         }
         // run_tape's audit issues the tape's own launches, which no host has the kernels for
-        let (r, p) = audit_plan(wv, base, &[new(&[(0, Eff::In)], DstEff::Full, quiet)]);
+        let (r, p) = audit_plan(&wv, base, &[new(&[(0, Eff::In)], DstEff::Full, quiet)]);
         let e = unsafe { audit(false, HELD).run_tape(&r, &p, "a") }.expect_err("no kernels on a host");
         assert!(e.starts_with("the kernels are not loaded: "), "{e}");
         // a clean run, on an engine thread for lib.rs's tallies: x In and its output Unwritten hashed across the
-        // launch, w once across the run
+        // launch, w once across the run. An Ext stays on its thread, so the thread makes its own of what they are
+        let seen = wv.each_ref().map(|e| **e);
         Builder::new().spawn(move || {
+            let wv = seen.map(|e| Ext::fixture(e.key, e.d, e.at, e.name));
             let clean = [new(&[(0, Eff::In), (1, Eff::In)], DstEff::Unwritten, quiet)];
-            let ((r, p), be) = (audit_plan(wv, base, &clean), audit(false, HELD));
+            let ((r, p), be) = (audit_plan(&wv, base, &clean), audit(false, HELD));
             engine_thread();
             let (before, from) = (audits(), (tally(), mid_tally()));
             audited(&be, &r, &p, &[quiet]).expect("a clean run");
@@ -2254,10 +2264,132 @@ mod tests {
         assert!(makers.is_empty(), "the crate's code making a Backend: {makers:?}");
     }
 
+    /// Who holds a persistent owner's memory beside its Packed, by `release`, which counts them and gives the Packed
+    /// back: an Ext, a recording that took one until it is cleared, and a plan until it is dropped; not the Backend's
+    /// own plan of a graph computed once, after a measure
+    #[test]
+    fn a_recording_and_its_plan_hold_their_weights() {
+        let be = Backend::new(false, ExecOpts::default()).expect("a CPU backend");
+        let d = Desc::new(Ty::F32, &[64]);
+        let p = be.packed([d], "w", true).expect("an owner");
+        let held = |p: Packed, by: usize, who: &str| match p.release() {
+            Err(Unreleased::Held { owner, why }) => {
+                assert_eq!(why, format!("release 'w': its 0 KiB are held by others too, {by} of them"), "{who}");
+                owner
+            }
+            other => panic!("{who}: {other:?}"),
+        };
+        let e = p.ext(0, d);
+        let p = held(p, 1, "an Ext");
+        let (r, _) = held_dag(&e);
+        let p = held(p, 2, "an Ext and a recording");
+        drop(e);
+        be.measure(&r).expect("a measure");
+        let p = held(p, 1, "a recording that was measured");
+        r.clear();
+        // a restore's sink, which the recording takes with the launch
+        let (r, sink) = (Rec::new(), p.ext(0, d));
+        let x = r.input(Ty::F32, &[64]).expect("x");
+        let put = Lk::KdaPut { entries: 1, state_len: 64, restore: true };
+        r.node(put, Ty::F32, &[1], &[(x, Eff::In)], Out::Into(&sink), DstEff::Unwritten, "put").expect("a restore");
+        drop(sink);
+        let p = held(p, 1, "a recording's sink");
+        drop(r);
+        let e = p.ext(0, d);
+        let (again, _) = held_dag(&e);
+        let e = e.named("w");
+        let plan = be.plan_with(again).expect("a plan");
+        let p = held(p, 2, "a plan, and the Ext under another name");
+        drop(e);
+        let p = held(p, 1, "a plan");
+        drop(plan);
+        p.release().expect("no one else, the cleared recording and the measured plan among them");
+    }
+
+    /// No plan that could run reaches past a tensor it does not own: a launch's source in a persistent one and in an
+    /// import, its output in place on one, and an output at a sink's address, each a byte past the end, by the stride
+    /// or by the offset, are refused by every finalizer, by its name; up to the end, and an empty one past it, are
+    /// planned
+    #[test]
+    fn no_plan_reaches_past_a_root_it_does_not_own() {
+        let be = Backend::new(false, ExecOpts::default()).expect("a CPU backend");
+        let d = Desc::new(Ty::F32, &[64]);
+        let owner = be.packed([d, d], "w", true).expect("an owner");
+        let [w, sink] = owner.exts([d, d]);
+        let (w, sink) = (w.named("w"), sink.named("sink"));
+        // `rows` values of w, `step` bytes from one to the next, from `offs`: copied to a fresh output, or written
+        let of = |t: &dyn Fn(&Rec) -> Tn, (rows, step, offs): (i64, usize, usize), written: bool| {
+            let r = Rec::new();
+            let x = r.view_4d(t(&r), [1, rows, 1, 1], [step, 4, 4], offs).expect("a view");
+            let (src, out) = if written { ([(x, Eff::Out)], Out::Alias(0)) } else { ([(x, Eff::In)], Out::New) };
+            let y = r.node(Lk::Copy, Ty::F32, &[1, rows], &src, out, DstEff::Full, "y").expect("y");
+            (r, x, y)
+        };
+        let weight = |r: &Rec| r.external(&w);
+        let refused = |n: usize, (bytes, offs, name): (&str, usize, &str)| {
+            let fin = FIN[n];
+            format!("layout: {fin} '': roots: launch 'y' at step 1 touches {bytes} at {offs} of '{name}', its 256 B")
+        };
+        let wide = [((2, 256, 0), "260 B"), ((32, 8, 8), "252 B"), ((64, 1 << 30, 0), "67645734916 B"),
+                    ((5, 1 << 62, 0), "an extent ggml_nbytes wraps")];
+        for written in [false, true] {
+            for good in [(64, 4, 0), (1, 1 << 40, 252), (32, 8, 4)] {
+                let (r, _, y) = of(&weight, good, written);
+                if written { r.sink(y) } else { r.out(y) }
+                assert!(be.measure(&r).is_ok(), "{good:?} within w");
+            }
+            for (view, bytes) in wide {
+                let made = || {
+                    let (r, _, y) = of(&weight, view, written);
+                    if written { r.sink(y) } else { r.out(y) }
+                    r
+                };
+                let past = |n: usize| Err(refused(n, (bytes, view.2, "w")));
+                assert_eq!(be.plan_with(made()).map(drop), past(0));
+                assert_eq!(be.plan_within(made(), None).map(drop), past(1));
+                assert_eq!(be.compute_full_with(&made(), &[]).map(drop), past(2));
+                assert_eq!(be.reserve(&made()).map(drop), past(4));
+                assert_eq!(be.measure(&made()).map(drop), past(5));
+                let s = be.reserve(&of(&weight, (64, 4, 0), false).0).expect("a scratch");
+                assert_eq!(be.compute_in(&s, &made(), &[]).map(drop), past(3));
+            }
+        }
+        // a reader's import, and its output at a sink's address
+        let r = Rec::new();
+        let x = r.input(Ty::F32, &[64]).expect("x");
+        let planes = r.node(Lk::Copy, Ty::F32, &[64], &[(x, Eff::In)], Out::New, DstEff::Full, "planes");
+        let planes = planes.expect("planes");
+        r.out(planes);
+        let producer = be.plan_with(r).expect("a producer");
+        let import = |r: &Rec| r.import(&producer.export(planes).expect("an export"));
+        let reader = |view, into: &[i64]| {
+            let (r, x, _) = of(&import, view, false);
+            let src = [(x, Eff::In)];
+            let put = Lk::KdaPut { entries: 1, state_len: 64, restore: true };
+            let y = r.node(put, Ty::F32, into, &src, Out::Into(&sink), DstEff::Unwritten, "y").expect("y");
+            be.plan_nodes(r, &[x, y], &producer).map(drop)
+        };
+        assert_eq!(reader((64, 4, 0), &[64]), Ok(()), "to the end of both");
+        for (view, bytes) in wide { assert_eq!(reader(view, &[1]), Err(refused(6, (bytes, view.2, "planes")))); }
+        assert_eq!(reader((64, 4, 0), &[65]), Err(refused(6, ("260 B", 0, "y"))), "past the sink");
+        // an empty source at w's end, and past it: no byte of it is read
+        let r = Rec::new();
+        let (w, x) = (r.external(&w), r.input(Ty::F32, &[64]).expect("x"));
+        let none = r.view_1d(w, 0, 300).expect("an empty view");
+        let src = [(x, Eff::In), (none, Eff::In)];
+        r.out(r.node(Lk::RmsNorm { eps: 1e-6 }, Ty::F32, &[64], &src, Out::New, DstEff::Full, "y").expect("y"));
+        assert!(be.measure(&r).is_ok(), "an empty source");
+        // and an empty launch, which runs none, over a view far past it
+        let r = Rec::new();
+        let far = r.view_4d(r.external(&owner.ext(0, d)), [1, 64, 1, 1], [1 << 30, 4, 4], 0).expect("a view");
+        r.out(r.node(Lk::Copy, Ty::F32, &[0], &[(far, Eff::In)], Out::New, DstEff::Full, "none").expect("none"));
+        assert_eq!(be.measure(&r).map(drop), Ok(()), "an empty launch");
+    }
+
     /// A plan with one of each kind of node, made by the Rec's public makers -- inputs x and y, a scratch leaf, the
     /// persistent `w`, x's second row, a copy of the row in place on the leaf, a norm of the copy, y and w, the output
     /// a copy of the norm and a store of it pinned and sunk. The Rec, x, y and the output.
-    fn held_dag(w: Ext) -> (Rec, [Tn; 3]) {
+    fn held_dag(w: &Ext) -> (Rec, [Tn; 3]) {
         let r = Rec::new();
         let input = |ne: &[i64], name: &str| r.input(Ty::F32, ne).and_then(|t| r.name(t, name)).expect(name);
         let (x, y) = (input(&[64, 2], "x"), input(&[64], "y"));
@@ -2285,14 +2417,14 @@ mod tests {
     fn ext(ty: Ty, ne: &[i64], at: usize) -> Ext {
         static NEXT: AtomicUsize = AtomicUsize::new(1);
         let key = ExtKey(NEXT.fetch_add(1, Ordering::Relaxed));
-        Ext { key, d: Desc::new(ty, ne), at: addr(at), name: Name::default() }
+        Ext::fixture(key, Desc::new(ty, ne), addr(at), Name::default())
     }
 
     /// The made-up address `at`
     fn addr(at: usize) -> DevPtr { DevPtr(NonZeroU64::new(at as u64).expect("an address")) }
 
     /// `e`'s node in `r`
-    fn persistent(r: &Rec, e: Ext) -> Result<Tn, String> { Ok(r.external(&e)) }
+    fn persistent(r: &Rec, e: &Ext) -> Result<Tn, String> { Ok(r.external(e)) }
 
     /// plan_within's refusal and a plan's records, in a child of this test binary that writes a corpus of its own (a
     /// corpus is the process's): plan_within on a Backend with no device refuses a plan a byte short of its need before
@@ -2331,7 +2463,7 @@ mod tests {
         corpus::open(corpus_dir("ours", parent_id()), false).expect("the child's corpus");
         registry::set_on(true);
         let (be, mut p) = (no_device(), Planned::default());
-        let (dag, _) = held_dag(weight());
+        let (dag, _) = held_dag(&weight());
         let r = Rec::new();
         let x = r.input(Ty::F32, &[60]).expect("x");
         r.out(r.node(Lk::Copy, Ty::F32, &[60], &[(x, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
@@ -2381,7 +2513,7 @@ mod tests {
                     r.clear();
                     made.clear();
                 }
-                persistent_chain(&r, kv, &ws, ENGINE, &mut made);
+                persistent_chain(&r, &kv, &ws, ENGINE, &mut made);
                 let from = (tally(), mid_tally());
                 let fit = be.ours(&r, Some(have), Fin::ComputeIn, "chunk", &mut q);
                 q.resolve(scratch.base(), None).expect("resolved");
@@ -2676,7 +2808,8 @@ mod tests {
                         "if !prefer_gpu && !cfg!(any(test, feature = \"test-support\")) { \
                          return Err(\"backend init failed\".into()); }",
                         "hip::open(None)?;", "kernels::load()?;", "hip::device()?;",
-                        "(hip.stream_create_with_flags)(&mut stream, hip::STREAM_NON_BLOCKING)"];
+                        "queue = Some(Rc::new(OwnedStream::new(hip::get()?)?));",
+                        "let stream = queue.as_ref().map_or(null_mut(), |q| q.as_ptr());"];
         // the toggle shift mode's alone, a reader's never; the vacated bytes' fill on the executor's stream
         let toggle = ["if self.opts.shift != Shift::Off {", "self.shift.set(self.shift.get() ^ SHIFT);",
                       "SHIFTS[0].fetch_add(", "}\n        self.shift.get()"];
@@ -2923,7 +3056,7 @@ mod tests {
     /// the producer's first output's, as a rollback imports its conv_in beside them;
     /// a row of the planes, 64 bytes in; and the row copied in place into a row of a persistent
     /// lane, as a rollback writes one -- the Rec and plan_nodes' nodes, the row and the copy
-    fn consumer(producer: &Plan, planes: Tn, lane: Ext, import: impl FnOnce(Import) -> Import)
+    fn consumer(producer: &Plan, planes: Tn, lane: &Ext, import: impl FnOnce(Import) -> Import)
                 -> Result<(Rec, [Tn; 2]), String> {
         let (r, planes) = (Rec::new(), import(producer.export(planes)?));
         r.import(&producer.export(producer.ctx.outs()[0])?);
@@ -3056,7 +3189,7 @@ mod tests {
     fn copies_are_at_their_slots() {
         unsafe {
             let be = no_device();
-            let (r, [x, y, out]) = held_dag(weight());
+            let (r, [x, y, out]) = held_dag(&weight());
             let mut p = Planned::default();
             let (fit, a) = in_cpu(&r, &mut p);
             let mut plan = plan_at(r, Home::Own(a));
@@ -3121,7 +3254,7 @@ mod tests {
             let (lane, (producer, planes)) = (weight(), planned_producer());
             let at: Vec<f32> = (0..64).map(|i| i as f32).collect();
             lay(producer.ctx.place(&producer.planned.borrow(), planes).expect("the planes' place").0, &at);
-            let (r, nodes) = consumer(&producer, planes, lane, |i| i).expect("the consumer");
+            let (r, nodes) = consumer(&producer, planes, &lane, |i| i).expect("the consumer");
             let import = match r.mem(nodes[0]) { Mem::View { root, .. } => root, m => panic!("the row in {m:?}") };
             let mut p = Planned::default();
             r.finish_ordered(&nodes, producer.id, &mut p).expect("its ordered plan");
@@ -3155,7 +3288,7 @@ mod tests {
         }
         unsafe {
             let be = no_device();
-            let (r, [x, y, _]) = held_dag(weight());
+            let (r, [x, y, _]) = held_dag(&weight());
             let (mut p, mut q, (routed, [_, ids])) = (Planned::default(), Planned::default(), routed());
             let bufs = [in_cpu(&r, &mut p).1, in_cpu(&routed, &mut q).1];
             let (xs, mut o) = ([1.0f32; 128], [0.0f32; 64]);
@@ -3242,7 +3375,7 @@ mod tests {
     #[test]
     fn a_view_lies_in_its_root() {
         let (lane, (producer, planes)) = (weight(), planned_producer());
-        let (r, [row, _]) = consumer(&producer, planes, lane, |i| i).expect("the consumer");
+        let (r, [row, _]) = consumer(&producer, planes, &lane, |i| i).expect("the consumer");
         let conv_in = r.leaf(Ty::F32, &[4, 5, 2]).expect("conv_in");
         let keep = r.view_3d(conv_in, [3, 5, 1], 16, 80, 84).expect("the window");
         let import = match r.mem(row) { Mem::View { root, .. } => root, m => panic!("the row in {m:?}") };
@@ -3618,7 +3751,7 @@ mod tests {
             let made = || { let (r, x) = whole(64); (be.plan_with(r).expect("a plan"), x) };
             let s = be.reserve(&whole(1024).0).expect("a scratch");
             let (d, at) = (Desc::new(Ty::F32, &[16]), addr(s.buf.base()));
-            let met = Ext { key: ExtKey(7), d, at, name: Name::new("e") };
+            let met = Ext::fixture(ExtKey(7), d, at, Name::new("e"));
             let (r, z) = whole(64);
             let src = [(r.external(&met), Eff::In)];
             r.out(r.node(Lk::Copy, Ty::F32, &[16], &src, Out::New, DstEff::Full, "y").expect("y"));
@@ -3737,7 +3870,7 @@ mod tests {
         be.join(&arena, &mut [&mut p]).expect("moved");
         let base = arena.buf.base();
         assert_eq!((p.base(), arena.buf.ran()), (Some(base), None), "the producer's base, where it moved");
-        let (r, nodes) = consumer(&p, planes, lane, |i| i).expect("the consumer");
+        let (r, nodes) = consumer(&p, planes, &lane, |i| i).expect("the consumer");
         let reader = be.plan_nodes(r, &nodes, &p).expect("a reader made after the move");
         let row = base + p.export(planes).expect("the planes").offs + 64;
         let tape = reader.planned.borrow();
@@ -3842,7 +3975,7 @@ mod tests {
         // a row of the planes copied in place into a row of the lane, as a rollback copies one
         let reader = |r: Rec, i: Import| {
             let row = r.view_1d(r.import(&i), 16, 64).expect("a row of the planes");
-            let lane = persistent(&r, lane).and_then(|l| r.view_1d(l, 16, 128)).expect("a row of the lane");
+            let lane = persistent(&r, &lane).and_then(|l| r.view_1d(l, 16, 128)).expect("a row of the lane");
             let src = [(row, Eff::In), (lane, Eff::Out)];
             let keep = r.node(Lk::Copy, Ty::F32, &[16], &src, Out::Alias(1), DstEff::Full, "keep").expect("keep");
             (r, [row, keep])
@@ -3908,7 +4041,7 @@ mod tests {
         let nowhere = "plan_nodes: its producer is placed nowhere";
         assert_eq!(be.plan_nodes(r, &nodes, &h).err().as_deref(), Some(nowhere), "a producer with no Planned");
         let r = Rec::new();
-        let l = persistent(&r, lane).expect("the lane");
+        let l = persistent(&r, &lane).expect("the lane");
         let ordered = "plan_nodes: its producer owns no bytes: it reads another plan's";
         assert_eq!(be.plan_nodes(r, &[l], &first).err().as_deref(), Some(ordered), "an ordered plan, no bytes its own");
         // a plan with no output, its root sunk: nothing to move
@@ -4041,7 +4174,7 @@ mod tests {
         let reader = |r: Rec, p: &Plan, planes| {
             let i = p.export(planes).expect("the planes' Import");
             let row = r.view_1d(r.import(&i), 16, 64).expect("a row of the planes");
-            let lane = persistent(&r, lane).and_then(|l| r.view_1d(l, 16, 128)).expect("a row of the lane");
+            let lane = persistent(&r, &lane).and_then(|l| r.view_1d(l, 16, 128)).expect("a row of the lane");
             let src = [(row, Eff::In), (lane, Eff::Out)];
             let keep = r.node(Lk::Copy, Ty::F32, &[16], &src, Out::Alias(1), DstEff::Full, "keep").expect("keep");
             (be.plan_nodes(r, &[row, keep], p).expect("a reader"), i)
@@ -4157,7 +4290,7 @@ mod tests {
         let r = Rec::new();
         let i = b.export(planes).expect("the planes' Import");
         let row = r.view_1d(r.import(&i), 16, 64).expect("a row of the planes");
-        let lane = persistent(&r, lane).and_then(|l| r.view_1d(l, 16, 128)).expect("a row of the lane");
+        let lane = persistent(&r, &lane).and_then(|l| r.view_1d(l, 16, 128)).expect("a row of the lane");
         let src = [(row, Eff::In), (lane, Eff::Out)];
         let keep = r.node(Lk::Copy, Ty::F32, &[16], &src, Out::Alias(1), DstEff::Full, "keep").expect("keep");
         let c = be.plan_nodes(r, &[row, keep], &b).expect("a reader");

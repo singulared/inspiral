@@ -464,7 +464,7 @@ pub(crate) mod tests {
         }).collect();
         let code_of = |name: &str| sources.iter().find(|(f, _)| f == name).map_or("", |(_, code)| code.as_str());
         let rec = code_of("rec.rs");
-        for private in ["    pub(super) fn node(&self, ", "pub(super) enum Out {",
+        for private in ["    pub(super) fn node(&self, ", "pub(super) enum Out<'a> {",
                         "    pub(super) fn import(from: PlanId, root: Id) -> ExtKey {"] {
             assert_eq!(rec.matches(private).count(), 1, "the crate's alone: {private}");
         }
@@ -507,6 +507,46 @@ pub(crate) mod tests {
                            ("rec.rs", "use super::ops::copy;"), ("rec.rs", "pub struct Import {"),
                            ("rec.rs", "let n = self.launch(lk, ty, ne, src, out, dst, name)?;")],
                    "who names the builders' modules, records a launch and makes an Import");
+    }
+
+    /// No code outside the crate makes a persistent tensor's handle but from its owner, or by `unsafe`. Held as text,
+    /// as `launches_come_from_unsafe_builders` is: an Ext's two fields are rec.rs's, and an ExtKey's number is the
+    /// crate's; `Ext::held` is called in mem.rs alone, by `Packed::ext`, which bounds the entry, and by the unsafe
+    /// `Ext::foreign`; a Packed is made there alone, from the allocation funnel, from host memory in the tests, or by
+    /// the unsafe `fake`; and no copy takes a stream from its caller.
+    #[test]
+    fn handles_come_from_their_owners() {
+        let code = |name: &str| {
+            let text = SOURCES.iter().find(|&&(f, _)| f == name).map_or("", |&(_, t)| t);
+            non_test(text).unwrap_or_else(|e| panic!("{name}: {e}"))
+        };
+        let (mem, rec) = (code("mem.rs"), code("rec.rs"));
+        let made = "    pub(super) fn held(seen: Seen, keep: Keep) -> Ext { Ext { seen, keep } }\n";
+        for (text, private) in [(&rec, "pub struct Ext {\n    seen: Seen,\n    keep: Keep,\n}\n"), (&rec, made),
+                                (&rec, "pub struct ExtKey(pub(super) usize);\n"),
+                                (&mem, "pub struct Packed(Rc<Owner>);\n"),
+                                (&mem, "pub(super) struct OwnedStream(*mut c_void);\n"),
+                                (&mem, "    pub unsafe fn foreign(be: &Backend, "),
+                                (&mem, "    pub unsafe fn fake(at: "),
+                                (&mem, "    pub(super) fn new(entries: "), (&mem, "    fn made(entries: ")] {
+            assert_eq!(text.matches(private).count(), 1, "{private}");
+        }
+        let calls = |probe: &str| crate_sources().iter().flat_map(|(f, text)| {
+            let code = non_test(text).unwrap_or_else(|e| panic!("{f}: {e}"));
+            code.lines().filter(|l| l.contains(probe)).map(|l| format!("{f}: {}", l.trim())).collect::<Vec<_>>()
+        }).collect::<Vec<_>>();
+        assert_eq!(calls("Ext::held("), ["mem.rs: Ext::held(seen, Keep::Owner(Rc::clone(&self.0)))",
+                                         "mem.rs: Ext::held(Seen { key, d, at, name: Name::new(name) }, \
+                                          Keep::Caller(be.queue()))"], "who makes an Ext");
+        assert_eq!(calls("Packed(Rc::new("), ["mem.rs: Packed(Rc::new(Owner { entry, bytes: Bytes::At(at), name: \
+                                               Name::new(\"fake\"), stream: None }))",
+                                              "mem.rs: Ok(Packed(Rc::new(Owner { entry, bytes, name: Name::new(what), \
+                                               stream })))"], "who makes a Packed");
+        assert_eq!(calls("Packed::new("), ["backend.rs: Some(stream) => Packed::new(entries, what, tabled, stream),"]);
+        for copy in ["h2d", "d2h", "fill", "d2d"] {
+            let head = mem.lines().find(|l| l.starts_with(&format!("pub fn {copy}("))).expect("a copy");
+            assert!(head.contains("&Ext") && !head.contains("Stream"), "{head}");
+        }
     }
 
     /// The word env_ban looks for, spelled so that this file, which it reads whole, does not hold it

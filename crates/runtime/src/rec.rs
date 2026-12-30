@@ -50,12 +50,14 @@ use std::fmt::{self, Debug, Display, Formatter};
 use std::io::Write;
 use std::iter::once;
 use std::num::NonZeroU64;
+use std::ops::Deref;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::exec::{Tape, Tensor, NONE};
 use super::layout::{self, Bufs, Layout, Life};
 use super::lk::{DstEff, Eff, Lk};
+use super::mem::Keep;
 use super::ops::copy;
 use super::tensor::{Ty, T, MAX_SRC};
 
@@ -182,6 +184,19 @@ impl Desc {
         let pad = if block > 1 && rem != 0 { size.wrapping_mul((MATRIX_ROW_PADDING - rem) as usize) / block }
                   else { 0 };
         self.nbytes().wrapping_add(pad)
+    }
+
+    /// The bytes a persistent entry of this Desc takes, `alloc_size`'s. An Err for one that stands for no memory: a dim
+    /// below 0, elements past an i64, an extent past 2^64, its padding included, and a quantized type's nb0 that is not
+    /// its block's size, which ggml asserts where it sizes a tensor and the kernels take as given.
+    pub(super) fn entry_size(&self) -> Result<usize, String> {
+        let (size, block) = self.ty.block();
+        let shaped = self.ne.iter().all(|&n| n >= 0) && count(&self.ne).is_some() && (block == 1 || self.nb[0] == size);
+        let all = self.checked_nbytes().map(|n| (n, self.alloc_size())).filter(|&(n, all)| shaped && all >= n);
+        all.map(|(_, all)| all).ok_or_else(|| {
+            format!("{:?} of ne {:?} at strides {:?}: a dim below 0, a size that wraps, or blocks not side by side",
+                    self.ty, self.ne, self.nb)
+        })
     }
 
     /// ggml_is_contiguous_m_n(m, 4) (ggml.c:1515-1533): dim 0 at the type's size, unless it is one block; each dim past
@@ -367,7 +382,7 @@ const NAME: usize = 64;
 
 /// A name as a ggml tensor keeps one (`ggml_tensor.name`): its first 63 bytes, up to a NUL, cut there as ggml_set_name
 /// (ggml.c:1987-1994) and ggml_format_name's vsnprintf (1996-2002) cut a longer one; zeros after. A fixed array, so a
-/// `Node` and an `Ext` are `Copy` and naming one allocates nothing.
+/// `Node` is `Copy`, and naming one or an `Ext` allocates nothing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Name([u8; NAME]);
 
@@ -406,10 +421,10 @@ pub struct DevPtr(pub NonZeroU64);
 
 /// A persistent tensor's identity, which `interned` keeps its node by. It is not the data's address, which would merge
 /// two persistent tensors over the same bytes. An import has a key too, in the Rec's same index (`import`), and an
-/// arena entry one of its own (`fresh`); both set a high bit that no address has, so that a caller may key a tensor by
-/// the address of a struct of its own.
+/// arena entry one of its own (`fresh`); both set a high bit that no address has, so that memory
+/// which is not the runtime's may be keyed by its own (`address`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct ExtKey(pub usize);
+pub struct ExtKey(pub(super) usize);
 
 impl ExtKey {
     /// A Rec's key of `root`, a root of plan `from` that it imports: bit 63 set, which no struct's address has (a user
@@ -422,26 +437,104 @@ impl ExtKey {
         ExtKey((1 << 63) | ((from.0 as usize) << 32) | root.index())
     }
 
-    /// An arena entry's key: a process-wide count from 1 with bit 62 set and bit 63 clear, so that it is no struct's
-    /// address (below 2^57), no import's (bit 63) and no key a test writes by hand; one an entry for the process's
-    /// life.
+    /// A key of its own, each arena entry's and any `Ext::foreign`'s that asks for one: a process-wide count from 1
+    /// with bit 62 set and bit 63 clear, so that it is no struct's address (below 2^57), no import's (bit 63) and no
+    /// key a test writes by hand; one an entry for the process's life.
     pub fn fresh() -> ExtKey {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         ExtKey(1 << 62 | NEXT.fetch_add(1, Ordering::Relaxed) as usize)
     }
 
-    /// Whether this key is an arena entry's (`fresh`'s): bit 62 set, bit 63 clear
+    /// The key of memory that is not the runtime's by its address, `at`: one node a recording for one buffer met twice,
+    /// as `Ext::foreign`'s caller may want it. A panic for an address of 2^62 or more, which no buffer has and which
+    /// would be another kind's key.
+    pub fn address(at: DevPtr) -> ExtKey {
+        let at = at.0.get() as usize;
+        assert!(at >> 62 == 0, "ExtKey::address: {at:#x} past the key's 62 bits");
+        ExtKey(at)
+    }
+
+    /// Whether this key is one that `fresh` made: bit 62 set, bit 63 clear
     pub fn entry(self) -> bool { self.0 >> 62 == 1 }
 }
 
 /// A persistent tensor as the recorder sees it: a weight, a cache, a table. mem.rs's `Packed::ext` makes one of an
-/// arena entry.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// arena entry. It holds its memory, and so do a recording that took it and the plan made from that recording: a drop
+/// of the Packed leaves the bytes to them. What it is is read through it (`Seen`: `e.d`, `e.at`), and not changed, so
+/// that its bytes stay its owner's:
+///
+/// ```
+/// # use inspiral_runtime::rec::{Desc, Ext};
+/// fn shape(e: &Ext) -> Desc { e.d }
+/// ```
+///
+/// ```compile_fail,E0594
+/// # use inspiral_runtime::rec::{Desc, Ext};
+/// fn reshape(e: &mut Ext, d: Desc) { e.d = d; }
+/// ```
+///
+/// Nor is one made of parts but by mem.rs's `Ext::foreign`, whose caller answers for the memory:
+///
+/// ```compile_fail,E0451
+/// # use inspiral_runtime::rec::{Ext, Seen};
+/// fn made(seen: Seen, e: Ext) -> Ext { Ext { seen, ..e } }
+/// ```
+#[derive(Clone)]
 pub struct Ext {
+    seen: Seen,
+    keep: Keep,
+}
+
+/// What an Ext is, read through it: its key, its Desc, its address and its name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Seen {
     pub key: ExtKey,
     pub d: Desc,
     pub at: DevPtr,
     pub name: Name,
+}
+
+impl Deref for Ext {
+    type Target = Seen;
+    fn deref(&self) -> &Seen { &self.seen }
+}
+
+/// The same tensor: who holds its memory is no part of it
+impl PartialEq for Ext {
+    fn eq(&self, o: &Ext) -> bool { self.seen == o.seen }
+}
+
+impl Eq for Ext {}
+
+impl Debug for Ext {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result { self.seen.fmt(f) }
+}
+
+impl Ext {
+    /// mem.rs's alone, `Packed::ext`'s and `Ext::foreign`'s: the tensor `seen`, whose bytes `keep` holds
+    pub(super) fn held(seen: Seen, keep: Keep) -> Ext { Ext { seen, keep } }
+
+    /// The same tensor named `name`, under the same key
+    pub fn named(mut self, name: &str) -> Ext {
+        self.seen.name = Name::new(name);
+        self
+    }
+
+    /// Who holds its memory
+    pub(super) fn keep(&self) -> &Keep { &self.keep }
+
+    /// The crate's tests' own, of any parts, host memory: no copy or launch of theirs reaches a made-up address
+    #[cfg(test)]
+    pub(crate) fn fixture(key: ExtKey, d: Desc, at: DevPtr, name: Name) -> Ext {
+        Ext { seen: Seen { key, d, at, name }, keep: Keep::Caller(None) }
+    }
+
+    /// The crate's tests' own too: this one with what `set` changes of it, held as it is
+    #[cfg(test)]
+    pub(crate) fn with(mut self, set: impl FnOnce(&mut Seen)) -> Ext {
+        set(&mut self.seen);
+        self
+    }
 }
 
 /// Where a node's bytes are.
@@ -530,7 +623,7 @@ const NO_EFF: [Eff; MAX_SRC] = [Eff::In; MAX_SRC];
 
 /// Where a launch's output lives.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Out {
+pub(super) enum Out<'a> {
     /// Fresh contiguous tensor owned by the plan
     New,
     /// in place on source k: copy's and set_rows' outputs, as ggml's in-place ops are
@@ -538,7 +631,7 @@ pub(super) enum Out {
     /// its own contiguous strides at offset 0 of source k, which is a root: exl3_moe_down's output in gu
     Within(u8),
     /// its own strides at a persistent tensor's address, not a view of it: a restore's kda_put into its sink
-    Into(Ext),
+    Into(&'a Ext),
 }
 
 /// Whether a plan fits the bytes it may take (plan_within's refusal past its `limit`, and compute_in_into's past the
@@ -1170,23 +1263,26 @@ impl Rec {
     /// For a `t` of a type of one element a block, whose strides its builder checks.
     pub(super) fn within_root(&self, t: Tn) -> Result<(), String> {
         let g = self.inner.borrow();
-        let (n, of) = (g.nodes[t.index()], g.nodes[root(&g.nodes, t).index()]);
-        let (offs, have) = (if let Mem::View { offs, .. } = n.mem { offs } else { 0 }, of.d.nbytes());
-        let end = n.d.checked_nbytes().and_then(|bytes| offs.checked_add(bytes));
-        if end.is_none_or(|end| end > have) {
-            let (ne, nb) = (n.d.ne, n.d.nb);
-            return Err(format!("ne {ne:?} at strides {nb:?}, {offs} B into '{}': past its {have} B", of.name));
+        let of = root(&g.nodes, t);
+        let (d, offs, name) = (g.nodes[t.index()].d, offset(&g.nodes, t), g.nodes[of.index()].name);
+        let have = root_bytes(&g.nodes, &g.externals, of);
+        if past(&d, offs, have) {
+            let (ne, nb) = (d.ne, d.nb);
+            return Err(format!("ne {ne:?} at strides {nb:?}, {offs} B into '{name}': past its {have} B"));
         }
         // a plan's own roots, and its producer's, begin at whole elements (ALIGN)
-        let at = if let Mem::External(e) = of.mem { g.externals[e as usize].at.0.get() as usize } else { 0 };
-        if at.wrapping_add(offs) % n.d.ty.size() == 0 { return Ok(()); }
-        Err(format!("{offs} B into '{}' at {at:#x}: within an element of {:?}", of.name, n.d.ty))
+        let at = match g.nodes[of.index()].mem {
+            Mem::External(e) => g.externals[e as usize].at.0.get() as usize,
+            _ => 0,
+        };
+        if at.wrapping_add(offs) % d.ty.size() == 0 { return Ok(()); }
+        Err(format!("{offs} B into '{name}' at {at:#x}: within an element of {:?}", d.ty))
     }
 
     /// A launch's node, the ops/ builders': `lk`'s launch and params, of `ty` and shape `ne`, over `src` with what the
     /// launch does to each, named `name` unless it is empty, its memory as `out` says. Err where the declarations'
     /// structure does not hold (`declared`): shapes, types and strides are the builder's to check, or its caller's to
-    /// answer for. An `Out::Into`'s Ext must refer to a tensor that outlives the node.
+    /// answer for. The recording holds an `Out::Into`'s Ext as it does one that `external` takes.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn node(&self, lk: Lk, ty: Ty, ne: &[i64], src: &[(Tn, Eff)], out: Out, dst: DstEff, name: &str)
                 -> Result<Tn, String> {
@@ -1258,7 +1354,7 @@ impl Rec {
     pub fn ext(&self, t: Tn) -> Option<Ext> {
         let g = self.inner.borrow();
         match g.nodes[t.index()].mem {
-            Mem::External(i) => Some(g.externals[i as usize]),
+            Mem::External(i) => Some(g.externals[i as usize].clone()),
             _ => None,
         }
     }
@@ -1302,12 +1398,21 @@ impl Rec {
 
 /// `external` interns persistent tensors by key. `node` records a fresh launch.
 impl Rec {
-    /// A persistent tensor's node, one per key: `e` again, by its key, is its first node.
+    /// A persistent tensor's node, one per key: `e` again, by its key, is its first node, whatever its name. A panic
+    /// for a key that comes again with another Desc, address or owner, which `Ext::foreign`'s caller alone can give:
+    /// the first node would stand for memory it is not in, or the recording not hold the second's.
     fn interned(&self, e: &Ext) -> Id {
-        if let Some(&t) = self.inner.borrow().exts.get(&e.key) {
+        let known = self.inner.borrow().exts.get(&e.key).copied();
+        if let Some(t) = known {
+            let g = self.inner.borrow();
+            if let Mem::External(k) = g.nodes[t.index()].mem {
+                let first = &g.externals[k as usize];
+                assert!((first.d, first.at) == (e.d, e.at) && first.keep.same(&e.keep),
+                        "external: one key for two tensors, or for one of two owners: {first:?} and {e:?}");
+            }
             return t;
         }
-        let mem = self.external_mem(*e);
+        let mem = self.external_mem(e.clone());
         let t = self.push(Node { d: e.d, mem, op: Op::Leaf(Leaf::External), src: [None; MAX_SRC], eff: NO_EFF,
                                  dst: DstEff::Full, name: e.name });
         self.inner.borrow_mut().exts.insert(e.key, t);
@@ -1346,7 +1451,7 @@ impl Rec {
                 }
             }
             Out::Within(k) => Mem::View { root: src[k as usize].0, offs: 0 },
-            Out::Into(e) => self.external_mem(e),
+            Out::Into(e) => self.external_mem(e.clone()),
         };
         // the slots and effects in arrays: a warm Rec records a launch without allocating
         let (mut slots, mut eff) = ([None; MAX_SRC], NO_EFF);
@@ -1395,6 +1500,25 @@ fn declared(name: &str, ne: &[i64], src: &[(Id, Eff)], out: Out, dst: DstEff, vi
         }
     }
     Ok(())
+}
+
+/// `t`'s offset in its root: a view's, else 0
+fn offset(nodes: &[Node], t: Id) -> usize {
+    if let Mem::View { offs, .. } = nodes[t.index()].mem { offs } else { 0 }
+}
+
+/// The bytes of root `r`: its Desc's, and an Into node's its sink's, whose memory it writes
+fn root_bytes(nodes: &[Node], externals: &[Ext], r: Id) -> usize {
+    match nodes[r.index()].mem {
+        Mem::External(e) => externals[e as usize].d.nbytes(),
+        _ => nodes[r.index()].d.nbytes(),
+    }
+}
+
+/// Whether a tensor of `d` at `offs` of a root reaches past the root's `have` bytes: one of 0 bytes never, and one
+/// whose extent ggml_nbytes wraps, or whose end is past 2^64, always
+fn past(d: &Desc, offs: usize, have: usize) -> bool {
+    d.checked_nbytes().is_none_or(|b| b > 0 && offs.checked_add(b).is_none_or(|end| end > have))
 }
 
 /// ggml_visit_parents_graph (ggml.c:7368-7434) from `t`, as ggml_build_forward_expand calls it (compute,
@@ -1747,6 +1871,32 @@ impl Rec {
         Ok(())
     }
 
+    /// The lives check's extent rule (`held_lives`) for the roots no plan owns: each tensor a launch of `order` touches
+    /// in a persistent tensor or in an import, its output and each source, lies within its root's bytes, a restore's
+    /// output within its sink's. ggml's view bound (`view_place`'s) reads the contiguous size alone, so a view at wide
+    /// strides passes it. An empty launch runs none and touches nothing. plan.rs's `ours` and `ordered` hold every plan
+    /// that can run to it, not `finish`, which places a recording and leaves to them whether it runs. Allocates
+    /// nothing. The Err names the launch, the tensor's extent and offset, and the root.
+    pub(super) fn held_roots(&self, order: &[Id]) -> Result<(), String> {
+        let g = self.inner.borrow();
+        for (i, &t) in order.iter().enumerate() {
+            let n = &g.nodes[t.index()];
+            if !matches!(n.op, Op::Launch(_)) || n.d.empty() { continue; }
+            for x in once(t).chain(n.src.iter().flatten().copied()) {
+                let r = root(&g.nodes, x);
+                if g.nodes[r.index()].mem == Mem::Owned { continue; }
+                let (d, offs) = (&g.nodes[x.index()].d, offset(&g.nodes, x));
+                let have = root_bytes(&g.nodes, &g.externals, r);
+                if past(d, offs, have) {
+                    let bytes = d.checked_nbytes().map_or("an extent ggml_nbytes wraps".into(), |b| format!("{b} B"));
+                    return Err(format!("roots: launch '{}' at step {i} touches {bytes} at {offs} of '{}', its {have} B",
+                                       n.name, g.nodes[r.index()].name));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The effect checks' rule against every region: each persistent tensor the recording interned (its externals,
     /// reached or not) outside every one of `regions`, each a base and a size -- mem.rs's table of the live plan
     /// regions -- its extent (Desc::checked_nbytes) meeting none (`meets`). Allocates nothing. Err naming the first, in
@@ -1764,14 +1914,28 @@ impl Rec {
         Ok(())
     }
 
-    /// The effect checks' containment rule: each arena entry the recording interned (an external of `ExtKey::fresh`'s
-    /// key; one of any other key is skipped, its memory no arena's), its extent (Desc::checked_nbytes) whole inside
+    /// Err for a persistent tensor the recording interned whose memory is not of the kind its plan runs on, host memory
+    /// where `host` and the device's else: a CPU Backend, which only a test build has, would hand its host copies and
+    /// its audit a device address, and the GPU a host's. Two Backends on the GPU may share one. Allocates nothing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn held_as(&self, host: bool) -> Result<(), String> {
+        let kind = |host| if host { "host memory" } else { "device memory" };
+        match self.inner.borrow().externals.iter().find(|e| e.keep.stream().is_none() != host) {
+            Some(e) => Err(format!("'{}' at {:#x}: {}, for a plan on {}", e.name, e.at.0.get(), kind(!host),
+                                   kind(host))),
+            None => Ok(()),
+        }
+    }
+
+    /// The effect checks' containment rule: each arena entry the recording interned (an external that an owner of ours
+    /// holds; an `Ext::foreign` is skipped, its memory no arena's), its extent (Desc::checked_nbytes) whole inside
     /// exactly one of `owners`, each a base and a size -- mem.rs's table of the live persistent owners -- where
-    /// `clear_of` holds it outside every live plan region. The entries held; allocates nothing. Err naming the first
+    /// `clear_of` holds it outside every live plan region. An owner made with these checks off is in no table, so its
+    /// entries are refused on any Backend with them on. The entries held; allocates nothing. Err naming the first
     /// that is not, in the externals' order, and how many owners hold it.
     pub fn held_in(&self, owners: &[(usize, usize)]) -> Result<usize, String> {
         let mut held = 0;
-        for e in self.inner.borrow().externals.iter().filter(|e| e.key.entry()) {
+        for e in self.inner.borrow().externals.iter().filter(|e| matches!(e.keep, Keep::Owner(_))) {
             let (at, bytes) = (e.at.0.get() as usize, e.d.checked_nbytes());
             let end = bytes.and_then(|b| at.checked_add(b));
             let k = owners.iter().filter(|&&(base, size)| base <= at && end.is_some_and(|x| x <= base + size)).count();
@@ -1878,7 +2042,7 @@ pub(crate) fn rec_text(r: &Rec) -> String {
     for (i, n) in g.nodes.iter().enumerate() {
         let mem = match n.mem {
             Mem::External(k) => {
-                let e = g.externals[k as usize];
+                let e = &g.externals[k as usize];
                 format!("External({:?} at {:#x} {:?})", e.d, e.at.0.get(), e.name)
             }
             Mem::Import(k) => {
@@ -2031,14 +2195,16 @@ mod tests {
     use std::iter::once;
     use std::mem::{replace, size_of};
     use std::num::NonZeroU64;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::process;
     use std::str::from_utf8;
 
     use super::super::exec::NONE;
     use super::{golden, held_lives, passed_as_declared, Desc, DevPtr, DstEff, Eff, Effects, Ext, ExtKey, Fit, Id,
                 Import, Io, Leaf, Life, Link, Lk, Mem, Name, Node, Op as NodeOp, Out, PlanId, Place, Planned, Rec, Ty,
-                ViewOp, MAX_SRC};
+                ViewOp, ALIGN, MAX_SRC};
     use crate::corpus::tests::corpus_dir;
+    use crate::mem::Packed;
     use crate::ops::copy;
     use crate::ops::LidParams;
     use crate::tests::non_test;
@@ -2383,12 +2549,40 @@ mod tests {
 
     /// A fake persistent tensor at `at`
     fn ext(key: usize, ty: Ty, ne: &[i64], at: u64, name: &str) -> Ext {
-        Ext { key: ExtKey(key), d: Desc::new(ty, ne), at: DevPtr(NonZeroU64::new(at).expect("an address")),
-              name: Name::new(name) }
+        let at = DevPtr(NonZeroU64::new(at).expect("an address"));
+        Ext::fixture(ExtKey(key), Desc::new(ty, ne), at, Name::new(name))
     }
 
     /// `t`'s node, as recorded
     fn node_of(r: &Rec, t: Id) -> Node { r.inner.borrow().nodes[t.index()] }
+
+    /// One key for two tensors, which `Ext::foreign`'s caller alone can give: a panic for another Desc, another
+    /// address, and the same bytes held by another owner or by a caller, whose memory the first one's node would not
+    /// hold; the same tensor again, under another name too, is its first node
+    #[test]
+    fn a_key_for_two_tensors_panics() {
+        let d = Desc::new(Ty::F32, &[64]);
+        let [p, q] = [(); 2].map(|()| Packed::host([d, d], "w", false).expect("an owner"));
+        let first = p.ext(0, d);
+        let (key, at) = (first.key, first.at);
+        let again = |e: Ext| {
+            let r = Rec::new();
+            let t = r.external(&first);
+            catch_unwind(AssertUnwindSafe(|| r.external(&e) == t)).map_err(|said| {
+                let said = said.downcast_ref::<String>().expect("a text");
+                let text = "external: one key for two tensors, or for one of two owners: Seen {";
+                assert!(said.starts_with(text), "{said}");
+            })
+        };
+        assert_eq!((again(first.clone()), again(first.clone().named("w"))), (Ok(true), Ok(true)));
+        let other = Desc::new(Ty::F16, &[128]);
+        for (e, why) in [(first.clone().with(|e| e.d = other), "a Desc"),
+                         (p.ext(ALIGN, d).with(|e| e.key = key), "a place"),
+                         (q.ext(0, d).with(|e| (e.key, e.at) = (key, at)), "an owner"),
+                         (Ext::fixture(key, d, at, Name::default()), "a caller's")] {
+            assert_eq!(again(e), Err(()), "{why}");
+        }
+    }
 
     /// What each maker records, by hand: inputs and leaves owned, one node per external key (two keys over the same
     /// bytes are two nodes), views in the root of their source at the summed offset, a launch with its kind and its
@@ -2401,7 +2595,7 @@ mod tests {
         let w = r.leaf(Ty::I32, &[3]).expect("w");
         let e = ext(0x10, Ty::F16, &[16, 8], 0x7000, "cache");
         let c = r.external(&e);
-        assert_eq!((r.external(&e), r.external(&ext(0x10, Ty::F32, &[1], 0x9000, "other"))), (c, c), "by key");
+        assert_eq!((r.external(&e), r.external(&e.clone().named("other"))), (c, c), "by key, whatever its name");
         let alias = r.external(&ext(0x20, Ty::F16, &[16, 8], 0x7000, "win_all"));
         assert_ne!(alias, c, "another key over the same bytes");
         assert_eq!(node_of(&r, x).op, NodeOp::Leaf(Leaf::Input));
@@ -2470,7 +2664,7 @@ mod tests {
         }
         refused(&[(rows, Eff::InOut)], Out::Within(0), DstEff::Full, "within source 0, a view");
         for dst in [DstEff::Full, DstEff::Part] {
-            refused(&[(ids, Eff::In)], Out::Into(e), dst, &format!("into sink, its output {dst:?}"));
+            refused(&[(ids, Eff::In)], Out::Into(&e), dst, &format!("into sink, its output {dst:?}"));
         }
         assert_eq!(r.inner.borrow().externals.len(), 1, "a refused Into adds no external");
         for eff in [Eff::Out, Eff::OutPart, Eff::InOut] {
@@ -2482,12 +2676,12 @@ mod tests {
         let on_ext = node(&[(sink, Eff::Out)], Out::Within(0), DstEff::Full).expect("within an external");
         assert_eq!(node_of(&r, on_ext).mem, Mem::View { root: sink, offs: 0 });
         let into = |name| r.node(Lk::KdaPut { entries: 1, state_len: 64, restore: true }, Ty::F32, &[1],
-                                 &[(gu, Eff::OutPart)], Out::Into(e), DstEff::Unwritten, name).expect("an Into");
+                                 &[(gu, Eff::OutPart)], Out::Into(&e), DstEff::Unwritten, name).expect("an Into");
         let (a, b) = (into("put.0"), into("put.1"));
         assert!(a != b && a != sink && b != sink, "two Intos into one sink: {a:?} {b:?}, its node {sink:?}");
         for t in [a, b] {
             let n = node_of(&r, t);
-            assert_eq!((n.d, n.dst, r.ext(t)), (Desc::new(Ty::F32, &[1]), DstEff::Unwritten, Some(e)));
+            assert_eq!((n.d, n.dst, r.ext(t)), (Desc::new(Ty::F32, &[1]), DstEff::Unwritten, Some(e.clone())));
             assert!(matches!(n.mem, Mem::External(_)), "{:?}", n.mem);
         }
         r.out(a);
@@ -2924,6 +3118,13 @@ mod tests {
         let half = r.external(&ext(0x11, Ty::F32, &[8], 0x8002, "half"));
         assert!(r.cast_f16(half).is_err() && r.cast_f16(r.view_1d(half, 7, 2).expect("a view")).is_ok());
         assert!(r.cast_f16(r.external(&ext(0x12, Ty::F16, &[8], 0x8002, "h"))).is_ok());
+        // a restore's output has its sink's bytes, not its own
+        let sink = ext(0x13, Ty::F32, &[64], 0x9000, "sink");
+        for (n, ok) in [(64, true), (65, false)] {
+            let put = Lk::KdaPut { entries: 1, state_len: 64, restore: true };
+            let y = r.node(put, Ty::F32, &[n], &[(half, Eff::In)], Out::Into(&sink), DstEff::Unwritten, "y");
+            assert_eq!(r.cast_f16(y.expect("y")).is_ok(), ok, "{n} of the sink's 64");
+        }
         let r = Rec::new();
         let w = r.external(&ext(0x10, Ty::F32, &[64], 0x8000, "w"));
         let wide = r.view_2d(w, 1, 64, 1 << 30, 0).expect("a view");
@@ -3130,7 +3331,7 @@ mod tests {
         let back = r.node(Lk::Copy, Ty::F32, &[64], &[(from, Eff::In), (to, Eff::Out)], Out::Alias(1), DstEff::Full,
                           "rollback").expect("the copy");
         let restore = r.node(Lk::KdaPut { entries: 1, state_len: 64, restore: true }, Ty::F32, &[1],
-                             &[(c, Eff::OutPart), (from, Eff::In)], Out::Into(kv), DstEff::Unwritten, "restore")
+                             &[(c, Eff::OutPart), (from, Eff::In)], Out::Into(&kv), DstEff::Unwritten, "restore")
             .expect("the put");
         let mut p = Planned::default();
         r.finish(None, &mut p).expect("a plan to refill");
@@ -3522,7 +3723,7 @@ mod tests {
             let lk = Lk::KdaPut { entries: 1, state_len: 64, restore: true };
             let put = |key, at| {
                 let src = [(r.external(&ext(key, Ty::F32, &[64], at, "win_all")), Eff::OutPart), (snap, Eff::In)];
-                r.node(lk, Ty::F32, &[1], &src, Out::Into(sink), DstEff::Unwritten, "restore").expect("a put")
+                r.node(lk, Ty::F32, &[1], &src, Out::Into(&sink), DstEff::Unwritten, "restore").expect("a put")
             };
             let (puts, other) = ([put(0x78, 0xb000), put(0x80, 0xb100)], [other.0, other.1]);
             let order = [&[snap, back][..], &puts[..n], if listed { &other } else { &[] }].concat();
