@@ -482,7 +482,8 @@ pub fn lid(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
 // The contract a launch keeps (tests, the effect checks and the audit hold parts of it; review holds the rest):
 //   * its run issues it on the run's stream alone — never stream 0, never one cached from an earlier call: the stream
 //     is non-blocking, so work anywhere else is unordered;
-//   * no host sync, no allocation and no module load in a run (but the host's plan of a shape hipBLASLt has not met);
+//   * no host sync, no allocation and no module load in a run (but the host's plan of a shape hipBLASLt has not met,
+//     and a wait before a product whose library's last one went to another stream);
 //   * the launch is a pure function of `dst`, its srcs and the node's params, made where the plan is finished;
 //   * read the srcs and write `dst`, plus any scratch — which is itself a src, placed by its plan; a kernel may also
 //     write a persistent src in place when each element is read and written by the same thread (the KDA scan's

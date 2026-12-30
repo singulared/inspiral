@@ -12,6 +12,8 @@ use std::ptr::null_mut;
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use tracing::warn;
+
 use super::funnel::Stream;
 use super::hip::{self, DevBuf, Hip, HipError};
 use super::backend::{Backend, BackendId};
@@ -225,7 +227,8 @@ fn freed<T>(r: Rc<T>, name: Name, size: usize, free: impl FnOnce(T) -> Result<()
 }
 
 /// A stream of a Backend's own, held by it and by each persistent owner it made, whose tensors are copied on it:
-/// destroyed with the last of them, so that a copy finds it after the Backend too
+/// destroyed with the last of them, so that a copy finds it after the Backend too. Its work is done then: another
+/// stream may be made at its address, and src/shared.rs tells streams apart by their addresses.
 pub(super) struct OwnedStream(*mut c_void);
 
 impl OwnedStream {
@@ -242,7 +245,12 @@ impl OwnedStream {
 
 impl Drop for OwnedStream {
     fn drop(&mut self) {
-        if let Ok(hip) = hip::get() { unsafe { (hip.stream_destroy)(self.0) }; }
+        let Ok(hip) = hip::get() else { return };
+        // after each run and copy there is nothing to wait for, unless their own wait failed
+        match hip.check(unsafe { (hip.stream_synchronize)(self.0) }, "hipStreamSynchronize (a stream's end)") {
+            Ok(()) => { unsafe { (hip.stream_destroy)(self.0) }; }
+            Err(e) => warn!("{e}: the stream is left, not destroyed"),
+        }
     }
 }
 

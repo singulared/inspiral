@@ -54,7 +54,8 @@ pub struct Hip {
     pub path: String,
     /// hipMemcpyAsync(dst, src, bytes, kind, stream)
     pub memcpy_async: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> HipError,
-    /// hipDeviceSynchronize(): host-side only, never inside a launch
+    /// hipDeviceSynchronize(): host-side only; in a run only before a product, where its library's last one went to
+    /// another stream (src/shared.rs)
     pub device_synchronize: unsafe extern "C" fn() -> HipError,
     pub get_error_string: unsafe extern "C" fn(HipError) -> *const c_char,
     /// hipModuleLoadData(&module, image)
@@ -70,7 +71,7 @@ pub struct Hip {
     pub stream_create_with_flags: unsafe extern "C" fn(*mut *mut c_void, u32) -> HipError,
     pub stream_destroy: unsafe extern "C" fn(*mut c_void) -> HipError,
     /// hipMalloc / hipFree / hipMemset / hipMemcpy: host-side setup and read-back only — never inside
-    /// a launch (no allocation, no host sync there). hipMalloc and hipFree are this file's alone, read by `alloc` and
+    /// a launch. hipMalloc and hipFree are this file's alone, read by `alloc` and
     /// `DevBuf::freed`, which count them (lib.rs's test `one_allocation_funnel` holds it)
     malloc: unsafe extern "C" fn(*mut *mut c_void, usize) -> HipError,
     free: unsafe extern "C" fn(*mut c_void) -> HipError,
@@ -374,7 +375,7 @@ impl Drop for DevBuf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::cell::Cell;
     use std::ffi::OsStr;
     use std::fs::read_link;
@@ -424,14 +425,14 @@ mod tests {
     "#;
 
     /// A library that `c++` makes of `source` in `file` under `root`, with a link of its `soname` beside it
-    fn cxx(root: &Path, file: &str, soname: &str, source: &str, args: &[&str]) -> Child {
+    pub(crate) fn cxx(root: &Path, file: &str, soname: &str, source: &str, args: &[&str]) -> Child {
         let file = root.join(file);
         fs::create_dir_all(file.parent().expect("its directory")).expect("a directory");
         symlink(file.file_name().expect("a file"), file.with_file_name(soname)).expect("its soname's link");
         let mut c = Command::new("c++");
-        c.args(["-shared", "-fPIC", "-nostdlib", "-x", "c++", "-", "-x", "none", "-Wl,--no-as-needed"])
-            .args(["-Wl,-rpath,$ORIGIN", &format!("-Wl,-soname,{soname}"), "-o"]).arg(&file).args(args)
-            .current_dir(root).stdin(Stdio::piped());
+        c.args(["-shared", "-fPIC", "-nostdlib", "-fno-exceptions", "-x", "c++", "-", "-x", "none"])
+            .args(["-Wl,--no-as-needed", "-Wl,-rpath,$ORIGIN", &format!("-Wl,-soname,{soname}"), "-o"]).arg(&file)
+            .args(args).current_dir(root).stdin(Stdio::piped());
         let mut c = c.spawn().expect("c++");
         c.stdin.take().expect("its stdin").write_all(source.as_bytes()).expect("the source");
         c
@@ -589,12 +590,13 @@ mod tests {
     /// another stream is none. Each stream is one of its own: `lost` counts what is asked of one that was destroyed,
     /// and `held` the allocations there when one was last destroyed. The `nth` call of the kind `which` fails, and the
     /// operation it was to begin counts as begun, since an Err does not say that nothing was. Before a free it calls
-    /// `told`.
-    const WORKING: &str = r#"
-        static char room[1 << 25] __attribute__((aligned(4096)));
+    /// `told`. Threads call it one at a time. For a false BLAS library (shared.rs's tests) it begins a product, tells
+    /// how often a stream was waited for, and whether a stream is the calling thread's own.
+    pub(crate) const WORKING: &str = r#"
+        static char room[1 << 26] __attribute__((aligned(4096)));
         static long used;
         static char queue[1 << 16], dead[1 << 16];
-        static int left[1 << 16], queues, lost, held, live, null_left, nth, which, at[128];
+        static int left[1 << 16], waits[1 << 16], queues, lost, held, live, null_left, nth, which, at[128];
         static void (*told)();
         static int call(int c) { return ++at[c] == nth && c == which; }
         static int on(void* s) { int q = (char*)s - queue; lost += dead[q]; return q; }
@@ -617,16 +619,21 @@ mod tests {
             for (int& a : at) a = 0;
         }
         extern "C" const char* hipGetErrorString(int) { return "a false HIP"; }
-        #define F(name, args, ...) extern "C" int hip##name args { __VA_ARGS__ }
+        static int gate;
+        struct Alone {
+            Alone() { while (__sync_lock_test_and_set(&gate, 1)); }
+            ~Alone() { __sync_lock_release(&gate); }
+        };
+        #define F(name, args, ...) extern "C" int hip##name args { Alone alone; __VA_ARGS__ }
         F(MemcpyAsync, (void* to, const void* from, long n, int, void* s), put(to, from, n); return begun('C', s);)
         F(MemsetAsync, (void* to, int v, long n, void* s), set(to, v, n); return begun('A', s);)
         F(Memset, (void* to, int v, long n), set(to, v, n); null_left++; return call('M');)
         F(Memcpy, (void* to, const void* from, long n, int), put(to, from, n); return 0;)
         F(ModuleLaunchKernel, (void*, int, int, int, int, int, int, int, void* s, void**, void**),
           return begun('K', s);)
-        F(StreamSynchronize, (void* s), int q = on(s); if (call('S')) return 1; left[q] = 0; return 0;)
+        F(StreamSynchronize, (void* s), int q = on(s); if (call('S')) return 1; left[q] = 0; waits[q]++; return 0;)
         F(DeviceSynchronize, (), if (call('D')) return 1; null_left = 0;
-          for (int& l : left) l = 0; return 0;)
+          for (int q = 0; q < queues; q++) left[q] = 0, waits[q]++; return 0;)
         F(Malloc, (void** p, long n),
           if (call('N') || used + n > (long)sizeof room) return 1;
           *p = room + used; used += (n + 4095) / 4096 * 4096; live++; return 0;)
@@ -638,6 +645,11 @@ mod tests {
         F(StreamDestroy, (void* s), dead[on(s)] = 1; held = live; return call('X');)
         F(GetDeviceCount, (int* n), *n = 1; return 0;)
         F(SetDevice, (int), return 0;)
+        static __thread void* own;
+        F(FalseOwn, (void* s), own = s; return 0;)
+        F(FalseIsOwn, (void* s), return own == s;)
+        F(FalseWaits, (void* s), return waits[on(s)];)
+        F(FalseProduct, (void* s), return begun('B', s);)
     "#;
 
     /// The device's code against a false HIP that works, in a process of its own (`child_working`), since a library
@@ -798,6 +810,22 @@ mod tests {
         assert_eq!((calls('F'), calls('X'), lost()), (1, 0, 0), "the owner and its stream live");
         drop(b);
         assert_eq!((calls('F'), calls('X'), held(), lost()), (2, 1, 0, 0), "both gone, the memory first");
+        // a stream is destroyed only after its work: a wait that failed is made again, and where that one fails too the
+        // stream is left
+        let run_failed = || {
+            let be = gpu();
+            let r = Rec::new();
+            r.out(unsafe { copy::cast(&r, r.input(Ty::F16, &[64]).expect("x"), Ty::F32) }.expect("a cast"));
+            let plan = be.plan_with(r).expect("a plan");
+            fail('S', 1);
+            assert!(be.run(&plan, &[]).is_err() && left() == 1, "a launch that nothing waited for");
+        };
+        run_failed();
+        assert_eq!((calls('S'), calls('X'), left()), (2, 1, 0), "waited for, then destroyed");
+        let be = gpu();
+        fail('S', 1);
+        drop(be);
+        assert_eq!((calls('S'), calls('X')), (1, 0), "not waited for, not destroyed");
         // the same order by release, where the owner is the stream's last holder
         let be = gpu();
         let (p, es) = made(&be, "w");
@@ -886,7 +914,7 @@ mod tests {
     }
 
     /// Before what a child says
-    const SAID: &str = "said: ";
+    pub(crate) const SAID: &str = "said: ";
 
     /// A log that keeps each line's level, and whether `LOADING` was open then, which a subscriber that asks `get`
     /// needs

@@ -2,7 +2,8 @@
 //! with f32 output, the algorithm chosen by timing. Opened from the directory of the process's HIP runtime, so the
 //! loader checks that the process still has just one HIP runtime, and the BLAS libraries beside it (src/hip.rs's
 //! `still_one`). When launch capture is enabled, each GEMM produces one record. `hipblasLtMatmul` is this file's
-//! alone, private (lib.rs's test `one_funnel` holds it).
+//! alone, private (lib.rs's test `one_funnel` holds it). The threads and streams of the process take in turn the
+//! library's one handle and the workspace of all its GEMMs (src/shared.rs).
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -15,10 +16,10 @@ use std::time::Instant;
 use crate::capture::{self, Field};
 use crate::registry;
 use crate::hip::{self, DevBuf};
+use crate::shared::{Host, Product, Shared};
 
 pub type Status = c_int;
-pub type Handle = *mut c_void;
-pub type Desc = *mut c_void;
+type Desc = *mut c_void;
 
 /// hipDataType
 pub const R_32F: c_int = 0;
@@ -61,25 +62,22 @@ impl Default for Heuristic {
 
 pub struct BlasLt {
     pub path: String,
-    pub create: unsafe extern "C" fn(*mut Handle) -> Status,
-    pub matmul_desc_create: unsafe extern "C" fn(*mut Desc, c_int, c_int) -> Status,
-    pub matmul_desc_set_attribute: unsafe extern "C" fn(Desc, c_int, *const c_void, usize) -> Status,
+    matmul_desc_create: unsafe extern "C" fn(*mut Desc, c_int, c_int) -> Status,
+    matmul_desc_set_attribute: unsafe extern "C" fn(Desc, c_int, *const c_void, usize) -> Status,
     /// hipblasLtMatrixLayoutCreate(&layout, type, rows, cols, ld)
-    pub matrix_layout_create: unsafe extern "C" fn(*mut Desc, c_int, u64, u64, i64) -> Status,
-    pub preference_create: unsafe extern "C" fn(*mut Desc) -> Status,
-    pub preference_set_attribute: unsafe extern "C" fn(Desc, c_int, *const c_void, usize) -> Status,
+    matrix_layout_create: unsafe extern "C" fn(*mut Desc, c_int, u64, u64, i64) -> Status,
+    preference_create: unsafe extern "C" fn(*mut Desc) -> Status,
+    preference_set_attribute: unsafe extern "C" fn(Desc, c_int, *const c_void, usize) -> Status,
     /// hipblasLtMatmulAlgoGetHeuristic(handle, desc, A, B, C, D, pref, requested, results, &returned)
-    pub algo_get_heuristic: unsafe extern "C" fn(Handle, Desc, Desc, Desc, Desc, Desc, Desc, c_int, *mut Heuristic, *mut c_int) -> Status,
+    algo_get_heuristic: unsafe extern "C" fn(Host<'_>, Desc, Desc, Desc, Desc, Desc, Desc, c_int, *mut Heuristic,
+                                             *mut c_int) -> Status,
     /// hipblasLtMatmul(handle, desc, alpha, A, Adesc, B, Bdesc, beta, C, Cdesc, D, Ddesc, algo, workspace, bytes, stream)
-    matmul: unsafe extern "C" fn(Handle, Desc, *const c_void, *const c_void, Desc, *const c_void, Desc, *const c_void,
-                                 *const c_void, Desc, *mut c_void, Desc, *const Algo, *mut c_void, usize,
+    matmul: unsafe extern "C" fn(Product<'_>, Desc, *const c_void, *const c_void, Desc, *const c_void, Desc,
+                                 *const c_void, *const c_void, Desc, *mut c_void, Desc, *const Algo, *mut c_void, usize,
                                  *mut c_void) -> Status,
-    pub get_version: unsafe extern "C" fn(Handle, *mut c_int) -> Status,
-    pub handle: Handle,
+    get_version: unsafe extern "C" fn(Host<'_>, *mut c_int) -> Status,
+    handle: Shared,
 }
-
-unsafe impl Send for BlasLt {}
-unsafe impl Sync for BlasLt {}
 
 extern "C" {
     fn memfd_create(name: *const c_char, flags: u32) -> c_int;
@@ -107,9 +105,9 @@ fn load() -> Result<BlasLt, String> {
         let p = unsafe { dlsym(h, n.as_ptr()) };
         if p.is_null() { Err(format!("{name} not found in {path}")) } else { Ok(p) }
     };
-    let mut lt = unsafe {
+    let create = sym("hipblasLtCreate")?;
+    Ok(unsafe {
         BlasLt {
-            create: std::mem::transmute(sym("hipblasLtCreate")?),
             matmul_desc_create: std::mem::transmute(sym("hipblasLtMatmulDescCreate")?),
             matmul_desc_set_attribute: std::mem::transmute(sym("hipblasLtMatmulDescSetAttribute")?),
             matrix_layout_create: std::mem::transmute(sym("hipblasLtMatrixLayoutCreate")?),
@@ -118,14 +116,16 @@ fn load() -> Result<BlasLt, String> {
             algo_get_heuristic: std::mem::transmute(sym("hipblasLtMatmulAlgoGetHeuristic")?),
             matmul: std::mem::transmute(sym("hipblasLtMatmul")?),
             get_version: std::mem::transmute(sym("hipblasLtGetVersion")?),
-            handle: std::ptr::null_mut(),
+            handle: Shared::new(made(std::mem::transmute(create))?),
             path,
         }
-    };
+    })
+}
+
+/// The library's handle.
+unsafe fn made(create: unsafe extern "C" fn(*mut *mut c_void) -> Status) -> Result<*mut c_void, String> {
     let mut handle = std::ptr::null_mut();
-    lt.check(unsafe { (lt.create)(&mut handle) }, "hipblasLtCreate")?;
-    lt.handle = handle;
-    Ok(lt)
+    check(create(&mut handle), "hipblasLtCreate").map(|()| handle)
 }
 
 /// hipBLASLt, resolved once (after the GPU `Backend` exists).
@@ -135,19 +135,17 @@ pub fn get() -> Result<&'static BlasLt, String> {
     LT.get_or_init(load).as_ref().map_err(|e| e.clone())
 }
 
-impl BlasLt {
-    pub fn check(&self, s: Status, what: &str) -> Result<(), String> {
-        if s == 0 { Ok(()) } else { Err(format!("{what}: hipblasStatus {s}")) }
-    }
+fn check(s: Status, what: &str) -> Result<(), String> {
+    if s == 0 { Ok(()) } else { Err(format!("{what}: hipblasStatus {s}")) }
 }
 
 /// One dense linear's GEMM in ggml's terms: y `[n][m]` f32 = x `[m][k]` f16 · W, W ggml `[k, n]` f16 (k fastest).
 /// Column-major for the library: D (n × m, ld n) = Aᵀ · B with A = W (k × n, ld k) and B = x (k × m, ld k).
 pub struct Gemm {
-    pub desc: Desc,
-    pub a: Desc,
-    pub b: Desc,
-    pub d: Desc,
+    desc: Desc,
+    a: Desc,
+    b: Desc,
+    d: Desc,
     /// the shape, which the descriptors hold where only the library reads it: for the launch capture's line
     shape: [u64; 3],
 }
@@ -157,12 +155,12 @@ impl Gemm {
         let mut g = Gemm { desc: std::ptr::null_mut(), a: std::ptr::null_mut(), b: std::ptr::null_mut(),
                            d: std::ptr::null_mut(), shape: [k, n, m] };
         unsafe {
-            lt.check((lt.matmul_desc_create)(&mut g.desc, COMPUTE_32F, R_32F), "hipblasLtMatmulDescCreate")?;
-            lt.check((lt.matmul_desc_set_attribute)(g.desc, DESC_TRANSA, &OP_T as *const i32 as *const c_void, 4), "TRANSA")?;
-            lt.check((lt.matmul_desc_set_attribute)(g.desc, DESC_TRANSB, &OP_N as *const i32 as *const c_void, 4), "TRANSB")?;
-            lt.check((lt.matrix_layout_create)(&mut g.a, R_16F, k, n, k as i64), "layout A")?;
-            lt.check((lt.matrix_layout_create)(&mut g.b, R_16F, k, m, k as i64), "layout B")?;
-            lt.check((lt.matrix_layout_create)(&mut g.d, R_32F, n, m, n as i64), "layout D")?;
+            check((lt.matmul_desc_create)(&mut g.desc, COMPUTE_32F, R_32F), "hipblasLtMatmulDescCreate")?;
+            check((lt.matmul_desc_set_attribute)(g.desc, DESC_TRANSA, &OP_T as *const i32 as *const c_void, 4), "TRANSA")?;
+            check((lt.matmul_desc_set_attribute)(g.desc, DESC_TRANSB, &OP_N as *const i32 as *const c_void, 4), "TRANSB")?;
+            check((lt.matrix_layout_create)(&mut g.a, R_16F, k, n, k as i64), "layout A")?;
+            check((lt.matrix_layout_create)(&mut g.b, R_16F, k, m, k as i64), "layout B")?;
+            check((lt.matrix_layout_create)(&mut g.d, R_32F, n, m, n as i64), "layout D")?;
         }
         Ok(g)
     }
@@ -174,23 +172,34 @@ impl Gemm {
         let mut out = vec![Heuristic::default(); want];
         let mut got: c_int = 0;
         unsafe {
-            lt.check((lt.preference_create)(&mut pref), "hipblasLtMatmulPreferenceCreate")?;
-            lt.check((lt.preference_set_attribute)(pref, PREF_MAX_WORKSPACE_BYTES, &ws as *const u64 as *const c_void, 8), "workspace")?;
-            lt.check((lt.algo_get_heuristic)(lt.handle, self.desc, self.a, self.b, self.d, self.d, pref, want as c_int, out.as_mut_ptr(), &mut got),
+            check((lt.preference_create)(&mut pref), "hipblasLtMatmulPreferenceCreate")?;
+            check((lt.preference_set_attribute)(pref, PREF_MAX_WORKSPACE_BYTES, &ws as *const u64 as *const c_void, 8), "workspace")?;
+            check((lt.algo_get_heuristic)(lt.handle.lock().host(), self.desc, self.a, self.b, self.d, self.d, pref,
+                                             want as c_int, out.as_mut_ptr(), &mut got),
                      "hipblasLtMatmulAlgoGetHeuristic")?;
         }
         out.truncate(got.max(0) as usize);
         Ok(out.into_iter().filter(|h| h.state == 0).collect())
     }
 
-    /// y = x · W on `stream` with `algo`.
+    /// y = x · W on `stream` with `algo`. Returns once the product is launched. Where hipBLASLt's last product here
+    /// went to another stream, the device's work is waited for first.
+    ///
+    /// # Safety
+    /// `w`, `x`, `y` and the `ws_bytes` of `workspace` are device memory of these sizes, `y` and `workspace` apart from
+    /// each other and the others. Until the product is done they stay allocated, nothing writes `w` or `x`, nothing
+    /// else reads or writes `y`, and nothing but this library's products uses `workspace`. `algo` is one the library
+    /// gave for this shape.
+    /// `stream` is null or a stream that HIP made on the calling thread's current device (not `hipStreamPerThread`,
+    /// which is another stream on each thread), and it is destroyed only after its work is done.
     pub unsafe fn run(&self, lt: &BlasLt, algo: &Algo, w: *const c_void, x: *const c_void, y: *mut c_void, workspace: *mut c_void,
                       ws_bytes: usize, stream: *mut c_void) -> Result<(), String> {
         let (alpha, beta) = (1f32, 0f32);
+        let on = lt.handle.on(stream, |_| Ok(()))?; // the stream is the product's own argument
         if capture::on() {
             self.capture(algo, &alpha.to_le_bytes(), w, x, &beta.to_le_bytes(), y, workspace, ws_bytes);
         }
-        lt.check((lt.matmul)(lt.handle, self.desc, &alpha as *const f32 as *const c_void, w, self.a, x, self.b,
+        check((lt.matmul)(on.product(), self.desc, &alpha as *const f32 as *const c_void, w, self.a, x, self.b,
                              &beta as *const f32 as *const c_void, y, self.d, y, self.d, algo, workspace, ws_bytes, stream), "hipblasLtMatmul")
     }
 
@@ -222,6 +231,8 @@ struct Plan {
     algo: Algo,
 }
 
+// SAFETY: a plan's descriptors are no thread's own, and once made they are only handed to the library, under its
+// handle's lock
 unsafe impl Send for Plan {}
 unsafe impl Sync for Plan {}
 
@@ -236,6 +247,19 @@ struct State {
     workspace: usize, // device pointer, 0 until `tune_in_model`
 }
 
+impl State {
+    /// The workspace, allocated on first use: the process's, never freed, as `run` gives it to every hipBLASLt GEMM.
+    fn workspace(&mut self) -> Result<*mut c_void, String> {
+        if self.workspace == 0 {
+            let p = ManuallyDrop::new(hip::alloc(WORKSPACE, "hipMalloc (hipBLASLt workspace)")?).ptr();
+            self.workspace = p as usize;
+            // to a dump's registry: every hipBLASLt GEMM after this is given it
+            registry::add(format_args!("blaslt.ws"), p as usize, WORKSPACE);
+        }
+        Ok(self.workspace as *mut c_void)
+    }
+}
+
 fn state() -> &'static Mutex<State> {
     static S: OnceLock<Mutex<State>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(State { plans: HashMap::new(), workspace: 0 }))
@@ -243,6 +267,9 @@ fn state() -> &'static Mutex<State> {
 
 /// y `[n][m]` f32 = x `[m][k]` f16 · w (ggml `[k, n]` f16) on `stream`, with the shape's plan (made on first use if
 /// `tune_in_model` did not tune it: the library's first candidate; host-side only, no allocation).
+///
+/// # Safety
+/// As `Gemm::run`'s, but for the workspace and the algorithm, which are this module's.
 pub unsafe fn run(k: u64, n: u64, m: u64, w: *const c_void, x: *const c_void, y: *mut c_void, stream: *mut c_void) -> Result<(), String> {
     let lt = get()?;
     let (plan, ws) = {
@@ -267,13 +294,15 @@ pub unsafe fn run(k: u64, n: u64, m: u64, w: *const c_void, x: *const c_void, y:
 
 
 /// native/blaslt_ext.cpp: hipBLASLt's C++ extension behind a C ABI.
-pub struct Ext {
+struct Ext {
     /// inspiral_lt_all_algos(handle, opA, opB, typeA, typeB, typeC, typeD, compute, out, cap) -> how many exist, or < 0
-    pub all_algos: unsafe extern "C" fn(Handle, c_int, c_int, c_int, c_int, c_int, c_int, c_int, *mut Heuristic, c_int) -> c_int,
-    pub index: unsafe extern "C" fn(*mut Algo) -> c_int,
-    pub from_index: unsafe extern "C" fn(Handle, c_int, *mut Heuristic) -> c_int,
+    all_algos: unsafe extern "C" fn(Host<'_>, c_int, c_int, c_int, c_int, c_int, c_int, c_int, *mut Heuristic,
+                                    c_int) -> c_int,
+    index: unsafe extern "C" fn(*mut Algo) -> c_int,
+    from_index: unsafe extern "C" fn(Host<'_>, c_int, *mut Heuristic) -> c_int,
     /// inspiral_lt_supported(handle, desc, alpha, A, B, beta, C, D, algo, &workspace) -> status (binds the problem)
-    pub supported: unsafe extern "C" fn(Handle, Desc, *const c_void, Desc, Desc, *const c_void, Desc, Desc, *mut Algo, *mut usize) -> Status,
+    supported: unsafe extern "C" fn(Host<'_>, Desc, *const c_void, Desc, Desc, *const c_void, Desc, Desc, *mut Algo,
+                                    *mut usize) -> Status,
 }
 
 static EXT_SO: &[u8] = include_bytes!(env!("INSPIRAL_LT_EXT"));
@@ -306,7 +335,7 @@ fn load_ext() -> Result<Ext, String> {
     }
 }
 
-pub fn ext() -> Result<&'static Ext, String> {
+fn ext() -> Result<&'static Ext, String> {
     static EXT: OnceLock<Result<Ext, String>> = OnceLock::new();
     EXT.get_or_init(load_ext).as_ref().map_err(|e| e.clone())
 }
@@ -322,27 +351,25 @@ pub struct Shape<'a> {
 /// model runs it -- the weight dequantized right before (the graph dequantizes each weight just before its GEMM, so it
 /// is partly still in cache). One run each, then the 8
 /// fastest the median of 5. The choices are cached in `cache` (library version, k, n, m, algorithm index, ms), so a
-/// later start only binds them. Returns one line per shape.
+/// later start only binds them. Returns one line per shape. A size below 1 or past an i32 is an Err. A `dequant`
+/// must launch kernels alone: a product there may wait for ever.
 pub fn tune_in_model(shapes: &[Shape], m: u64, cache: &Path) -> Result<Vec<String>, String> {
+    // past an i32 a buffer's bytes below could wrap around
+    if let Some(s) = shapes.iter().find(|s| [s.k, s.n, m].iter().any(|v| !(1..=i32::MAX as u64).contains(v))) {
+        return Err(format!("hipBLASLt: no product to tune, {} -> {} at {m} rows", s.k, s.n));
+    }
     let lt = get()?;
     let ex = ext()?;
     let hip = hip::get()?;
     let mut version: c_int = 0;
-    lt.check(unsafe { (lt.get_version)(lt.handle, &mut version) }, "hipblasLtGetVersion")?;
+    check(unsafe { (lt.get_version)(lt.handle.lock().host(), &mut version) }, "hipblasLtGetVersion")?;
     let cached: HashMap<(u64, u64, u64), c_int> = std::fs::read_to_string(cache).unwrap_or_default().lines().filter_map(|l| {
         let f: Vec<&str> = l.split('\t').collect();
         (f.len() >= 5 && f[0].parse::<c_int>().ok()? == version)
             .then(|| Some(((f[1].parse().ok()?, f[2].parse().ok()?, f[3].parse().ok()?), f[4].parse().ok()?))).flatten()
     }).collect();
     let mut st = state().lock().map_err(|e| e.to_string())?;
-    if st.workspace == 0 {
-        // the process's, never freed: `run` gives it to every hipBLASLt GEMM
-        let p = ManuallyDrop::new(hip::alloc(WORKSPACE, "hipMalloc (hipBLASLt workspace)")?).ptr();
-        st.workspace = p as usize;
-        // to a dump's registry: every hipBLASLt GEMM after this is given it
-        registry::add(format_args!("blaslt.ws"), p as usize, WORKSPACE);
-    }
-    let ws = st.workspace as *mut c_void;
+    let ws = st.workspace()?;
     let (mw, mx, my) = shapes.iter().fold((0, 0, 0), |a, s| (a.0.max(s.k * s.n), a.1.max(s.k * m), a.2.max(s.n * m)));
     if shapes.is_empty() { return Ok(Vec::new()); }
     let alloc = |bytes: u64| -> Result<DevBuf, String> {
@@ -367,8 +394,10 @@ pub fn tune_in_model(shapes: &[Shape], m: u64, cache: &Path) -> Result<Vec<Strin
             // bind an algorithm to this problem; None if it does not run it within the workspace
             let bind = |mut algo: Algo| -> Option<Algo> {
                 let mut need = 0usize;
-                let st = unsafe { (ex.supported)(lt.handle, gemm.desc, &alpha as *const f32 as *const c_void, gemm.a, gemm.b,
-                                                 &beta as *const f32 as *const c_void, gemm.d, gemm.d, &mut algo, &mut need) };
+                let st = unsafe {
+                    (ex.supported)(lt.handle.lock().host(), gemm.desc, &alpha as *const f32 as *const c_void, gemm.a,
+                                   gemm.b, &beta as *const f32 as *const c_void, gemm.d, gemm.d, &mut algo, &mut need)
+                };
                 (st == 0 && need <= WORKSPACE).then_some(algo)
             };
             let time = |algo: &Algo| -> Result<f64, String> {
@@ -381,7 +410,7 @@ pub fn tune_in_model(shapes: &[Shape], m: u64, cache: &Path) -> Result<Vec<Strin
             };
             if let Some(&idx) = cached.get(&(s.k, s.n, m)) {
                 let mut h = Heuristic::default();
-                if unsafe { (ex.from_index)(lt.handle, idx, &mut h) } == 0 {
+                if unsafe { (ex.from_index)(lt.handle.lock().host(), idx, &mut h) } == 0 {
                     if let Some(algo) = bind(h.algo) {
                         lines.push(format!("{} -> {}: algorithm {idx} (cached)", s.k, s.n));
                         st.plans.insert((s.k, s.n, m), Arc::new(Plan { gemm, algo }));
@@ -390,7 +419,8 @@ pub fn tune_in_model(shapes: &[Shape], m: u64, cache: &Path) -> Result<Vec<Strin
                 }
             }
             let mut all = vec![Heuristic::default(); 4096];
-            let total = unsafe { (ex.all_algos)(lt.handle, OP_T, OP_N, R_16F, R_16F, R_32F, R_32F, COMPUTE_32F, all.as_mut_ptr(), all.len() as c_int) };
+            let total = unsafe { (ex.all_algos)(lt.handle.lock().host(), OP_T, OP_N, R_16F, R_16F, R_32F, R_32F,
+                                                 COMPUTE_32F, all.as_mut_ptr(), all.len() as c_int) };
             if total < 0 { return Err(format!("hipBLASLt getAllAlgos: status {}", -total - 1)); }
             all.truncate((total as usize).min(all.len()));
             let algos: Vec<Algo> = all.iter().filter_map(|h| bind(h.algo)).collect();
@@ -431,3 +461,7 @@ pub fn tune_in_model(shapes: &[Shape], m: u64, cache: &Path) -> Result<Vec<Strin
     }
     result.map(|_| lines)
 }
+
+/// The workspace allocated, as `tune_in_model` does, which needs the library's C++ extension.
+#[cfg(test)]
+pub(super) fn ready() -> Result<(), String> { state().lock().map_err(|e| e.to_string())?.workspace().map(drop) }

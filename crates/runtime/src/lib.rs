@@ -13,6 +13,7 @@
 //!   They serve per-operation tests, which hold one operation's result on the device to its reference. No such test is
 //!   in this crate: its own tests need no device.
 //! - `hipblas`, `blaslt`, `rocblas`: the BLAS libraries, each opened from the HIP runtime's directory, and their GEMMs.
+//! - `shared`: the one handle of each BLAS library, which the threads and streams of the process take in turn.
 //!
 //! From a graph to its run:
 //! - `tensor`: a device tensor as a launch sees it.
@@ -60,6 +61,7 @@ pub mod lk;
 pub mod rec;
 pub mod plan;
 pub mod backend;
+mod shared;
 mod hipblas;
 pub mod blaslt;
 pub mod rocblas;
@@ -69,7 +71,7 @@ pub mod registry;
 
 /// The runtime's sources, this file first: the instruments' (capture.rs, corpus.rs, registry.rs) are read apart.
 #[cfg(test)]
-pub(crate) const SOURCES: [(&str, &str); 28] = [
+pub(crate) const SOURCES: [(&str, &str); 29] = [
     ("lib.rs", include_str!("lib.rs")), ("hip.rs", include_str!("hip.rs")), ("mem.rs", include_str!("mem.rs")),
     ("kernels.rs", include_str!("kernels.rs")),
     ("funnel.rs", include_str!("funnel.rs")), ("legacy.rs", include_str!("legacy.rs")),
@@ -77,7 +79,8 @@ pub(crate) const SOURCES: [(&str, &str); 28] = [
     ("layout.rs", include_str!("layout.rs")), ("tensor.rs", include_str!("tensor.rs")),
     ("lk.rs", include_str!("lk.rs")), ("rec.rs", include_str!("rec.rs")),
     ("plan.rs", include_str!("plan.rs")), ("backend.rs", include_str!("backend.rs")),
-    ("hipblas.rs", include_str!("hipblas.rs")), ("blaslt.rs", include_str!("blaslt.rs")),
+    ("shared.rs", include_str!("shared.rs")), ("hipblas.rs", include_str!("hipblas.rs")),
+    ("blaslt.rs", include_str!("blaslt.rs")),
     ("rocblas.rs", include_str!("rocblas.rs")),
     ("ops/elem.rs", include_str!("ops/elem.rs")), ("ops/norm.rs", include_str!("ops/norm.rs")),
     ("ops/copy.rs", include_str!("ops/copy.rs")), ("ops/exl3.rs", include_str!("ops/exl3.rs")),
@@ -235,7 +238,8 @@ pub(crate) mod tests {
     /// pointer) and the capture's `launcher` (it hands out the trampoline) are named in hip.rs and capture.rs alone, as
     /// often as counted here. A launch anywhere else, or a second one in those files, fails here unless its handle
     /// names none of them (a function type spelled out, a `transmute`). The BLAS libraries' GEMM entries, private to
-    /// their wrappers, are read in those wrappers alone. legacy.rs's launches take a `LegacyFn`, whose field is
+    /// their wrappers, are read in those wrappers alone; they take a `Product`, and what sets a stream a `Switch`,
+    /// which shared.rs alone gives. legacy.rs's launches take a `LegacyFn`, whose field is
     /// private; no other file names the type, and legacy.rs makes one in `Legacy::by_name` alone, from a name on abi's
     /// `LEGACY` (its test).
     #[test]
@@ -261,6 +265,14 @@ pub(crate) mod tests {
         assert_eq!(holding(&[hand_out]), [("capture.rs", 3), ("hip.rs", 1)], "{hand_out}'s holders");
         assert_eq!(files(&gemms), ["blaslt.rs", "hipblas.rs", "rocblas.rs"],
                    "the GEMM entries' readers");
+        // each entry's field, whose handle is one that shared.rs gave for the product's stream, and what sets that
+        let fields = |names: &[&str], takes: &str| {
+            let of: Vec<&str> = sources.iter().flat_map(|(_, text)| code(text)).map(str::trim)
+                .filter(|l| names.iter().any(|n| l.starts_with(&format!("{n}: unsafe")))).collect();
+            assert!(of.iter().all(|l| l.contains(&format!("extern \"C\" fn({takes}<'_>, "))), "{of:#?}");
+            of.len()
+        };
+        assert_eq!((fields(&gemms.map(|g| &g[1..]), "Product"), fields(&["set_stream"], "Switch")), (5, 2));
         // legacy.rs's code names the type as a field's or a parameter's (`: LegacyFn`), and otherwise only in its
         // definition, its impl and by_name's constructor; `Self` would be a second constructor's, and is not written
         assert_eq!(files(&[legacy_fn]), ["legacy.rs"], "{legacy_fn}'s holders");

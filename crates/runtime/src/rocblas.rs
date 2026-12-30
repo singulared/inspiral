@@ -2,7 +2,8 @@
 //! solutions for each shape. The library is opened from the HIP runtime's directory and the loader checks that
 //! the process still has just one HIP runtime, and the BLAS libraries beside it (`hip::still_one`). When launch
 //! capture is enabled, each GEMM produces one record.
-//! Only this module calls `rocblas_gemm_ex` (checked by `one_funnel` in lib.rs).
+//! Only this module calls `rocblas_gemm_ex` (checked by `one_funnel` in lib.rs). The library has one handle here, which
+//! the threads and streams of the process take in turn (src/shared.rs).
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
@@ -16,9 +17,9 @@ use std::time::Instant;
 use crate::capture::{self, Field};
 use crate::registry;
 use crate::hip::{self, DevBuf};
+use crate::shared::{Host, On, Product, Shared, Switch};
 
 pub type Status = c_int;
-pub type Handle = *mut c_void;
 
 /// rocblas_operation
 pub const OP_N: c_int = 111;
@@ -35,25 +36,19 @@ pub const ATOMICS_NOT_ALLOWED: c_int = 0;
 
 pub struct RocBlas {
     pub path: String,
-    pub create_handle: unsafe extern "C" fn(*mut Handle) -> Status,
-    pub set_stream: unsafe extern "C" fn(Handle, *mut c_void) -> Status,
-    pub set_atomics_mode: unsafe extern "C" fn(Handle, c_int) -> Status,
-    pub set_device_memory_size: unsafe extern "C" fn(Handle, usize) -> Status,
+    set_stream: unsafe extern "C" fn(Switch<'_>, *mut c_void) -> Status,
     /// rocblas_gemm_ex(handle, transA, transB, m, n, k, alpha, a, a_type, lda, b, b_type, ldb, beta, c, c_type, ldc, d,
     /// d_type, ldd, compute_type, algo, solution_index, flags)
-    gemm_ex: unsafe extern "C" fn(Handle, c_int, c_int, i32, i32, i32, *const c_void, *const c_void, c_int, i32,
+    gemm_ex: unsafe extern "C" fn(Product<'_>, c_int, c_int, i32, i32, i32, *const c_void, *const c_void, c_int, i32,
                                   *const c_void, c_int, i32, *const c_void, *const c_void, c_int, i32, *mut c_void,
                                   c_int, i32, c_int, c_int, i32, u32) -> Status,
     /// rocblas_gemm_ex_get_solutions(the same operands up to compute_type, algo, flags, list, &size); list null: the count
-    pub get_solutions: unsafe extern "C" fn(Handle, c_int, c_int, i32, i32, i32, *const c_void, *const c_void, c_int, i32,
-                                            *const c_void, c_int, i32, *const c_void, *const c_void, c_int, i32, *mut c_void, c_int,
-                                            i32, c_int, c_int, u32, *mut i32, *mut i32) -> Status,
+    get_solutions: unsafe extern "C" fn(Host<'_>, c_int, c_int, i32, i32, i32, *const c_void, *const c_void, c_int,
+                                        i32, *const c_void, c_int, i32, *const c_void, *const c_void, c_int, i32,
+                                        *mut c_void, c_int, i32, c_int, c_int, u32, *mut i32, *mut i32) -> Status,
     pub version: String,
-    pub handle: Handle,
+    handle: Shared,
 }
-
-unsafe impl Send for RocBlas {}
-unsafe impl Sync for RocBlas {}
 
 extern "C" {
     fn dlopen(file: *const c_char, mode: c_int) -> *mut c_void;
@@ -88,26 +83,31 @@ fn load() -> Result<RocBlas, String> {
             version = CStr::from_bytes_until_nul(&buf).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         }
     }
-    let mut rb = unsafe {
+    type Create = unsafe extern "C" fn(*mut *mut c_void) -> Status;
+    type SetMode = unsafe extern "C" fn(*mut c_void, c_int) -> Status;
+    type SetSize = unsafe extern "C" fn(*mut c_void, usize) -> Status;
+    let (create, set_atomics_mode, set_device_memory_size) = unsafe {
+        (std::mem::transmute::<*mut c_void, Create>(sym("rocblas_create_handle")?),
+         std::mem::transmute::<*mut c_void, SetMode>(sym("rocblas_set_atomics_mode")?),
+         std::mem::transmute::<*mut c_void, SetSize>(sym("rocblas_set_device_memory_size")?))
+    };
+    let (set_stream, gemm_ex, get_solutions) =
+        (sym("rocblas_set_stream")?, sym("rocblas_gemm_ex")?, sym("rocblas_gemm_ex_get_solutions")?);
+    let mut handle = std::ptr::null_mut();
+    check(unsafe { create(&mut handle) }, "rocblas_create_handle")?;
+    check(unsafe { set_atomics_mode(handle, ATOMICS_NOT_ALLOWED) }, "rocblas_set_atomics_mode")?;
+    // the handle's device memory allocated here, once, and never grown: no GEMM allocates after startup
+    check(unsafe { set_device_memory_size(handle, WORKSPACE) }, "rocblas_set_device_memory_size")?;
+    Ok(unsafe {
         RocBlas {
-            create_handle: std::mem::transmute(sym("rocblas_create_handle")?),
-            set_stream: std::mem::transmute(sym("rocblas_set_stream")?),
-            set_atomics_mode: std::mem::transmute(sym("rocblas_set_atomics_mode")?),
-            set_device_memory_size: std::mem::transmute(sym("rocblas_set_device_memory_size")?),
-            gemm_ex: std::mem::transmute(sym("rocblas_gemm_ex")?),
-            get_solutions: std::mem::transmute(sym("rocblas_gemm_ex_get_solutions")?),
+            set_stream: std::mem::transmute(set_stream),
+            gemm_ex: std::mem::transmute(gemm_ex),
+            get_solutions: std::mem::transmute(get_solutions),
             version,
-            handle: std::ptr::null_mut(),
+            handle: Shared::new(handle),
             path,
         }
-    };
-    let mut handle = std::ptr::null_mut();
-    rb.check(unsafe { (rb.create_handle)(&mut handle) }, "rocblas_create_handle")?;
-    rb.check(unsafe { (rb.set_atomics_mode)(handle, ATOMICS_NOT_ALLOWED) }, "rocblas_set_atomics_mode")?;
-    // the handle's device memory allocated here, once, and never grown: no GEMM allocates after startup
-    rb.check(unsafe { (rb.set_device_memory_size)(handle, WORKSPACE) }, "rocblas_set_device_memory_size")?;
-    rb.handle = handle;
-    Ok(rb)
+    })
 }
 
 /// Device memory the handle owns (its workspace), fixed at load: static memory, nothing on the device after startup.
@@ -120,9 +120,14 @@ pub fn get() -> Result<&'static RocBlas, String> {
     RB.get_or_init(load).as_ref().map_err(|e| e.clone())
 }
 
+fn check(s: Status, what: &str) -> Result<(), String> {
+    if s == 0 { Ok(()) } else { Err(format!("{what}: rocblas_status {s}")) }
+}
+
 impl RocBlas {
-    pub fn check(&self, s: Status, what: &str) -> Result<(), String> {
-        if s == 0 { Ok(()) } else { Err(format!("{what}: rocblas_status {s}")) }
+    /// The handle for products on `stream`, which it is set to.
+    fn on(&self, stream: *mut c_void) -> Result<On<'_>, String> {
+        self.handle.on(stream, |h| check(unsafe { (self.set_stream)(h, stream) }, "rocblas_set_stream"))
     }
 }
 
@@ -150,26 +155,37 @@ impl Gemm {
         if self.compute == F16 { ([0x00, 0x3c, 0, 0], [0; 4]) } else { (1f32.to_le_bytes(), 0f32.to_le_bytes()) }
     }
 
-    /// Every solution the library has for this problem (the operands' pointers bind it).
+    /// Every solution the library has for this problem (the operands' pointers bind it). Computes nothing.
+    ///
+    /// # Safety
+    /// `w`, `x` and `y` are device addresses of this product's operands, as `run` takes them.
     pub unsafe fn solutions(&self, rb: &RocBlas, w: *const c_void, x: *const c_void, y: *mut c_void) -> Result<Vec<i32>, String> {
         let (alpha, beta) = self.scalars();
         let (ta, lda) = self.a();
-        let call = |list: *mut i32, size: *mut i32| (rb.get_solutions)(rb.handle, ta, OP_N, self.n, self.m, self.k,
+        let held = rb.handle.lock();
+        let call = |list: *mut i32, size: *mut i32| (rb.get_solutions)(held.host(), ta, OP_N, self.n, self.m, self.k,
             alpha.as_ptr() as *const c_void, w, F16, lda, x, F16, self.ldx, beta.as_ptr() as *const c_void, y, self.out, self.n,
             y, self.out, self.n, self.compute, ALGO_SOLUTION_INDEX, 0, list, size);
         let mut size = 0i32;
-        rb.check(call(std::ptr::null_mut(), &mut size), "rocblas_gemm_ex_get_solutions (count)")?;
+        check(call(std::ptr::null_mut(), &mut size), "rocblas_gemm_ex_get_solutions (count)")?;
         let mut list = vec![0i32; size.max(0) as usize];
-        rb.check(call(list.as_mut_ptr(), &mut size), "rocblas_gemm_ex_get_solutions")?;
+        check(call(list.as_mut_ptr(), &mut size), "rocblas_gemm_ex_get_solutions")?;
         list.truncate(size.max(0) as usize);
         Ok(list)
     }
 
-    /// y = x · W on `stream`; `solution` None is the library's default heuristic.
+    /// y = x · W on `stream`; `solution` None is the library's default heuristic. Returns once the product is launched.
+    /// Where rocBLAS's last product here went to another stream, the device's work is waited for first.
+    ///
+    /// # Safety
+    /// `w`, `x` and `y` are device memory of the sizes above, `y` apart from the others. Until the product is done they
+    /// stay allocated, nothing writes `w` or `x`, and nothing else reads or writes `y`.
+    /// `stream` is null or a stream that HIP made on the calling thread's current device (not `hipStreamPerThread`,
+    /// which is another stream on each thread), and it is destroyed only after its work is done.
     pub unsafe fn run(&self, rb: &RocBlas, solution: Option<i32>, w: *const c_void, x: *const c_void, y: *mut c_void,
                       stream: *mut c_void) -> Result<(), String> {
         let (alpha, beta) = self.scalars();
-        rb.check((rb.set_stream)(rb.handle, stream), "rocblas_set_stream")?;
+        let on = rb.on(stream)?;
         let (algo, idx) = match solution { Some(s) => (ALGO_SOLUTION_INDEX, s), None => (ALGO_STANDARD, 0) };
         let (ta, lda) = self.a();
         if capture::on() {
@@ -184,9 +200,9 @@ impl Gemm {
                 Field::N("solution_index", idx as i64), Field::N("flags", 0),
             ]);
         }
-        rb.check((rb.gemm_ex)(rb.handle, ta, OP_N, self.n, self.m, self.k, alpha.as_ptr() as *const c_void, w, F16, lda, x, F16,
-                              self.ldx, beta.as_ptr() as *const c_void, y, self.out, self.n, y, self.out, self.n, self.compute, algo,
-                              idx, 0), "rocblas_gemm_ex")
+        check((rb.gemm_ex)(on.product(), ta, OP_N, self.n, self.m, self.k, alpha.as_ptr() as *const c_void, w, F16,
+                           lda, x, F16, self.ldx, beta.as_ptr() as *const c_void, y, self.out, self.n, y, self.out,
+                           self.n, self.compute, algo, idx, 0), "rocblas_gemm_ex")
     }
 }
 
@@ -211,6 +227,9 @@ pub fn set_log(on: bool) {
 }
 
 /// The GEMM `g` on `stream`, with its shape's tuned solution if it has one.
+///
+/// # Safety
+/// As `Gemm::run`'s.
 pub unsafe fn run(g: Gemm, w: *const c_void, x: *const c_void, y: *mut c_void, stream: *mut c_void) -> Result<(), String> {
     let rb = get()?;
     let tuned = !g.w_nk && g.compute == F16 && g.out == F16;
@@ -238,7 +257,11 @@ pub struct Shape<'a> {
 /// default. The choices are cached in `cache` (rocBLAS version, k, n, m, solution or `default`, ms), so a later
 /// start times no shape again: it lists the solutions of each and runs a cached one once, and tunes again only where
 /// that fails. Returns a line per shape, one more where a cached solution does not run or `cache` cannot be written.
+/// A size below 1 is an Err. A `rebuild` must launch kernels alone: a product there may wait for ever.
 pub fn tune_in_model(shapes: &[Shape], m: i32, cache: &Path) -> Result<Vec<String>, String> {
+    if let Some(s) = shapes.iter().find(|s| s.k.min(s.n).min(m) < 1) {
+        return Err(format!("rocBLAS: no product to tune, {} -> {} at {m} rows", s.k, s.n));
+    }
     let rb = get()?;
     let hip = hip::get()?;
     // a line: version, k, n, m, the solution or `default`, ms

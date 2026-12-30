@@ -28,6 +28,9 @@ fn blaslt_ext() {
         .arg(format!("-I{include}")).arg(&src).arg("-o").arg(&out).status().expect("spawning c++");
     assert!(st.success(), "native/blaslt_ext.cpp did not build");
     println!("cargo:rustc-env=INSPIRAL_LT_EXT={out}");
+    // src/shared.rs's tests build a false extension against the same headers, from another directory
+    let include = std::path::absolute(&include).expect("the ROCm include directory");
+    println!("cargo:rustc-env=INSPIRAL_LT_INCLUDE={}", include.display());
 }
 
 /// inspiral's GPU kernels (`kernels-rs/gpu`). Built with the
