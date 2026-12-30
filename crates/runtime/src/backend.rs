@@ -121,7 +121,8 @@ impl Backend {
         if prefer_gpu {
             // the kernels' module and its table load with the GPU backend, so every entry that launches has them before
             // it builds anything; a launch only finds them: no module loads after startup or in the middle of a run.
-            // First, before the device is set.
+            // First, before the device is set; and before them the HIP runtime, loaded if the process has none.
+            hip::open(None)?;
             kernels::load()?;
             hip::device()?;
             let hip = hip::get()?;

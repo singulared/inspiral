@@ -60,15 +60,14 @@ const RTLD_NOW: c_int = 2;
 fn load() -> Result<HipBlas, String> {
     let rt = hip::get()?;
     let dir = Path::new(&rt.path).parent().ok_or("the HIP runtime's directory")?;
-    let path = dir.join("libhipblas.so.3").to_string_lossy().into_owned();
+    let path = dir.join(hip::HIPBLAS).to_string_lossy().into_owned();
     let c = CString::new(path.clone()).map_err(|e| e.to_string())?;
     let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW) };
     if h.is_null() {
         let e = unsafe { CStr::from_ptr(dlerror()) }.to_string_lossy().into_owned();
         return Err(format!("dlopen {path}: {e}"));
     }
-    let runtimes = hip::mapped();
-    if runtimes.len() != 1 { return Err(format!("{path} brought a second HIP runtime: {runtimes:?}")); }
+    hip::still_one(&path)?;
     let sym = |name: &str| -> Result<*mut c_void, String> {
         let n = CString::new(name).unwrap();
         let p = unsafe { dlsym(h, n.as_ptr()) };
@@ -91,6 +90,7 @@ fn load() -> Result<HipBlas, String> {
 
 /// The library and its one handle, loaded and made on first use (a graph node's build, before any plan runs).
 pub fn get() -> Result<&'static HipBlas, String> {
+    hip::get()?; // its Err, before a HIP runtime is loaded, is not kept
     static HB: OnceLock<Result<HipBlas, String>> = OnceLock::new();
     HB.get_or_init(load).as_ref().map_err(|e| e.clone())
 }

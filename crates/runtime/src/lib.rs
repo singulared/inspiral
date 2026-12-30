@@ -1,10 +1,11 @@
 //! inspiral's GPU runtime. It records a forward pass as a graph of launches, finishes the recording into a plan, and
-//! runs the plan's launches on a stream of the HIP runtime that the process has mapped. It depends on no ggml crate.
+//! runs the plan's launches on a stream of the process's one HIP runtime. It depends on no ggml crate.
 //!
 //! # Modules
 //!
 //! From a kernel to its launch:
-//! - `hip`: the HIP runtime's entry points, the device, and the one place that allocates device memory (`hip::alloc`).
+//! - `hip`: the HIP runtime, found or loaded (`hip::open`), its entry points, the device, and the one place that
+//!   allocates device memory (`hip::alloc`).
 //! - `kernels`: the code object that build.rs builds from `kernels-rs/gpu`, embedded and loaded once, and a launcher
 //!   per listed kernel. A launcher checks its arguments and returns the launch as a `Dispatch`; it issues nothing.
 //! - `funnel`: the one place that issues a `Dispatch`, and hands a product to its BLAS library.
@@ -387,8 +388,9 @@ pub(crate) mod tests {
                              "pub(super) unsafe fn lookup(hip: &Hip, module: *mut c_void, name: &[u8]) \
                               -> Result<Function, String> {",
                              "static GPU: OnceLock<Result<Gpu, String>> = OnceLock::new();",
-                             "pub fn load() -> Result<&'static Gpu, String> {", "GPU.get_or_init(|| {",
-                             "let hip = hip::get()?;", "let table = Table::load(hip)?;", "Ok(Gpu { hip, table })",
+                             "pub fn load() -> Result<&'static Gpu, String> {",
+                             "let hip = hip::get()?; // its Err, before a HIP runtime is loaded, is not kept",
+                             "GPU.get_or_init(|| {", "let table = Table::load(hip)?;", "Ok(Gpu { hip, table })",
                              "pub fn gpu() -> Result<&'static Gpu, String> {",
                              "let loaded = GPU.get().ok_or(\"the kernels are not loaded: the GPU backend loads them \
                               (Backend::new) before any \\"], "where kernels.rs names the loaded state");

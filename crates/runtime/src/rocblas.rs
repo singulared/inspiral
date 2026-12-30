@@ -1,6 +1,7 @@
 //! Dense linear layers call rocBLAS directly. As in Kyojin's hgemm.cu, `tune_in_model` times the available
 //! solutions for each shape. The library is opened from the HIP runtime's directory and the loader checks that
-//! the process still has just one HIP runtime. When launch capture is enabled, each GEMM produces one record.
+//! the process still has just one HIP runtime, and the BLAS libraries beside it (`hip::still_one`). When launch
+//! capture is enabled, each GEMM produces one record.
 //! Only this module calls `rocblas_gemm_ex` (checked by `one_funnel` in lib.rs).
 
 use std::collections::HashMap;
@@ -64,15 +65,14 @@ const RTLD_NOW: c_int = 2;
 fn load() -> Result<RocBlas, String> {
     let rt = hip::get()?;
     let dir = Path::new(&rt.path).parent().ok_or("the HIP runtime's directory")?;
-    let path = dir.join("librocblas.so.5").to_string_lossy().into_owned();
+    let path = dir.join(hip::ROCBLAS).to_string_lossy().into_owned();
     let c = CString::new(path.clone()).map_err(|e| e.to_string())?;
     let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW) };
     if h.is_null() {
         let e = unsafe { CStr::from_ptr(dlerror()) }.to_string_lossy().into_owned();
         return Err(format!("dlopen {path}: {e}"));
     }
-    let runtimes = hip::mapped();
-    if runtimes.len() != 1 { return Err(format!("{path} brought a second HIP runtime: {runtimes:?}")); }
+    hip::still_one(&path)?;
     let sym = |name: &str| -> Result<*mut c_void, String> {
         let n = CString::new(name).unwrap();
         let p = unsafe { dlsym(h, n.as_ptr()) };
@@ -115,6 +115,7 @@ pub const WORKSPACE: usize = 32 << 20;
 
 /// rocBLAS with its own handle (atomics off, the workspace fixed), resolved once (after the GPU `Backend` exists).
 pub fn get() -> Result<&'static RocBlas, String> {
+    hip::get()?; // its Err, before a HIP runtime is loaded, is not kept
     static RB: OnceLock<Result<RocBlas, String>> = OnceLock::new();
     RB.get_or_init(load).as_ref().map_err(|e| e.clone())
 }

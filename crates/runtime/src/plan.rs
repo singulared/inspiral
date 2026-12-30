@@ -2464,8 +2464,8 @@ mod tests {
     ///   (not their control flow: `?` in issue's loop, `ran.and` here); it waits for each of its copies before their
     ///   hash
     /// - Backend::new makes the checks' and the audit's memory, by its caller's ExecOpts, before any device work; then
-    ///   the kernels, the device (hip.rs's `device`) and the executor's stream, in that order. The allocation log's
-    ///   switch is read off `opts` in five fns and census's in two, each where its line is due
+    ///   HIP (`hip::open`), the kernels, the device (hip.rs's `device`) and the executor's stream, in that order. The
+    ///   allocation log's switch is read off `opts` in five fns and census's in two, each where its line is due
     #[test]
     fn every_finalizer_holds() {
         let code = non_test(concat!(include_str!("backend.rs"), include_str!("plan.rs"))).expect("their code");
@@ -2618,13 +2618,13 @@ mod tests {
         let issued = ["let ran = issue(i);", "ran.and(self.synced(\"hipStreamSynchronize (an audited launch)\"))?;",
                       &counted];
         // Backend::new's first statement: the memory of the checks and of the audit where its ExecOpts has them on,
-        // before the kernels load; then the device, the HIP runtime's, then the executor's stream
+        // before HIP is opened and the kernels load; then the device, the HIP runtime's, then the executor's stream
         let switched = ["let (effects, audit) = match opts.checks {",
                         "Checks::Effects => (Some(RefCell::default()), None),",
                         "(Some(RefCell::default()), Some(RefCell::new(Audit::new(plant, STAGE, HELD))))",
                         "if !prefer_gpu && !cfg!(any(test, feature = \"test-support\")) { \
                          return Err(\"backend init failed\".into()); }",
-                        "kernels::load()?;", "hip::device()?;",
+                        "hip::open(None)?;", "kernels::load()?;", "hip::device()?;",
                         "(hip.stream_create_with_flags)(&mut stream, hip::STREAM_NON_BLOCKING)"];
         // the toggle shift mode's alone, a reader's never; the vacated bytes' fill on the executor's stream
         let toggle = ["if self.opts.shift != Shift::Off {", "self.shift.set(self.shift.get() ^ SHIFT);",

@@ -83,8 +83,8 @@ static GPU: OnceLock<Result<Gpu, String>> = OnceLock::new();
 /// every entry that launches has them from its start, and a later call returns the same. The load logs the kernels
 /// line -- the code object's SHA256, the list's `ABI_HASH` and the variant -- the log's record of which kernels run.
 pub fn load() -> Result<&'static Gpu, String> {
+    let hip = hip::get()?; // its Err, before a HIP runtime is loaded, is not kept
     GPU.get_or_init(|| {
-        let hip = hip::get()?;
         let table = Table::load(hip)?;
         info!(sha256 = %SHA256, abi_hash = %format_args!("{ABI_HASH:#018x}"), variant = %VARIANT, "kernels");
         Ok(Gpu { hip, table })

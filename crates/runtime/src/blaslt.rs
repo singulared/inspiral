@@ -1,8 +1,8 @@
 //! hipBLASLt, the GEMM library of ROCm, for the dense linears at prefill: f16 weights × f16 activations
 //! with f32 output, the algorithm chosen by timing. Opened from the directory of the process's HIP runtime, so the
-//! loader checks that the process still has just one HIP runtime (src/hip.rs). When launch capture is enabled, each
-//! GEMM produces one record. `hipblasLtMatmul` is this file's alone, private (lib.rs's test `one_funnel`
-//! holds it).
+//! loader checks that the process still has just one HIP runtime, and the BLAS libraries beside it (src/hip.rs's
+//! `still_one`). When launch capture is enabled, each GEMM produces one record. `hipblasLtMatmul` is this file's
+//! alone, private (lib.rs's test `one_funnel` holds it).
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -94,15 +94,14 @@ const RTLD_GLOBAL: c_int = 0x100;
 fn load() -> Result<BlasLt, String> {
     let rt = hip::get()?;
     let dir = Path::new(&rt.path).parent().ok_or("the HIP runtime's directory")?;
-    let path = dir.join("libhipblaslt.so.1").to_string_lossy().into_owned();
+    let path = dir.join(hip::HIPBLASLT).to_string_lossy().into_owned();
     let c = CString::new(path.clone()).map_err(|e| e.to_string())?;
     let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
     if h.is_null() {
         let e = unsafe { std::ffi::CStr::from_ptr(dlerror()) }.to_string_lossy().into_owned();
         return Err(format!("dlopen {path}: {e}"));
     }
-    let runtimes = hip::mapped();
-    if runtimes.len() != 1 { return Err(format!("{path} brought a second HIP runtime: {runtimes:?}")); }
+    hip::still_one(&path)?;
     let sym = |name: &str| -> Result<*mut c_void, String> {
         let n = CString::new(name).unwrap();
         let p = unsafe { dlsym(h, n.as_ptr()) };
@@ -131,6 +130,7 @@ fn load() -> Result<BlasLt, String> {
 
 /// hipBLASLt, resolved once (after the GPU `Backend` exists).
 pub fn get() -> Result<&'static BlasLt, String> {
+    hip::get()?; // its Err, before a HIP runtime is loaded, is not kept
     static LT: OnceLock<Result<BlasLt, String>> = OnceLock::new();
     LT.get_or_init(load).as_ref().map_err(|e| e.clone())
 }

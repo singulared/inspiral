@@ -20,13 +20,13 @@ The published BF16 weights have not been run. The [development history](docs/his
 with ExLlamaV3, experiments with expert precision and the migration from ggml.
 
 The GPU runtime (`crates/runtime`) and its kernels (`kernels-rs`) are here. No model in this repository runs on them
-yet, and the runtime finds HIP only in a process that has already loaded it (see the plan).
+yet (see the plan).
 
 ## Plan
 
-The runtime and kernels first ran GLM-5.3-Flash in a separate engine. To run Qwen4 here, the runtime needs to load
-HIP itself and accept kernels from a model crate. The Qwen4 crate then needs a GPU graph and kernels for its
-operations, each checked against the CPU reference.
+The runtime and kernels first ran GLM-5.3-Flash in a separate engine. To run Qwen4 here, the runtime needs to accept
+kernels from a model crate. The Qwen4 crate then needs a GPU graph and kernels for its operations, each checked against
+the CPU reference.
 
 The CPU reference follows the published model description and configuration. Hugging Face transformers is used
 only as a test oracle: it supplies outputs for small random models. The MTP layer waits for a reference
@@ -133,8 +133,15 @@ need no GPU, and `HIP_VISIBLE_DEVICES=-1` keeps them off one:
 HIP_VISIBLE_DEVICES=-1 cargo test --manifest-path crates/runtime/Cargo.toml
 ```
 
-The crate links to no ROCm library. It uses the HIP library that the process has already loaded, and opens the BLAS
-libraries from the same directory when it needs them.
+The crate links to no ROCm library. A GPU backend uses the HIP library that the process has already loaded. If there is
+none, it opens hipBLASLt and uses the HIP library that comes with it, so that HIP fits ROCm's BLAS libraries. Without
+hipBLASLt it tries rocBLAS, then HIP alone, which is enough for the kernels. It looks where the dynamic linker looks,
+then in `/opt/rocm/lib`; a program can name another directory with `hip::open`. The BLAS libraries are opened from HIP's
+directory when they are needed. This test shows which libraries a system gives, without using a GPU:
+
+```sh
+cargo test --manifest-path crates/runtime/Cargo.toml open_finds_the_installed_rocm -- --ignored --nocapture
+```
 
 ## License
 
