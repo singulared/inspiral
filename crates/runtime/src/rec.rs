@@ -417,7 +417,7 @@ impl ExtKey {
     /// no persistent tensor's key, and one key a root of one producer. A panic for an id of 2^31 or more:
     /// Rec::import interns by key before imports_from looks, so a key wrapped onto another plan's would alias that
     /// plan's root silently. No process finishes 2^31 plans.
-    pub fn import(from: PlanId, root: Id) -> ExtKey {
+    pub(super) fn import(from: PlanId, root: Id) -> ExtKey {
         assert!(from.0 < 1 << 31, "ExtKey::import: {from:?} past the key's 31 bits");
         ExtKey((1 << 63) | ((from.0 as usize) << 32) | root.index())
     }
@@ -461,14 +461,34 @@ pub enum Mem {
 
 /// A root of another plan as an ordered plan reads it -- a rollback's planes and conv_in, a restore's: that plan, its
 /// key (`ExtKey::import`), its Desc and name, and where it lies in that plan's bytes, which `linked` adds to the
-/// producer's base. plan.rs's Plan::export makes one.
+/// producer's base. Its fields are private to the crate, where plan.rs's Plan::export alone makes one, so that it lies
+/// within the producer's bytes:
+///
+/// ```
+/// # use inspiral_runtime::{plan::Plan, rec::{Rec, Tn}};
+/// fn planes(r: &Rec, producer: &Plan, t: Tn) -> Result<Tn, String> {
+///     let i = producer.export(t)?;
+///     Ok(r.import(&i))
+/// }
+/// ```
+///
+/// One moved by hand would read what lies elsewhere:
+///
+/// ```compile_fail,E0616
+/// # use inspiral_runtime::{plan::Plan, rec::{Rec, Tn}};
+/// fn planes(r: &Rec, producer: &Plan, t: Tn) -> Result<Tn, String> {
+///     let mut i = producer.export(t)?;
+///     i.offs += 4096;
+///     Ok(r.import(&i))
+/// }
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Import {
-    pub from: PlanId,
-    pub key: ExtKey,
-    pub d: Desc,
-    pub offs: usize,
-    pub name: Name,
+    pub(super) from: PlanId,
+    pub(super) key: ExtKey,
+    pub(super) d: Desc,
+    pub(super) offs: usize,
+    pub(super) name: Name,
 }
 
 /// A node no launch makes, which the walk sends to its leaf list (ggml's op NONE).
@@ -510,7 +530,7 @@ const NO_EFF: [Eff; MAX_SRC] = [Eff::In; MAX_SRC];
 
 /// Where a launch's output lives.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Out {
+pub(super) enum Out {
     /// Fresh contiguous tensor owned by the plan
     New,
     /// in place on source k: copy's and set_rows' outputs, as ggml's in-place ops are
@@ -791,6 +811,22 @@ impl Planned {
 /// finish's, so a chunk recorded again in a warmed-up Rec allocates nothing, and planned again in a warmed-up Planned
 /// allocates only what the layout's own calls do: check_with's tree small blocks, its sorts and pack_into's being
 /// unstable (plan.rs's rec_walks_a_deep_chain counts them).
+///
+/// A launch is recorded by one of ops/'s builders. Each is unsafe: its caller answers for what the builder does not
+/// check, which differs from one to the next. `cast_f16` alone is safe: it checks where its launch reads.
+///
+/// ```
+/// # use inspiral_runtime::{ops::copy::cast, rec::{Rec, Tn}, tensor::Ty};
+/// unsafe fn copied(r: &Rec, x: Tn) -> Result<Tn, String> { unsafe { cast(r, x, Ty::F32) } }
+/// ```
+///
+/// The method that a builder records its node by is private to the crate, since it takes a launch of any shapes over
+/// any sources:
+///
+/// ```compile_fail,E0624
+/// # use inspiral_runtime::rec::Rec;
+/// let node = Rec::node;
+/// ```
 #[derive(Default)]
 pub struct Rec {
     inner: RefCell<Inner>,
@@ -1117,7 +1153,8 @@ impl Rec {
 
     /// `x` cast to f16, one node per source node, by the Rec's memo. For dense linears that read one activation: a memo
     /// hit anywhere else would make one node of what ggml has as two, and change the walk. A miss is copy.rs's
-    /// `cast_f16`, copy::cast's node through this Rec.
+    /// `cast_f16`, copy::cast's node through this Rec, or an Err for an `x` that reaches past its root or begins within
+    /// an element (`within_root`).
     pub fn cast_f16(&self, x: Tn) -> Result<Tn, String> {
         if let Some(&t) = self.inner.borrow().f16.get(&x) {
             return Ok(t);
@@ -1127,11 +1164,31 @@ impl Rec {
         Ok(t)
     }
 
+    /// Err unless `t`'s bytes, from its offset to its last element's end, lie within its root's, and begin at a whole
+    /// element. A view of a persistent tensor or of an import may reach past them, since a view is held to its count of
+    /// elements alone, at whatever offset and strides, and a plan's lives (`held_lives`) are those of its own roots.
+    /// For a `t` of a type of one element a block, whose strides its builder checks.
+    pub(super) fn within_root(&self, t: Tn) -> Result<(), String> {
+        let g = self.inner.borrow();
+        let (n, of) = (g.nodes[t.index()], g.nodes[root(&g.nodes, t).index()]);
+        let (offs, have) = (if let Mem::View { offs, .. } = n.mem { offs } else { 0 }, of.d.nbytes());
+        let end = n.d.checked_nbytes().and_then(|bytes| offs.checked_add(bytes));
+        if end.is_none_or(|end| end > have) {
+            let (ne, nb) = (n.d.ne, n.d.nb);
+            return Err(format!("ne {ne:?} at strides {nb:?}, {offs} B into '{}': past its {have} B", of.name));
+        }
+        // a plan's own roots, and its producer's, begin at whole elements (ALIGN)
+        let at = if let Mem::External(e) = of.mem { g.externals[e as usize].at.0.get() as usize } else { 0 };
+        if at.wrapping_add(offs) % n.d.ty.size() == 0 { return Ok(()); }
+        Err(format!("{offs} B into '{}' at {at:#x}: within an element of {:?}", of.name, n.d.ty))
+    }
+
     /// A launch's node, the ops/ builders': `lk`'s launch and params, of `ty` and shape `ne`, over `src` with what the
     /// launch does to each, named `name` unless it is empty, its memory as `out` says. Err where the declarations'
-    /// structure does not hold (`declared`). An `Out::Into`'s Ext must refer to a tensor that outlives the node.
+    /// structure does not hold (`declared`): shapes, types and strides are the builder's to check, or its caller's to
+    /// answer for. An `Out::Into`'s Ext must refer to a tensor that outlives the node.
     #[allow(clippy::too_many_arguments)]
-    pub fn node(&self, lk: Lk, ty: Ty, ne: &[i64], src: &[(Tn, Eff)], out: Out, dst: DstEff, name: &str)
+    pub(super) fn node(&self, lk: Lk, ty: Ty, ne: &[i64], src: &[(Tn, Eff)], out: Out, dst: DstEff, name: &str)
                 -> Result<Tn, String> {
         let n = self.launch(lk, ty, ne, src, out, dst, name)?;
         Ok(self.push(n))
@@ -1982,6 +2039,7 @@ mod tests {
                 Import, Io, Leaf, Life, Link, Lk, Mem, Name, Node, Op as NodeOp, Out, PlanId, Place, Planned, Rec, Ty,
                 ViewOp, MAX_SRC};
     use crate::corpus::tests::corpus_dir;
+    use crate::ops::copy;
     use crate::ops::LidParams;
     use crate::tests::non_test;
 
@@ -2831,6 +2889,46 @@ mod tests {
         let at = ["out.slots.extend(", call, "Fit::Short", "is not reachable"]
             .map(|t| finish.find(t).unwrap_or_else(|| panic!("finish: {t}")));
         assert!(at.is_sorted(), "finish's lives check: {at:?}");
+    }
+
+    /// The one safe way to a launch, `cast_f16`, over views of a persistent tensor of 64 f32 and of an import of as
+    /// many: whole, its last value alone and every other one are cast; one value past its end, by the stride and by the
+    /// offset, far past it, and a start within a value are refused, and no node recorded. finish takes a view past the
+    /// persistent tensor from an unsafe builder, whose caller answers for it
+    #[test]
+    fn a_safe_cast_stays_within_its_root() {
+        let r = Rec::new();
+        let w = r.external(&ext(0x10, Ty::F32, &[64], 0x8000, "w"));
+        let i = Import { from: PlanId(3), key: ExtKey::import(PlanId(3), Id(0)), d: Desc::new(Ty::F32, &[64]), offs: 0,
+                         name: Name::new("i") };
+        for (t, name) in [(w, "w"), (r.import(&i), "i")] {
+            let view = |rows: i64, step: usize, offs: usize| r.view_2d(t, 1, rows, step, offs).expect("a view");
+            for x in [t, view(64, 4, 0), view(1, 4, 252), view(1, 1 << 40, 252), view(32, 8, 4)] {
+                assert!(r.cast_f16(x).is_ok(), "{name}: {:?} within it", r.d(x));
+            }
+            // the last one's extent is more than a usize holds
+            for (rows, step, offs) in [(2, 256, 0), (32, 8, 8), (64, 1 << 30, 0), (2, 1 << 62, 0), (5, 1 << 62, 0)] {
+                let x = r.view_4d(t, [1, rows, 1, 1], [step, 4, 4], offs).expect("a view");
+                let nodes = r.inner.borrow().nodes.len();
+                let e = r.cast_f16(x).expect_err("past its end");
+                let end = format!("{offs} B into '{name}': past its 256 B");
+                assert!(e.starts_with("cast_f16: ") && e.ends_with(&end), "{e}");
+                assert_eq!(r.inner.borrow().nodes.len(), nodes, "no node");
+            }
+            for offs in [1, 2, 251] {
+                let e = r.cast_f16(view(1, 4, offs)).expect_err("within an element");
+                assert!(e.contains(&format!("{offs} B into '{name}' at ")) && e.ends_with("an element of F32"), "{e}");
+            }
+        }
+        // a persistent tensor's own address counts: half a f32 in, and a whole f16
+        let half = r.external(&ext(0x11, Ty::F32, &[8], 0x8002, "half"));
+        assert!(r.cast_f16(half).is_err() && r.cast_f16(r.view_1d(half, 7, 2).expect("a view")).is_ok());
+        assert!(r.cast_f16(r.external(&ext(0x12, Ty::F16, &[8], 0x8002, "h"))).is_ok());
+        let r = Rec::new();
+        let w = r.external(&ext(0x10, Ty::F32, &[64], 0x8000, "w"));
+        let wide = r.view_2d(w, 1, 64, 1 << 30, 0).expect("a view");
+        r.out(unsafe { copy::cast(&r, wide, Ty::F16) }.expect("a builder's"));
+        assert_eq!(r.finish(None, &mut Planned::default()), Ok(Fit::Fits));
     }
 
     /// The lives check's extent rule through finish: a launch's source a view_3d 256 B into x, its planes 640 B apart,

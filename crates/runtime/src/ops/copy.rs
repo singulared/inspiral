@@ -49,7 +49,13 @@ pub unsafe fn cast(ctx: &Rec, a: Tn, ty: Ty) -> Result<Tn, String> {
 /// `x` cast to f16, a node per call; Rec::cast_f16's memo makes the dense linears that read the same activation
 /// share its cast (ggml's `mul_mat` converts it once per linear). `cast` reads any strides, so no cont first.
 /// Rec::cast_f16's miss: `cast`'s node through `r`, recorded alone. It is here so that rec.rs's code holds no unsafe.
-pub(crate) fn cast_f16(r: &Rec, x: Tn) -> Result<Tn, String> { unsafe { cast(r, x, Ty::F16) } }
+/// Safe, since it checks where `cast`'s launch reads, which `cast` leaves to its caller.
+pub(crate) fn cast_f16(r: &Rec, x: Tn) -> Result<Tn, String> {
+    r.within_root(x).map_err(|e| format!("cast_f16: {e}"))?;
+    // SAFETY: `x`'s elements are whole ones within its root's bytes, and the output is a new tensor of the plan's, of
+    // as many elements
+    unsafe { cast(r, x, Ty::F16) }
+}
 
 /// ggml's `set_rows(a, b, idx)`: b's f32 rows (contiguous) into a (f32 or f16) at rows idx (i32 or i64; idx [b's rows,
 /// broadcast over b's dims 2 and 3]), converted to a's type (`kernels::set_rows`); in place on a, as ggml's is.

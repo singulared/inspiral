@@ -52,16 +52,16 @@ fn row_stride(ty: Ty, ne: &[i64; 4], nb: &[usize; 4]) -> Option<u32> {
     if bytes % 4 == 0 { u32::try_from(bytes / 4).ok() } else { None }
 }
 
-/// `row_stride` of a source where its launch is made, and Err where that is None: `Rec::node` makes nodes that no
-/// builder checked.
+/// `row_stride` of a source where its launch is made, and Err where that is None: checked again, after the builder, and
+/// for a test's node, which has none.
 fn stride_of(t: &T) -> Result<u32, String> {
     let stride = row_stride(t.ty, &t.ne, &t.nb);
     stride.ok_or_else(|| format!("rows of {:?} {:?} at strides {:?}, not one stride of whole floats", t.ty, t.ne, t.nb))
 }
 
 /// K, the bits of a weight, from the 16K words of a trellis's tile. Err for a count that is not 16K: a kernel would
-/// read a half rate (40 words) at the stride of the K below it. The builders refuse one too (weights.rs), but not for
-/// the nodes of `Rec::node`.
+/// read a half rate (40 words) at the stride of the K below it. The builders refuse one too (weights.rs), but a test's
+/// node has none.
 fn bits(trellis: &T) -> Result<u32, String> {
     let words = trellis.ne[0];
     let k = if words > 0 && words % 16 == 0 { u32::try_from(words / 16).ok() } else { None };

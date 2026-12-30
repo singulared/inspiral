@@ -449,6 +449,66 @@ pub(crate) mod tests {
         }
     }
 
+    /// No code outside the crate records a launch without `unsafe`, but by `Rec::cast_f16`, which checks first, nor
+    /// makes or changes an Import but by `Plan::export`. Held as text, since a `compile_fail` holds one case: rec.rs's
+    /// `node`, `Out`, `ExtKey::import` and each field of `Import` are the crate's alone; `node` is called in ops/
+    /// alone, each time in an `unsafe fn`, and the `launch` it calls by it alone; ops/ calls one builder in an `unsafe`
+    /// block, in copy.rs's `cast_f16`, and rec.rs, which has no `unsafe`, is the one file to name a builders' module;
+    /// an Import is made in plan.rs, once. Not seen here: a call that a macro spells, and a new `pub fn` that gives out
+    /// an Import which another fn made.
+    #[test]
+    fn launches_come_from_unsafe_builders() {
+        let sources: Vec<(String, String)> = crate_sources().into_iter().map(|(f, text)| {
+            let code = non_test(&text).unwrap_or_else(|e| panic!("{f}: {e}"));
+            (f, code.lines().filter(|l| !l.trim_start().starts_with("//")).map(|l| format!("{l}\n")).collect())
+        }).collect();
+        let code_of = |name: &str| sources.iter().find(|(f, _)| f == name).map_or("", |(_, code)| code.as_str());
+        let rec = code_of("rec.rs");
+        for private in ["    pub(super) fn node(&self, ", "pub(super) enum Out {",
+                        "    pub(super) fn import(from: PlanId, root: Id) -> ExtKey {"] {
+            assert_eq!(rec.matches(private).count(), 1, "the crate's alone: {private}");
+        }
+        let import = rec.split_once("pub struct Import {\n").and_then(|(_, t)| t.split_once("}\n")).expect("Import").0;
+        assert!(import.lines().count() == 5 && import.lines().all(|l| l.starts_with("    pub(super) ")), "{import}");
+        assert_eq!(words(rec, "unsafe").count(), 0, "rec.rs's unsafe code");
+        // a line that heads a fn: qualifiers alone before its `fn`
+        let heads = |l: &str| l.split_once("fn ").is_some_and(|(before, _)| {
+            before.split_whitespace().all(|w| ["unsafe", "const"].contains(&w) || w.starts_with("pub"))
+        });
+        // a path into the crate's `ops`, or its import
+        let into_ops = |l: &str| words(l, "ops").any(|at| {
+            !l[..at].ends_with("std::") && (l[at..].starts_with("ops::") || l.trim_start().starts_with("use "))
+        });
+        let (mut nodes, mut calls, mut named) = (0, Vec::new(), Vec::new());
+        for (f, code) in &sources {
+            let (f, mut head) = (f.as_str(), "");
+            for l in code.lines() {
+                if heads(l) { head = l; }
+                if l.contains(".node(") || words(l, "node").any(|at| l[..at].ends_with("::")) {
+                    assert!(f.starts_with("ops/") && head.contains("unsafe fn "), "{f}: a node in {head}");
+                    nodes += 1;
+                }
+                let makes = ["rec.rs", "plan.rs"].contains(&f) && (l.contains(".launch(") || l.contains("Import {"));
+                if f.starts_with("ops/") {
+                    if l.contains("unsafe {") { calls.push((f, l.trim())); }
+                } else if makes || into_ops(l) {
+                    named.push((f, l.trim()));
+                }
+            }
+        }
+        assert!(nodes >= 45, "the builders' nodes read: {nodes}");
+        assert_eq!(calls, [("ops/copy.rs", "unsafe { cast(r, x, Ty::F16) }")], "a builder called in ops/");
+        let checked = "    r.within_root(x).map_err(|e| format!(\"cast_f16: {e}\"))?;\n    unsafe { cast(r, x, ";
+        assert!(code_of("ops/copy.rs").contains(checked), "cast_f16 checks first");
+        assert_eq!(named, [("lk.rs", "use super::ops::{self, LidParams, Lower};"),
+                           ("lk.rs", "($f:ident) => { (ops::$f as Lower, stringify!($f)) };"),
+                           ("plan.rs", "Ok(Import { from: self.id, key: ExtKey::import(self.id, t), d: self.ctx.d(t), \
+                                        offs, name })"),
+                           ("rec.rs", "use super::ops::copy;"), ("rec.rs", "pub struct Import {"),
+                           ("rec.rs", "let n = self.launch(lk, ty, ne, src, out, dst, name)?;")],
+                   "who names the builders' modules, records a launch and makes an Import");
+    }
+
     /// The word env_ban looks for, spelled so that this file, which it reads whole, does not hold it
     const ENV: &str = concat!("en", "v");
 
