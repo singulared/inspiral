@@ -27,8 +27,10 @@
 //! byte to last, and not the elements' bytes. A view's bound reads its contiguous bytes and not its extent.
 //! `alloc_size` adds the padding of a quantized matrix's last row. `permute` takes ne and nb through `int`, as ggml
 //! does: an Err where that changes an ne or the stride of a dim whose ne is not 1, and ggml's value where it changes
-//! the stride of a dim of 1. Sizes, strides and offsets wrap past 2^64 as C's size_t does, in a debug build as in a
-//! release one; no real tensor comes near that, or near the 2^63 elements past which C's signed counts are undefined.
+//! the stride of a dim of 1. These sizes and the strides wrap past 2^64 as C's size_t does, in a debug build as in a
+//! release one. A tensor or a view whose contiguous bytes or offset would wrap is an Err (`packed_bytes`,
+//! `Desc::view_place`). No real tensor comes near that, or near the 2^63 elements past which C's signed counts are
+//! undefined.
 //! A stride that `permute` changes to one near 2^64 is a dim of 1's, which `nbytes` counts 0 times (a quantized dim 0
 //! once, over its block) and `contiguous` carries on times 1: no product overflows but where a later dim of more than
 //! 1 has that same stride, a negative one.
@@ -87,6 +89,27 @@ impl Place {
     #[cfg(test)]
     pub fn root(d: &Desc) -> Place { Place { root_bytes: d.nbytes(), offs: 0 } }
 }
+
+/// The most bytes a tensor may have, and the most the roots of one plan may have together: Rust's own limit for one
+/// allocation. Rounding a size up to ALIGN, its padding and a region's slack cannot wrap a size this far below 2^64.
+const MOST: usize = isize::MAX as usize;
+
+/// The bytes of a tensor of shape `ne` whose elements lie side by side: ggml_row_size of ne0 times the other dims
+/// (ggml.c:1824-1827). ggml's size_t wraps here, and a tensor that wraps passes for a small one. So this is an Err for
+/// a dim below 0, for more than MOST bytes, and where a product on the way passes 2^64: ne0's elements before their
+/// division by the block, then each dim in turn, a later dim of 0 or not.
+fn packed_bytes(ty: Ty, ne: [i64; 4]) -> Result<usize, String> {
+    let (size, block) = ty.block();
+    let dim = |n: i64| usize::try_from(n).ok();
+    let row = dim(ne[0]).and_then(|n| n.checked_mul(size)).map(|b| b / block);
+    let all = ne[1..].iter().fold(row, |all, &n| all?.checked_mul(dim(n)?));
+    all.filter(|&b| b <= MOST).ok_or_else(|| {
+        format!("a {ty:?} tensor of ne {ne:?}: a dim below 0, or bytes that wrap or are more than {MOST}")
+    })
+}
+
+/// The product of `ne`, None where it is past an i64
+fn count(ne: &[i64]) -> Option<i64> { ne.iter().try_fold(1i64, |all, &n| all.checked_mul(n)) }
 
 /// `ne` as 4 dims, those it does not name 1 (ggml_new_tensor_impl's { 1, 1, 1, 1 }, ggml.c:1853).
 fn padded(ne: &[i64]) -> [i64; 4] {
@@ -199,14 +222,14 @@ impl Desc {
 
     /// Where a tensor of shape `ne` lies `offs` bytes past `self`'s place, as ggml_new_tensor_impl places a view of
     /// `self` (ggml.c:1819-1829): in `self`'s root, at the offsets' sum. Err where ggml asserts its view bound (1829):
-    /// the view's contiguous bytes, ggml_row_size of ne0 times the other dims (1824-1827), not its extent, past the
-    /// root's end; never for a view of 0 bytes.
+    /// the view's contiguous bytes (`packed_bytes`), not its extent, past the root's end; never for a view of 0 bytes.
+    /// ggml adds the offsets and the bytes in size_t, so an offset just below 2^64 passes its bound and lies before
+    /// the root. Here a sum past 2^64 is an Err, and so are a dim below 0 and bytes that do not fit.
     fn view_place(&self, at: Place, ne: [i64; 4], offs: usize) -> Result<Place, String> {
-        let offs = at.offs.wrapping_add(offs);
-        let (size, block) = self.ty.block();
-        let row = size.wrapping_mul(ne[0] as usize) / block;
-        let data = ne[1..].iter().fold(row, |data, &n| data.wrapping_mul(n as usize));
-        if data != 0 && data.wrapping_add(offs) > at.root_bytes {
+        let data = packed_bytes(self.ty, ne)?;
+        let offs = at.offs.checked_add(offs)
+            .ok_or_else(|| format!("a view {offs} B past an offset of {} B: a sum past 2^64", at.offs))?;
+        if data != 0 && offs.checked_add(data).is_none_or(|end| end > at.root_bytes) {
             return Err(format!("a view of {data} B at {offs} in a root of {} B: past its end, which \
                                 ggml_new_tensor_impl asserts", at.root_bytes));
         }
@@ -254,7 +277,8 @@ impl Desc {
 
     /// ggml_reshape_1d..4d by `ne`'s length (ggml.c:3748-3820): the same elements as a fresh tensor of shape `ne` at
     /// `self`'s place, so the odd strides of `self`'s dims of 1 are not kept. Err where ggml asserts: `self` not
-    /// contiguous, another element count (3752-3753, 3770-3771, 3789-3790, 3809-3810), and the view bound.
+    /// contiguous, another element count (3752-3753, 3770-3771, 3789-3790, 3809-3810), and the view bound; and for a
+    /// count past an i64, which ggml's product wraps.
     pub fn reshape(&self, at: Place, ne: &[i64]) -> Result<(Desc, Place), String> {
         let dims = ne.len();
         if !(1..=4).contains(&dims) {
@@ -264,7 +288,9 @@ impl Desc {
             return Err(format!("a reshape of ne {:?}, nb {:?}, which is not contiguous: ggml_reshape_{dims}d asserts",
                                self.ne, self.nb));
         }
-        if self.ne.iter().product::<i64>() != ne.iter().product::<i64>() {
+        // two counts past an i64 are equal here: view_place refuses the bytes of such a shape, but for one with a dim
+        // of 0 after them, and then both have no element
+        if count(ne) != count(&self.ne) {
             return Err(format!("a reshape of {:?} to {ne:?}, another element count: ggml_reshape_{dims}d asserts",
                                self.ne));
         }
@@ -887,11 +913,13 @@ impl Rec {
         Id(nodes.len() as u32 - 1)
     }
 
-    /// A fresh tensor no launch makes, unnamed, of 1 to 4 dims: Err for another count, where Desc::new panics.
+    /// A fresh tensor no launch makes, unnamed, of 1 to 4 dims: Err for another count, where Desc::new panics, and for
+    /// a size that does not fit (`packed_bytes`).
     fn fresh(ty: Ty, ne: &[i64], leaf: Leaf) -> Result<Node, String> {
         if !(1..=4).contains(&ne.len()) {
             return Err(format!("a tensor of {} dims: ggml_new_tensor_impl asserts 1 to 4", ne.len()));
         }
+        packed_bytes(ty, padded(ne))?;
         Ok(Node { d: Desc::new(ty, ne), mem: Mem::Owned, op: Op::Leaf(leaf), src: [None; MAX_SRC], eff: NO_EFF,
                   dst: DstEff::Full, name: Name::default() })
     }
@@ -937,7 +965,7 @@ impl Rec {
     /// one-off placed past the unread input's Err has its slots; that Err's name is `input_name`'s, a feed's too.
     /// Its lives are held to its own tape and roles (`held_lives`, given the sinks' roots), after the slots and before
     /// both refusals: an Err where a life is cut or a launch's tensor passes its root's, which no refusal follows,
-    /// `out` the whole plan then too.
+    /// `out` the whole plan then too. An Err as well, and nothing in `out`, for roots of more than MOST bytes together.
     pub fn finish(&self, limit: Option<usize>, out: &mut Planned) -> Result<Fit, String> {
         let g = &mut *self.inner.borrow_mut();
         out.renew();
@@ -952,6 +980,13 @@ impl Rec {
             expand(nodes, marks, stack, t, out);
         }
         lives(nodes, marks, out);
+        // no end the layout adds up is past the sum of the sizes: where that fits, none of them wraps. Stricter than a
+        // limit on the need, which is less than the sum where roots take turns
+        if out.lives.iter().try_fold(0usize, |all, l| all.checked_add(l.size)).is_none_or(|all| all > MOST) {
+            let roots = out.lives.len();
+            out.renew();
+            return Err(format!("plan {:?}: its {roots} roots come to more than {MOST} B", out.id));
+        }
         tape(nodes, externals, marks, true, out);
         out.imports.extend_from_slice(imports);
         layout::pack_into(&out.lives, &mut out.layout, bufs);
@@ -1017,11 +1052,11 @@ impl Rec {
 
 /// The makers: each computes its node, what the ggml call its doc names would make, by Desc's functions: an Err where
 /// ggml asserts and, for `permute`, where ggml's trip through `int` would change an ne or the stride of a dim whose ne
-/// is not 1 (a dim of 1's takes ggml's value); then pushes it. Each is an Err for `leaf`, `input` and `reshape` at a
-/// rank ggml has no call for, which no caller passes, and for `node` where its doc says. Beside them the readers, `d`,
-/// `src`, `mem` and `ext`, which read a node of this Rec; the order pins, `pin` and `pins`, and the roles finish
-/// expands, `out`, `out_i32` and `sink`, the Rec's own; and `external` and `import`, the node of a tensor no maker
-/// made.
+/// is not 1 (a dim of 1's takes ggml's value); then pushes it. Each is an Err for a size or an offset that does not fit
+/// (`packed_bytes`), for `leaf`, `input` and `reshape` at a rank ggml has no call for, which no caller passes, and for
+/// `node` where its doc says. Beside them the readers, `d`, `src`, `mem` and `ext`, which read a node of this Rec; the
+/// order pins, `pin` and `pins`, and the roles finish expands, `out`, `out_i32` and `sink`, the Rec's own; and
+/// `external` and `import`, the node of a tensor no maker made.
 impl Rec {
     /// A fresh tensor no launch makes, of `ne`'s 1 to 4 dims: ggml_new_tensor_1d..4d (a launch's scratch).
     pub fn leaf(&self, ty: Ty, ne: &[i64]) -> Result<Tn, String> { Ok(self.push(Rec::fresh(ty, ne, Leaf::Scratch)?)) }
@@ -1232,11 +1267,13 @@ impl Rec {
     /// - `Into(e)`: the restore's kda_put: its own strides at `e`'s address, the plan's no more than `e`'s node is; a
     ///   node of its own, never `e`'s, so that two puts into one sink are two nodes, as two ggml structs are.
     ///
-    /// `node`'s node: Err where the declarations' structure does not hold (`declared`).
+    /// `node`'s node: Err where the declarations' structure does not hold (`declared`) and where the output's size does
+    /// not fit (`packed_bytes`).
     #[allow(clippy::too_many_arguments)]
     fn launch(&self, lk: Lk, ty: Ty, ne: &[i64], src: &[(Id, Eff)], out: Out, dst: DstEff, name: &str)
               -> Result<Node, String> {
         declared(name, ne, src, out, dst, |b| matches!(self.inner.borrow().nodes[b.index()].mem, Mem::View { .. }))?;
+        packed_bytes(ty, padded(ne)).map_err(|e| format!("{name}: {e}"))?;
         let mut d = Desc::new(ty, ne);
         let mem = match out {
             Out::New => Mem::Owned,
@@ -1409,8 +1446,8 @@ fn held_lives(p: &Planned, sunk: impl Iterator<Item = Link>) -> Result<(), Strin
             let Link::Owned(k) = p.links[x.root as usize] else { continue };
             let (l, bytes) = (p.lives[k as usize], Desc { ty: x.t.ty, ne: x.t.ne, nb: x.t.nb }.checked_nbytes());
             // an empty tensor touches no byte, whatever its offset (ggml's view bound passes one past an empty root);
-            // an extent ggml_nbytes wraps (None: a stride near 2^64 over a dim of more than 1) or an end past 2^64 (an
-            // offset view_place wrapped as ggml's size_t bound does) lies past every life
+            // an extent ggml_nbytes wraps (None: a stride near 2^64 over a dim of more than 1) or an end past 2^64
+            // lies past every life
             let past = bytes.is_none_or(|b| b > 0 && x.offs.checked_add(b).is_none_or(|e| e > l.size));
             if !(l.from..=l.to).contains(&i) || past {
                 let name = String::from_utf8_lossy(&p.tape.names[n]);
@@ -2014,11 +2051,11 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum Permuted { Exact, Wraps, Refused(&'static str) }
 
-    /// permute's round trip through `int` at its edges: an ne or an nb of 2^31 - 1, an ne of -2^31 and an nb of
-    /// 2^64 - 2^31 (a stride of -2^31 wrapped into size_t) go through unchanged; one past each, an ne or a stride at a
-    /// dim of 2, is an Err that says which, as for 2^32 + 8 at a dim of 2 (int's 8); a dim of 1's stride past them
-    /// comes out as int makes it: F32 [512, 2051, nt] has nb3 25,165,824 at nt 4096, sign-extended from [2^31, 2^32) at
-    /// nt 512, and its nbytes overflows nothing
+    /// permute's round trip through `int` at its edges: an ne or an nb of 2^31 - 1 and an nb of 2^64 - 2^31 (a stride
+    /// of -2^31 wrapped into size_t) go through unchanged; one past each, an ne or a stride at a dim of 2, is an Err
+    /// that says which, as for 2^32 + 8 at a dim of 2 (int's 8); a dim of 1's stride past them comes out as int makes
+    /// it: F32 [512, 2051, nt] has nb3 25,165,824 at nt 4096, sign-extended from [2^31, 2^32) at nt 512, and its nbytes
+    /// overflows nothing
     #[test]
     fn permute_truncation_by_hand() {
         const EDGE: i64 = 1 << 31;
@@ -2026,12 +2063,10 @@ mod tests {
         const WRAPPED: usize = (EDGE as usize).wrapping_neg();
         let axes = [1, 0, 2, 3];
         use Permuted::{Exact, Refused, Wraps};
-        // a root of 8 GiB and more: a descriptor holds no data; a view of ne0 0 has no bytes, so no bound
-        let cases: [(&[i64], &[Op], Permuted); 12] = [
+        // a root of 8 GiB and more: a descriptor holds no data
+        let cases: [(&[i64], &[Op], Permuted); 10] = [
             (&[EDGE + 4], &[Op::View4([1, EDGE - 1, 1, 1], [4, 4, 4], 0)], Exact),
             (&[EDGE + 4], &[Op::View4([1, EDGE, 1, 1], [4, 4, 4], 0)], Refused("int changes ne1")),
-            (&[64], &[Op::View4([0, -EDGE, 1, 1], [4, 4, 4], 0)], Exact),
-            (&[64], &[Op::View4([0, -EDGE - 1, 1, 1], [4, 4, 4], 0)], Refused("int changes ne1")),
             (&[64], &[Op::View4([2, 2, 1, 1], [EDGE as usize - 1, 8, 8], 0)], Exact),
             (&[64], &[Op::View4([2, 2, 1, 1], [EDGE as usize, 8, 8], 0)], Refused("the stride of dim 1 of 2")),
             (&[64], &[Op::View4([2, 1, 1, 1], [WRAPPED, 8, 8], 0)], Exact),
@@ -2121,20 +2156,93 @@ mod tests {
         }
     }
 
-    /// empty, contiguous and nbytes on views with a negative ne. A view whose contiguous bytes come to 0 in size_t is not held to
-    /// the bound: ne [0, -1], and [2, -2^61] (8 B rows times -2^61 wraps to 0) at rows 4 B apart. The second has no ne
-    /// of 0, so it is not empty, though an ne is below 0, and its nbytes is 0, not its extent, 2^63 + 4.
+    /// Offsets, dims and sizes at the edge of what fits, each beside the last one that does. Views and reshapes of the
+    /// root: an offset whose end or whose sum with the source's passes 2^64 (ggml's size_t wraps both, and the view
+    /// lies before the root), a dim below 0 (also [2, -2^61], whose bytes ggml wraps to 0, a view past no bound), bytes
+    /// that wrap to 48 and an element count that wraps to the root's 12. A view of 0 bytes is held to no bound, at the
+    /// root's end, past it and up to 2^64.
     #[test]
-    fn negative_ne_by_hand() {
-        let cases: [([i64; 2], usize, bool); 2] = [([0, -1], 16, true), ([2, -(1 << 61)], 4, false)];
+    fn views_that_do_not_fit_by_hand() {
+        const MAX: usize = usize::MAX;
+        let tail = Op::View1(8, 16);
+        let cases: [(&str, &[Op], bool); 17] = [
+            ("16 B up to the end", &[Op::View1(4, 32)], false),
+            ("16 B, 4 past the end", &[Op::View1(4, 36)], true),
+            ("16 B, their end at 2^64", &[Op::View1(4, MAX - 15)], true),
+            ("16 B, their end 4 past 2^64", &[Op::View1(4, MAX - 11)], true),
+            ("rows, 8 B before the root", &[Op::View2([2, 2], 16, MAX - 7)], true),
+            ("planes, 8 B before the root", &[Op::View3([1, 2, 2], [4, 8], MAX - 7)], true),
+            ("4 dims, 8 B before the root", &[Op::View4([1, 1, 2, 2], [4, 4, 8], MAX - 7)], true),
+            ("a view's view, up to the end", &[tail, Op::View1(4, 16)], false),
+            ("a view's view, 8 B back", &[tail, Op::View1(4, MAX - 7)], true),
+            ("a view's view, back past the root", &[tail, Op::View1(4, MAX - 23)], true),
+            ("0 B at the end", &[Op::View1(0, 48)], false),
+            ("0 B far past it", &[tail, Op::View1(0, MAX - 16)], false),
+            ("0 B at a sum of 2^64", &[tail, Op::View1(0, MAX - 15)], true),
+            ("no element of -1 rows", &[Op::View2([0, -1], 16, 0)], true),
+            ("-2^61 rows of 8 B", &[Op::View2([2, -(1 << 61)], 4, 0)], true),
+            ("2^64 + 48 B", &[Op::View2([(1 << 60) + 3, 4], 4, 0)], true),
+            ("a reshape to -4 x -3", &[Op::Reshape([-4, -3, 1, 1], 2)], true),
+        ];
         let root = Desc::new(Ty::F32, &ROOT);
-        for (ne, nb1, empty) in cases {
-            let (d, at) = ours(&root, Place::root(&root), Op::View2(ne, nb1, 0))
-                .unwrap_or_else(|e| panic!("{ne:?}: {e}"));
-            let nb2 = nb1.wrapping_mul(ne[1] as usize);
-            assert_eq!((d.ty, d.ne, d.nb), (Ty::F32, [ne[0], ne[1], 1, 1], [4, nb1, nb2, nb2]), "{ne:?}");
-            assert_eq!((d.empty(), d.nbytes(), at), (empty, 0, Place::root(&root)), "{ne:?}");
-            assert_eq!((d.contiguous(), d.contiguous_2()), (false, true), "{ne:?}");
+        for (name, ops, refused) in cases {
+            let (last, before) = ops.split_last().expect("an op");
+            let (d, at) = before.iter().try_fold((root, Place::root(&root)), |(d, at), &op| ours(&d, at, op))
+                .unwrap_or_else(|e| panic!("{name}, before its last op: {e}"));
+            let got = ours(&d, at, *last);
+            assert_eq!(got.is_err(), refused, "{name}: {got:?}");
+        }
+        // 2^64 + 12 elements, refused for their count and not for their bytes
+        let got = ours(&root, Place::root(&root), Op::Reshape([(1 << 62) + 3, 4, 1, 1], 2));
+        assert!(got.as_ref().is_err_and(|e| e.contains("another element count")), "{got:?}");
+        // a source no Rec makes: its own count is past an i64 too
+        let vast = Desc::new(Ty::F32, &[1 << 40, 1 << 40]);
+        let got = ours(&vast, Place::root(&vast), Op::Reshape([1 << 41, 1 << 39, 1, 1], 2));
+        assert!(got.as_ref().is_err_and(|e| e.contains("more than")), "{got:?}");
+    }
+
+    /// The roots a Rec makes, `leaf`'s, `input`'s and a launch's output, by their packed bytes: up to 2^63 - 1, which
+    /// for F32 is 2^61 - 1 elements, no dim below 0, and no product past 2^64 on the way there, as Q8_0's 34 B a block
+    /// times 2^60 elements before their division by 32. Past it a size wraps, at 2^64 - 4 B once it is rounded up to
+    /// ALIGN, and the plan's region is smaller than its tensors. Then a plan's roots together: 2^62 B and 128 less fit
+    /// beside each other, two of 2^62 B do not, though each does, and four, whose sum wraps to 0, do not either. After
+    /// that Err nothing is planned: a root's place is an Err too.
+    #[test]
+    fn roots_that_do_not_fit_are_refused() {
+        let cases: [(&[i64], bool); 11] = [
+            (&[(1 << 61) - 1], false),
+            (&[1 << 61], true),
+            (&[(1 << 62) - 1], true),
+            (&[(1 << 62) + 16], true),
+            (&[1 << 30, 1 << 30], false),
+            (&[1 << 30, 1 << 31], true),
+            (&[2, 1 << 20, 1 << 20, 1 << 20], true),
+            (&[0, 1 << 40, 1 << 40], false),
+            (&[4, 0, 3], false),
+            (&[-4], true),
+            (&[-4, -4], true),
+        ];
+        for (ne, refused) in cases {
+            let r = Rec::new();
+            let x = r.leaf(Ty::F32, &ROOT).expect("a root");
+            let node = r.node(Lk::Copy, Ty::F32, ne, &[(x, Eff::In)], Out::New, DstEff::Full, "y");
+            for (made, got) in [("leaf", r.leaf(Ty::F32, ne)), ("input", r.input(Ty::F32, ne)), ("node", node)] {
+                assert_eq!(got.is_err(), refused, "{made} {ne:?}: {got:?}");
+            }
+        }
+        for (ty, ne, refused) in [(Ty::Q8_0, 1 << 57, false), (Ty::Q8_0, 1 << 60, true), (Ty::F16, 1 << 61, false)] {
+            assert_eq!(Rec::new().leaf(ty, &[ne]).is_err(), refused, "{ty:?} {ne}");
+        }
+        let half = 1i64 << 60;
+        for (ne, fits) in [(&[half, half - 32][..], true), (&[half; 2], false), (&[half; 4], false)] {
+            let (r, mut p) = (Rec::new(), Planned::default());
+            let src: Vec<_> = ne.iter().map(|&n| (r.input(Ty::F32, &[n]).expect("an input"), Eff::In)).collect();
+            r.out(r.node(Lk::Copy, Ty::F32, &[0], &src, Out::New, DstEff::Full, "y").expect("y"));
+            let got = r.finish(None, &mut p);
+            let want = format!("plan {:?}: its {} roots come to more than {} B", p.id, ne.len() + 1, isize::MAX);
+            assert_eq!(got, if fits { Ok(Fit::Fits) } else { Err(want) }, "{ne:?}");
+            let at = p.resolve(0x1000, None).and_then(|()| r.place(&p, src[0].0).map(|_| ()));
+            assert_eq!((at.is_ok(), p.need() > 0), (fits, fits), "{ne:?}: its first root's place: {at:?}");
         }
     }
 
@@ -2727,8 +2835,7 @@ mod tests {
     /// The lives check's extent rule through finish: a launch's source a view_3d 256 B into x, its planes 640 B apart,
     /// its extent of 832 B past x's 1024 B where its contiguous 256 B are not (ggml's view bound passes it), refused,
     /// naming the launch and the bytes it touches from its offset; an output within a leaf of 64 B, 256 B of it,
-    /// refused; a view 8 B before an input, its end wrapped past 2^64 (view_place's bound passes it, as ggml's size_t
-    /// one does), refused in a debug build as in a release one, and so, as touching an extent ggml_nbytes wraps, views
+    /// refused; and so, as touching an extent ggml_nbytes wraps, in a debug build as in a release one, views
     /// of x whose extent nbytes wraps, at a stride over each dim (view_4d's; dim 0's a permute of dim 1's): two rows,
     /// the second 16 or 8 B before the first (2^64 - 16, at dim 1 also 2^64 - 8: a sum past 2^64, wrapped to 0 or 8; at
     /// dim 0 two elements 4 B apart backwards, 2^64 - 4, as its first term is 4 B: wrapped to 12), three 2^63 B apart
@@ -2752,12 +2859,14 @@ mod tests {
         r.out(r.node(Lk::Copy, Ty::F32, &[64], &[(g, Eff::Out)], Out::Within(0), DstEff::Full, "w").expect("w"));
         let (e, life) = (r.finish(None, &mut p), "owned root 0 (node 0) Life { size: 128, from: 0, to: 0 }");
         assert_eq!(e, Err(format!("lives: plan {:?}: launch 0 'w' at step 0 touches 256 B at 0: {life}", p.id)));
+        // two rows of 4 B, the second 8 B before the first and so 4 B before the root: an extent that fits, its end at
+        // 2^64
         let r = Rec::new();
-        let (x, at) = (r.input(Ty::F32, &[16]).expect("x"), usize::MAX - 7);
-        let v = r.view_1d(x, 4, at).expect("x's 16 B from 8 before it");
-        r.out(r.node(Lk::Copy, Ty::F32, &[4], &[(v, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
-        let (e, life) = (r.finish(None, &mut p), "owned root 0 (node 0) Life { size: 128, from: 0, to: 1 }");
-        assert_eq!(e, Err(format!("lives: plan {:?}: launch 0 'y' at step 1 touches 16 B at {at}: {life}", p.id)));
+        let v = r.input(Ty::F32, &[64]).and_then(|x| r.view_2d(x, 1, 2, usize::MAX - 7, 4)).expect("x's rows back");
+        r.out(r.node(Lk::Copy, Ty::F32, &[1, 2], &[(v, Eff::In)], Out::New, DstEff::Full, "y").expect("y"));
+        let (e, life) = (r.finish(None, &mut p), "owned root 0 (node 0) Life { size: 256, from: 0, to: 1 }");
+        let past = format!("lives: plan {:?}: launch 0 'y' at step 1 touches {} B at 4: {life}", p.id, usize::MAX - 3);
+        assert_eq!(e, Err(past));
         let m = usize::MAX;
         for (k, n, nb, wrapped) in [(1, 2, m - 15, 0), (1, 2, m - 7, 8), (1, 3, 1 << 63, 16), (2, 2, m - 15, 0),
                                     (2, 3, 1 << 63, 16), (3, 2, m - 15, 0), (3, 3, 1 << 63, 16), (0, 2, m - 3, 12),
