@@ -4,6 +4,7 @@ use std::error::Error;
 
 use inspiral_exl3::Linear;
 use inspiral_loader::{Checkpoint, Span, f32s};
+use ndarray::{Array2, ArrayView1};
 
 /// The rates that the kernels have, in bits per value.
 pub const RATES: [u32; 5] = [2, 3, 4, 5, 8];
@@ -125,6 +126,39 @@ pub fn distance(found: &[f64], expected: &[f64]) -> f64 {
     (error / expected.iter().map(|value| value * value).sum::<f64>()).sqrt()
 }
 
+/// The largest distance of a row from the same row of `expected`.
+pub fn furthest(found: &Array2<f32>, expected: &Array2<f32>) -> f64 {
+    assert_eq!(found.dim(), expected.dim());
+    let wide = |row: ArrayView1<'_, f32>| row.iter().map(|&value| f64::from(value)).collect::<Vec<_>>();
+    let rows = found.rows().into_iter().zip(expected.rows());
+    rows.map(|(found, expected)| distance(&wide(found), &wide(expected)))
+        // `max` would drop a NaN.
+        .fold(
+            0.0,
+            |max: f64, value| if value.is_nan() { f64::INFINITY } else { max.max(value) },
+        )
+}
+
+/// Below this a value has few bits left, or is 0 on the device. The formula's value is then small as well.
+const SMALL: f64 = 1e-36;
+
+/// The difference relative to `expected`, or 0 if both are too small to have one.
+pub fn relative(found: f32, expected: f64) -> f64 {
+    let found = f64::from(found);
+    if found.is_nan() {
+        return f64::INFINITY;
+    }
+    if found.abs() <= SMALL && expected.abs() <= SMALL {
+        return 0.0;
+    }
+    (found - expected).abs() / expected.abs()
+}
+
+/// The rows of `matrix`, one after another.
+pub fn packed(matrix: &Array2<f32>) -> Vec<f32> {
+    matrix.iter().copied().collect()
+}
+
 /// SplitMix64, so that every run has the same layers.
 pub struct Random(pub u64);
 
@@ -146,5 +180,21 @@ impl Random {
     fn scale(&mut self) -> f32 {
         let value = self.signed();
         value + 0.5_f32.copysign(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ndarray::Array2;
+
+    use super::{furthest, relative};
+
+    #[test]
+    fn a_difference_is_seen() {
+        assert_eq!(relative(f32::NAN, 1.0), f64::INFINITY);
+        assert_eq!(relative(0.0, 1e-3), 1.0);
+        assert_eq!(relative(1e-38, 2e-38), 0.0);
+        let row = |value| Array2::from_elem((1, 2), value);
+        assert_eq!(furthest(&row(f32::NAN), &row(1.0)), f64::INFINITY);
     }
 }

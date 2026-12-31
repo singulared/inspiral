@@ -54,6 +54,7 @@ A file name below without a directory is in `ggml/src/ggml-cuda/` for ggml and P
 | `elem.rs` | port and comparison, kernel by kernel | ggml: `unary.cu` (`swiglu_clamp`), `getrows.cu` (`k_get_rows`, Q8_0), `dsv4-hc.cu` (`dsv4_hc_post_f32`), `ssm-conv.cu` (`ssm_conv_f32`, then silu), `softmax.cu` (`soft_max_f32`), `cpy.cu`, `set-rows.cu` (`k_set_rows`), `scale.cu` and `convert.cu`. `kda_gate`, `add`, `hc_mean`, `indexer_pool` and `sel_expand` reproduce chains of ggml operations (comparison). `transpose`, `permute3` and `widen_h` are original. |
 | `sparse_attn.rs` | port of this project's own operation | The sparse attention that this project first wrote as a HIP operation in its fork of ggml. Its reductions are `gpu.rs`'s. |
 | `hc.rs` | design, comparison and original | ExLlamaV3: the design of Kyojin's mHC kernel (`exllamav3/exllamav3_ext/hc_mix.cu`): the Sinkhorn on 16 lanes of one wave, one lane per element of the comb, and partial sums before a finish. ggml: the arithmetic of the comb follows `dsv4_hc_comb_f32` (`dsv4-hc.cu`) in order (comparison), and the packed row is that of this project's own mix operation. The mix on the tensor cores is original. |
+| `residual.rs` | original | |
 | `wmma.rs` | original | The `v_wmma` lane layout is AMD's, from its ISA documentation. |
 | `lib.rs` | original and port | The entry points; most bodies call their module's kernel. ggml: `lid_scores_v`, the body of `lid_scores`, follows the block of `lightning_indexer_kernel_vec` (`lightning-indexer.cu`): 8 waves of 8 keys, Q and w staged in LDS, each wave's scores written back together with the mask. |
 
@@ -70,6 +71,7 @@ A file name below without a directory is in `ggml/src/ggml-cuda/` for ggml and P
 | `elem.rs` | design and comparison | ggml: the launch shapes of the kernels that `gpu/src/elem.rs` ports. |
 | `dsa.rs` | comparison and design | ggml: `sel_expand` and `indexer_pool` describe chains of ggml operations. The LDS offsets of `sparse_attn` follow this project's own operation; `sparse_attn_wmma` is original. |
 | `hc.rs` | comparison | ggml: the semantics of `dsv4_hc_post_f32`, and the packed row of this project's own mix operation. |
+| `residual.rs` | original | |
 | `legacy.rs` | design and comparison | ggml: the bitonic network of `argsort.cu`; rocPRIM's order; the EXL3 format. |
 
 ## `check/src`

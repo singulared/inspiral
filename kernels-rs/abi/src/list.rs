@@ -119,6 +119,17 @@ macro_rules! for_each_kernel {
         sp0: u32, sp1: u32, comb: $crate::In<f32>, sc0: u32, sc1: u32, sc2: u32, y: $crate::Out<f32>, d: u32, hc: u32,
         n: u32 }
 
+    // ---- gated residual ----
+    // inject null at the mixer after the last layer, whose rows then have no scales
+    gated_residual_down [gated_residual_down_r1, gated_residual_down_r8] {
+        x: $crate::In<f32>, norm: $crate::In<$crate::F16>, down: $crate::In<$crate::F16>,
+        inject: $crate::Maybe<$crate::F16>, y: $crate::Out<f32>, d: u32, rank: u32, nt: u32, eps: f32 }
+    gated_residual_up [gated_residual_up_r1, gated_residual_up_r8] {
+        x: $crate::In<f32>, norm: $crate::In<$crate::F16>, up: $crate::In<$crate::F16>, low: $crate::In<f32>,
+        y: $crate::Out<f32>, d: u32, rank: u32, nt: u32, row: u32 }
+    gated_residual_write [gated_residual_write] {
+        x: $crate::In<f32>, reads: $crate::In<f32>, out: $crate::In<f32>, y: $crate::Out<f32>, d: u32, row: u32 }
+
     // ---- KDA ----
     kda_conv_f32 [kda_conv_f32] {
         qkv: $crate::In<f32>, state: $crate::In<f32>, w: $crate::In<f32>, y: $crate::Out<f32>, ch: u32 }

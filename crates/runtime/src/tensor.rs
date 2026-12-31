@@ -55,4 +55,7 @@ impl T {
 
     /// The data where it is absent too: null.
     pub fn f32_or_null(&self) -> *const f32 { if self.is_none() { std::ptr::null() } else { self.f32() } }
+
+    /// `f32_or_null` for 16-bit elements.
+    pub fn u16_or_null(&self) -> *const u16 { if self.is_none() { std::ptr::null() } else { self.u16() } }
 }

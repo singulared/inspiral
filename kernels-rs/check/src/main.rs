@@ -1,5 +1,6 @@
 //! Launches kernels one at a time and holds their results to the CPU: the EXL3 kernels to a model of them, which
-//! decodes with `inspiral-exl3`, and those of Gated DeltaNet to their formulas and to the layer of `inspiral-qwen4`.
+//! decodes with `inspiral-exl3`, and those of Gated DeltaNet and of the gated residual to their formulas and to
+//! `inspiral-qwen4`.
 //!
 //! ```text
 //! inspiral-kernel-check CODE_OBJECT [--hip LIBRARY] [--pack FILE LAYER...]
@@ -10,6 +11,7 @@
 
 mod cases;
 mod delta_net;
+mod gated_residual;
 mod hip;
 mod model;
 
@@ -40,6 +42,9 @@ const LDS: u32 = 1 << 16;
 /// Values before and after each buffer that a kernel writes, which it must not touch.
 const GUARD: usize = 256;
 const MARK: u32 = 0x7fc0_dead;
+
+/// The result of one check: what it is, whether it is right, and what was measured.
+type Outcome = (String, bool, String);
 
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
@@ -133,7 +138,10 @@ fn run(arguments: Vec<String>) -> Result<usize, Box<dyn Error>> {
         worst > 0.1,
         format!("off by {worst:.1e}"),
     );
-    for (what, right, detail) in delta_net::check(&device)? {
+    for (what, right, detail) in delta_net::check(&device)?
+        .into_iter()
+        .chain(gated_residual::check(&device)?)
+    {
         report(what, right, detail);
     }
     println!("{:.1} s", start.elapsed().as_secs_f64());
@@ -193,6 +201,16 @@ impl<'a, T: Copy + Default + PartialEq> Guarded<'a, T> {
         }
         Ok(values.to_vec())
     }
+}
+
+/// A buffer for `len` floats, all marked: a value that no thread writes is a NaN.
+fn floats(device: &Device, len: usize) -> Result<Guarded<'_, u32>, HipError> {
+    Guarded::new(device, &vec![MARK; len], MARK)
+}
+
+/// The floats of a buffer after the kernel `id` wrote it.
+fn read(buffer: &Guarded<'_, u32>, id: KernelId) -> Result<Vec<f32>, Box<dyn Error>> {
+    Ok(buffer.read(id)?.into_iter().map(f32::from_bits).collect())
 }
 
 /// A weight that is not the model's.

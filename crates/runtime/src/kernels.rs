@@ -914,6 +914,60 @@ pub fn hc_post(x: *const c_void, res: *const f32, post: *const f32, comb: *const
     }
 }
 
+/// The gated residual's norm and its products with `down` and `inject`, which may be null (see `abi::gated_residual`):
+/// a packed row into y for each of `nt` tokens. For one token a kernel of its own, with the same bits.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_residual_down(x: *const f32, norm: *const u16, down: *const u16, inject: *const u16, y: *mut f32, d: u32,
+                           rank: u32, nt: u32, eps: f32) -> Result<Dispatch, String> {
+    use abi::gated_residual::{CHUNK, DOWN_BLOCK, DOWN_ROWS, LDS_BYTES, ROWS};
+    if d == 0 || rank == 0 || nt == 0 || d % CHUNK != 0 || rank % CHUNK != 0 {
+        return Err(format!("gated_residual_down: {nt} tokens of {d}, rank {rank}"));
+    }
+    let (id, rows) = match nt {
+        1 => (KernelId::gated_residual_down_r1, 1),
+        _ => (KernelId::gated_residual_down_r8, ROWS),
+    };
+    let groups = rank / DOWN_ROWS + if inject.is_null() { 0 } else { 1 };
+    let geom = Geom { grid: [groups, nt.div_ceil(rows), 1], block: DOWN_BLOCK, lds: LDS_BYTES };
+    let args = k::gated_residual_down::Args { x: In(x), norm: In(norm.cast()), down: In(down.cast()),
+                                              inject: Maybe(inject.cast()), y: Out(y), d, rank, nt, eps };
+    Dispatch::new(id, geom, &args, "gated_residual_down")
+}
+
+/// The input of a gated residual's block, y [d, nt], from `gated_residual_down`'s packed rows `low`, of `row` floats
+/// (see `abi::gated_residual`). For one token a kernel of its own, with the same bits.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_residual_up(x: *const f32, norm: *const u16, up: *const u16, low: *const f32, y: *mut f32, d: u32,
+                         rank: u32, nt: u32, row: u32) -> Result<Dispatch, String> {
+    use abi::gated_residual::{lds_up, BRANCHES, CHUNK, ROWS, UP_BLOCK, UP_ROWS};
+    let roots = row.checked_sub(rank).is_some_and(|n| n >= BRANCHES);
+    if d == 0 || rank == 0 || nt == 0 || rank % CHUNK != 0 || !roots {
+        return Err(format!("gated_residual_up: {nt} tokens of {d}, rank {rank} in rows of {row}"));
+    }
+    let (id, rows) = match nt {
+        1 => (KernelId::gated_residual_up_r1, 1),
+        _ => (KernelId::gated_residual_up_r8, ROWS),
+    };
+    let geom = Geom { grid: [d.div_ceil(UP_ROWS), nt.div_ceil(rows), 1], block: UP_BLOCK, lds: lds_up(rows) };
+    let args = k::gated_residual_up::Args { x: In(x), norm: In(norm.cast()), up: In(up.cast()), low: In(low), y: Out(y),
+                                            d, rank, nt, row };
+    Dispatch::new(id, geom, &args, "gated_residual_up")
+}
+
+/// The stream after a block, y [d, BRANCHES, nt]: x and in each branch `out` [d, nt] times its scale, the last values
+/// of `reads`' rows of `row` floats (see `abi::gated_residual`).
+#[allow(clippy::too_many_arguments)]
+pub fn gated_residual_write(x: *const f32, reads: *const f32, out: *const f32, y: *mut f32, d: u32, nt: u32, row: u32)
+                            -> Result<Dispatch, String> {
+    use abi::gated_residual::{BRANCHES, LDS_BYTES, WRITE_BLOCK};
+    if d == 0 || nt == 0 || row < 2 * BRANCHES {
+        return Err(format!("gated_residual_write: {nt} tokens of {d}, rows of {row}"));
+    }
+    let geom = Geom { grid: [d.div_ceil(WRITE_BLOCK), BRANCHES, nt], block: WRITE_BLOCK, lds: LDS_BYTES };
+    let args = k::gated_residual_write::Args { x: In(x), reads: In(reads), out: In(out), y: Out(y), d, row };
+    Dispatch::new(KernelId::gated_residual_write, geom, &args, "gated_residual_write")
+}
+
 /// The masked softmax (see `abi::softmax_rows`): `rows` rows of `ncols`, row r with mask row r / per_mask.
 #[allow(clippy::too_many_arguments)]
 pub fn softmax_rows(x: *const f32, mask: *const f32, y: *mut f32, rows: u32, ncols: u32, per_mask: u32,

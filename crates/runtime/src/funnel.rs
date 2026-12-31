@@ -677,8 +677,8 @@ mod tests {
         assert_eq!(seen.len(), N_KERNELS);
         assert!(seen.iter().enumerate().all(|(i, &id)| id as usize == i));
         // the fields a launcher's caller may pass null
-        assert_eq!(nullable, ["exl3_rot.pre", "exl3_rot.post", "exl3_rot.y", "exl3_rot.y16", "moe_combine.s",
-                              "sel_expand.cbase", "lid_select.cand"]);
+        assert_eq!(nullable, ["exl3_rot.pre", "exl3_rot.post", "exl3_rot.y", "exl3_rot.y16",
+                              "gated_residual_down.inject", "moe_combine.s", "sel_expand.cbase", "lid_select.cand"]);
     }
 
     /// exl3_rot as ops.rs launches it with no scales and an f32 output: three nulls, all Maybe or MaybeOut.

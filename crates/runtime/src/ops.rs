@@ -397,6 +397,31 @@ pub fn hc_post(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
                                       fits(r.ne[2])?, strides, x.ty == Ty::F16))
 }
 
+/// Each row of x once for each branch: permute3 with a stride of 0 between the branches.
+pub fn spread(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let x = &s[0];
+    lower_into(sink, kernels::permute3(x.f32(), d.f32_mut(), [fits(d.ne[0])?, fits(d.ne[1])?, fits(d.ne[2])?],
+                                       [1, 0, stride_of(x)?]))
+}
+
+pub fn gated_residual_down(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let (x, down) = (&s[0], &s[2]);
+    lower_into(sink, kernels::gated_residual_down(x.f32(), s[1].u16(), down.u16(), s[3].u16_or_null(), d.f32_mut(),
+                                                  fits(x.ne[0])?, fits(down.ne[1])?, fits(x.ne[2])?, real(p, 0)))
+}
+
+pub fn gated_residual_up(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let (up, low) = (&s[2], &s[3]);
+    lower_into(sink, kernels::gated_residual_up(s[0].f32(), s[1].u16(), up.u16(), low.f32(), d.f32_mut(),
+                                                fits(d.ne[0])?, fits(up.ne[0])?, fits(d.ne[1])?, fits(low.ne[0])?))
+}
+
+pub fn gated_residual_write(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let reads = &s[1];
+    lower_into(sink, kernels::gated_residual_write(s[0].f32(), reads.f32(), s[2].f32(), d.f32_mut(), fits(d.ne[0])?,
+                                                   fits(d.ne[2])?, fits(reads.ne[0])?))
+}
+
 pub fn moe_router(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let x = &s[0];
     let rows = product(&x.ne[1..])?;
@@ -578,6 +603,7 @@ pub mod kda;
 pub mod lid;
 pub mod dsa;
 pub mod hc;
+pub mod residual;
 pub mod blas;
 
 #[cfg(test)]
@@ -586,12 +612,12 @@ mod tests {
 
     use super::readers::launches;
 
-    /// The launches of this file, each a `pub fn` over a sink, an output, its sources and its params: 53, no name twice
+    /// The launches of this file, each a `pub fn` over a sink, an output, its sources and its params: 57, no name twice
     /// (a tape names a launch by it)
     #[test]
     fn every_launch_is_named_once() {
         let all = launches();
-        assert_eq!((all.len(), all.iter().collect::<BTreeSet<_>>().len()), (53, 53));
+        assert_eq!((all.len(), all.iter().collect::<BTreeSet<_>>().len()), (57, 57));
     }
 }
 
@@ -641,6 +667,8 @@ mod lk {
     use super::lid::{indexer_pool, lid, lid_wmma};
     use super::moe::{exl3_moe_down, exl3_moe_ffn_fits, exl3_moe_gemm, exl3_moe_gu, moe_combine, moe_router, Gu};
     use super::norm::{l2_norm, l2_norm_add_eps, layer_norm, rms_norm, rms_norm_gate, rms_norm_pair};
+    use super::residual::{gated_residual_mix, gated_residual_read, gated_residual_write, spread, Branches,
+                          GatedResidual, Mixer};
     use super::weights::{Exl3Dims, Exl3Matrix, Exl3Stack};
     use crate::SOURCES;
     use crate::exec::{Op as TapeOp, Step, NONE};
@@ -1142,6 +1170,76 @@ mod lk {
                    },
                    line: "gdn_gate p=80 d=F32[4239456,1,1,1][4,16957824,16957824,16957824] s0=x s1=dt_bias s2=a \
                           s3=beta v=- n=gdn_gate" },
+            Case { what: "spread of rows with gaps", run: Run::Here, lks: &[Lk::Spread], decl: NEW,
+                   call: |b| {
+                       let wide = b.t("wide", F32, &[51, 105]);
+                       let x = b.rows("x", wide, &[48, 3, 5, 7], 204, 8);
+                       spread(&b.r, x).map(|y| y.tensor())
+                   },
+                   line: "spread p=- d=F32[48,4,105,1][4,192,768,80640] s0=x v=- n=spread" },
+            Case { what: "spread of a chunk of Qwen4", run: Run::Here, lks: &[Lk::Spread], decl: NEW,
+                   call: |b| {
+                       let x = b.t("x", F32, &[2048, 1027]);
+                       spread(&b.r, x).map(|y| y.tensor())
+                   },
+                   line: "spread p=- d=F32[2048,4,1027,1][4,8192,32768,33652736] s0=x v=- n=spread" },
+            Case { what: "gated_residual_read", run: Run::Here,
+                   lks: &[Lk::GatedResidualDown { eps: 3e-6 }, Lk::GatedResidualUp], decl: NEW,
+                   call: |b| {
+                       let (x, w) = stream(b, 80, 32, 11, 3e-6)?;
+                       gated_residual_read(&b.r, x, &w).map(|(input, _)| input)
+                   },
+                   line: "gated_residual_up p=- d=F32[80,11,1,1][4,320,3520,3520] s0=x s1=norm s2=up \
+                          s3=(gated_residual_down p=9c534936 d=F32[40,11,1,1][4,160,1760,1760] s0=x s1=norm s2=down \
+                          s3=inject v=- n=gated_residual_down) v=- n=gated_residual_up" },
+            Case { what: "gated_residual_read of one token of Qwen4", run: Run::Here,
+                   lks: &[Lk::GatedResidualDown { eps: 1e-6 }, Lk::GatedResidualUp], decl: NEW,
+                   call: |b| {
+                       let (x, w) = stream(b, 2048, 256, 1, 1e-6)?;
+                       gated_residual_read(&b.r, x, &w).map(|(input, _)| input)
+                   },
+                   line: "gated_residual_up p=- d=F32[2048,1,1,1][4,8192,8192,8192] s0=x s1=norm s2=up \
+                          s3=(gated_residual_down p=bd378635 d=F32[264,1,1,1][4,1056,1056,1056] s0=x s1=norm s2=down \
+                          s3=inject v=- n=gated_residual_down) v=- n=gated_residual_up" },
+            Case { what: "gated_residual_read of a chunk of Qwen4", run: Run::Here,
+                   lks: &[Lk::GatedResidualDown { eps: 1e-6 }, Lk::GatedResidualUp], decl: NEW,
+                   call: |b| {
+                       let (x, w) = stream(b, 2048, 256, 1027, 1e-6)?;
+                       gated_residual_read(&b.r, x, &w).map(|(input, _)| input)
+                   },
+                   line: "gated_residual_up p=- d=F32[2048,1027,1,1][4,8192,8413184,8413184] s0=x s1=norm s2=up \
+                          s3=(gated_residual_down p=bd378635 d=F32[264,1027,1,1][4,1056,1084512,1084512] s0=x \
+                          s1=norm s2=down s3=inject v=- n=gated_residual_down) v=- n=gated_residual_up" },
+            Case { what: "gated_residual_mix", run: Run::Here,
+                   lks: &[Lk::GatedResidualDown { eps: 3e-6 }, Lk::GatedResidualUp], decl: NEW,
+                   call: |b| {
+                       let (x, _) = stream(b, 80, 32, 11, 3e-6)?;
+                       let w = mixer(b, 80, 32, 3e-6)?;
+                       gated_residual_mix(&b.r, x, &w)
+                   },
+                   line: "gated_residual_up p=- d=F32[80,11,1,1][4,320,3520,3520] s0=x s1=norm s2=up \
+                          s3=(gated_residual_down p=9c534936 d=F32[36,11,1,1][4,144,1584,1584] s0=x s1=norm s2=down \
+                          v=- n=gated_residual_down) v=- n=gated_residual_up" },
+            Case { what: "gated_residual_write", run: Run::Here,
+                   lks: &[Lk::GatedResidualDown { eps: 3e-6 }, Lk::GatedResidualWrite], decl: NEW,
+                   call: |b| {
+                       let ((x, w), out) = (stream(b, 272, 32, 15, 3e-6)?, b.t("out", F32, &[272, 3, 5]));
+                       let (_, site) = gated_residual_read(&b.r, x, &w)?;
+                       gated_residual_write(&b.r, site, out).map(|y| y.tensor())
+                   },
+                   line: "gated_residual_write p=- d=F32[272,4,15,1][4,1088,4352,65280] s0=x s1=(gated_residual_down \
+                          p=9c534936 d=F32[40,15,1,1][4,160,2400,2400] s0=x s1=norm s2=down s3=inject v=- \
+                          n=gated_residual_down) s2=out v=- n=gated_residual_write" },
+            Case { what: "gated_residual_write of a chunk of Qwen4", run: Run::Here,
+                   lks: &[Lk::GatedResidualDown { eps: 1e-6 }, Lk::GatedResidualWrite], decl: NEW,
+                   call: |b| {
+                       let ((x, w), out) = (stream(b, 2048, 256, 1027, 1e-6)?, b.t("out", F32, &[2048, 1027]));
+                       let (_, site) = gated_residual_read(&b.r, x, &w)?;
+                       gated_residual_write(&b.r, site, out).map(|y| y.tensor())
+                   },
+                   line: "gated_residual_write p=- d=F32[2048,4,1027,1][4,8192,32768,33652736] s0=x \
+                          s1=(gated_residual_down p=bd378635 d=F32[264,1027,1,1][4,1056,1084512,1084512] s0=x \
+                          s1=norm s2=down s3=inject v=- n=gated_residual_down) s2=out v=- n=gated_residual_write" },
             Case { what: "layer_norm", run: Run::Here, lks: &[Lk::LayerNorm { eps: 1e-5 }], decl: NEW,
                    call: |b| {
                        let (x, w, bias) = (b.t("x", F32, &[16, 3, 5, 7]), b.t("w", F32, &[8, 2]),
@@ -1958,6 +2056,20 @@ mod lk {
         exl3_moe_gemm(&b.r, x, ids, Exl3Stack::new(&b.r, trellis, suh, svh)?, v2)
     }
 
+    /// A stream of `rows` tokens of 4 branches of `d`, and a gated residual's weights of `rank`
+    fn stream(b: &mut Tensors, d: i64, rank: i64, rows: i64, eps: f32) -> Result<(Branches, GatedResidual), String> {
+        let (x, inject) = (b.t("x", F32, &[d, 4, rows]), b.t("inject", F16, &[4 * d, 4]));
+        let mixer = mixer(b, d, rank, eps)?;
+        Ok((Branches::new(&b.r, x)?, GatedResidual::new(&b.r, mixer, inject)?))
+    }
+
+    /// Those of a mixer
+    fn mixer(b: &mut Tensors, d: i64, rank: i64, eps: f32) -> Result<Mixer, String> {
+        let (norm, down) = (b.t("norm", F16, &[4 * d]), b.t("down", F16, &[4 * d, rank]));
+        let up = b.t("up", F16, &[rank, 4 * d]);
+        Mixer::new(&b.r, norm, down, up, eps)
+    }
+
     /// hc_mix over `nt` tokens of 4 streams of `d`, its params 1e-6, 2e-5 and 20 iterations; base's 24 over two dims
     unsafe fn mix(b: &mut Tensors, d: i64, nt: i64) -> Result<Tn, String> {
         let (x, fnw) = (b.t("x", F32, &[d, 4, nt]), b.t("fn", F16, &[4 * d, 24]));
@@ -2323,7 +2435,8 @@ mod lk {
         ];
         let safe = ["add", "scale", "mmv", "softmax_rows", "swiglu", "rms_norm", "rms_norm_gate", "l2_norm",
                     "l2_norm_add_eps", "layer_norm", "rms_norm_pair", "to_f16", "copy", "cast", "widen", "cont",
-                    "concat_rows", "gdn_gate"];
+                    "concat_rows", "gdn_gate", "spread", "gated_residual_read", "gated_residual_mix",
+                    "gated_residual_write"];
         let (mut found, mut builders, mut proved) = (Vec::new(), 0, Vec::new());
         for (f, text) in SOURCES.iter().filter(|(f, _)| f.starts_with("ops/")) {
             let mut doc: Vec<&str> = Vec::new();
@@ -2342,7 +2455,7 @@ mod lk {
                 doc.clear();
             }
         }
-        assert_eq!(builders, 54, "the builders read");
+        assert_eq!(builders, 58, "the builders read");
         assert_eq!(proved, safe, "the safe ones");
         assert_eq!(found.iter().map(|(f, _)| *f).collect::<Vec<_>>(), rules.map(|(f, _)| f), "who has a rule");
         for ((f, rule), (_, said)) in found.iter().zip(rules) {
@@ -2523,8 +2636,8 @@ mod lk {
             let down = Exl3Stack::new(r, down[0], down[1], down[2]).expect("down");
             (unsafe { exl3_moe_gu(r, x, ids, w, w) }.expect("a Gu"), down)
         };
-        let refused = |what: &str| format!("{what}: weights or a Gu of another recording, or of this Rec before it was \
-                                            cleared");
+        let refused = |what: &str| format!("{what}: weights, a Gu or a stream of another recording, or of this Rec \
+                                            before it was cleared");
         for (what, call) in calls {
             let (a, b) = (Rec::new(), Rec::new());
             let (given, m, s) = checked(&a);
@@ -2905,7 +3018,7 @@ mod lk {
             nb[dim - 1] = n as usize * ty.size();
             b.strided("rows", all, ne, nb)
         }
-        let calls: [(&str, Call); 45] = [
+        let calls: [(&str, Call); 51] = [
             ("elem::add: ", |b, n| { let x = b.t("x", F32, &[n]); add(&b.r, x, x) }),
             ("elem::scale: ", |b, n| { let x = b.t("x", F32, &[n]); scale(&b.r, x, 2.0) }),
             ("elem::swiglu: ", |b, n| { let x = b.t("x", F32, &[n]); swiglu(&b.r, x, x, 1.0) }),
@@ -3027,6 +3140,27 @@ mod lk {
                 let (x, y, v) = (apart(b, F32, [8, 2, 1, 1], 1, n), b.t("y", F32, &[8, 2]), b.t("v", F32, &[8]));
                 gdn_gate(&b.r, y, v, v, x, 2)
             }),
+            ("residual::spread: ", |b, n| { let x = b.t("x", F32, &[n]); spread(&b.r, x).map(|y| y.tensor()) }),
+            ("residual::spread: ", |b, n| { let x = b.t("x", F32, &[1, n]); spread(&b.r, x).map(|y| y.tensor()) }),
+            ("residual::spread: ", |b, n| {
+                let x = apart(b, F32, [8, 2, 1, 1], 1, n);
+                spread(&b.r, x).map(|y| y.tensor())
+            }),
+            // tokens, of the read and of the write
+            ("residual::gated_residual_read: ", |b, n| {
+                let ((x, w), out) = (stream(b, 16, 16, n, 1e-6)?, b.t("out", F32, &[16, n]));
+                let (_, site) = gated_residual_read(&b.r, x, &w)?;
+                gated_residual_write(&b.r, site, out).map(|y| y.tensor())
+            }),
+            // the four branches together, a multiple of 32; then the rank, of 8, and 8 floats more for a packed row
+            ("residual::Mixer: ", |b, n| {
+                let (x, w) = stream(b, (n & !31) / 4, 16, 1, 1e-6)?;
+                gated_residual_read(&b.r, x, &w).map(|(input, _)| input)
+            }),
+            ("residual::Mixer: ", |b, n| {
+                let (x, w) = stream(b, 16, (n & !7) - 8, 1, 1e-6)?;
+                gated_residual_read(&b.r, x, &w).map(|(input, _)| input)
+            }),
         ];
         for (i, (what, call)) in calls.into_iter().enumerate() {
             let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
@@ -3034,10 +3168,11 @@ mod lk {
             b.r.sink(y);
             let mut p = Planned::default();
             b.r.finish(None, &mut p).unwrap_or_else(|e| panic!("{i}, {what}{e}"));
-            let steps = p.tape().step_lines(0);
+            let steps: Vec<String> = (0..p.tape().ops.len()).flat_map(|op| p.tape().step_lines(op)).collect();
             let few = !steps.is_empty() && !steps.iter().any(|l| l.starts_with("refused"));
-            let along_x = [0, 1, 2, 3, 4, 5, 7, 10, 12, 17, 24, 28, 33, 34, 35, 38, 40, 41, 42].contains(&i);
-            let refused = steps.last().is_some_and(|l| l.ends_with("threads: more than a launch takes"));
+            let along_x =
+                [0, 1, 2, 3, 4, 5, 7, 10, 12, 17, 24, 28, 33, 34, 35, 38, 40, 41, 42, 45, 49, 50].contains(&i);
+            let refused = steps.iter().any(|l| l.ends_with("threads: more than a launch takes"));
             assert!(if along_x { refused } else { few }, "{i}, {what}{steps:?}");
             let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
             let over = call(&mut b, MOST + 1);
@@ -3047,7 +3182,8 @@ mod lk {
         // two rows of 2^32 floats, a float apart: a stride that fits, and a length that does not
         let (x, w) = (apart(&mut b, F32, [MOST + 1, 2, 1, 1], 1, 1), b.t("w", F32, &[MOST + 1]));
         for (what, y) in [("norm::rms_norm: ", rms_norm(&b.r, x, w, 1e-6)),
-                          ("norm::rms_norm_pair: ", rms_norm_pair(&b.r, x, w, x, w, 1e-6))] {
+                          ("norm::rms_norm_pair: ", rms_norm_pair(&b.r, x, w, x, w, 1e-6)),
+                          ("residual::spread: ", spread(&b.r, x).map(|y| y.tensor()))] {
             assert!(y.as_ref().is_err_and(|e| e.starts_with(what)), "{what}{y:?}");
         }
         let ext = |key, ty, at| {
@@ -3091,8 +3227,8 @@ mod lk {
         /// The four fields `f`0 to `f`3
         fn four(&self, f: &str) -> [u128; 4] { from_fn(|k| self.fields[format!("{f}{k}").as_str()]) }
 
-        /// What the kernels of the safe builders reach, as their text has it (kernels-rs/gpu's elem.rs, norm.rs and
-        /// mmv.rs): for each pointer the element past its last one; then the elements written
+        /// What the kernels of the safe builders reach, as their text has it (kernels-rs/gpu's elem.rs, norm.rs,
+        /// mmv.rs, kda.rs and residual.rs): for each pointer the element past its last one; then the elements written
         fn reach(&self) -> (Vec<(&'static str, u128)>, u128) {
             let v = |field: &str| self.fields[field];
             let ([gx, gy, gz], n) = (self.grid, self.fields.get("ncols").copied().unwrap_or_default());
@@ -3156,6 +3292,33 @@ mod lk {
                     (vec![("x", apart(rows, "x_stride") + heads), ("b", apart(rows, "b_stride") + heads),
                           ("dt_bias", heads), ("a", heads), ("y", all)], all)
                 }
+                "gated_residual_down_r1" | "gated_residual_down_r8" => {
+                    let (d, rank, nt) = (v("d"), v("rank"), v("nt"));
+                    let rows = if self.name.ends_with("r1") { 1 } else { 8 };
+                    // a wave has 4 rows, a lane 8 inputs of each 256 of a branch
+                    assert!(self.block == 32 && self.lds == 0 && d % 8 == 0 && rank % 8 == 0);
+                    let scales = if v("inject") == 0 { 0 } else { 4 };
+                    assert!(gx == (rank + scales) / 4 && (gy - 1) * rows < nt && nt <= gy * rows && gz == 1, "a block");
+                    let all = nt * (rank + 4 + scales);
+                    let inject = (scales > 0).then_some(("inject", 4 * d * scales));
+                    let read = [("x", nt * 4 * d), ("norm", 4 * d), ("down", 4 * d * rank), ("y", all)];
+                    (read.into_iter().chain(inject).collect(), all)
+                }
+                "gated_residual_up_r1" | "gated_residual_up_r8" => {
+                    let (d, rank, nt) = (v("d"), v("rank"), v("nt"));
+                    let rows = if self.name.ends_with("r1") { 1 } else { 8 };
+                    // 64 outputs a block, a sum for each, its 4 branches and each token
+                    assert!(self.block == 256 && self.lds == 64 * 4 * rows * 4);
+                    assert!(rank % 8 == 0 && v("row") >= rank + 4);
+                    assert!((gx - 1) * 64 < d && d <= gx * 64 && (gy - 1) * rows < nt && nt <= gy * rows && gz == 1);
+                    (vec![("x", nt * 4 * d), ("norm", 4 * d), ("up", 4 * d * rank),
+                          ("low", (nt - 1) * v("row") + rank + 4), ("y", nt * d)], nt * d)
+                }
+                "gated_residual_write" => {
+                    let (d, all) = (v("d"), gz * 4 * v("d"));
+                    assert!(self.block == 256 && (gx - 1) * 256 < d && d <= gx * 256 && gy == 4 && v("row") >= 8);
+                    (vec![("x", all), ("reads", gz * v("row")), ("out", gz * d), ("y", all)], all)
+                }
                 "softmax_rows" => {
                     assert!(self.block == 1024 && self.lds >= 256, "the waves' maxima, then their sums");
                     assert!(n <= 4096, "the block's threads, four times");
@@ -3216,6 +3379,17 @@ mod lk {
         }
     }
 
+    /// A mixer's weights of whole tensors for branches of `d`
+    fn mixer_of(r: &Rec, d: i64, rank: i64) -> Result<Mixer, String> {
+        let width = 4 * d;
+        Mixer::new(r, r.leaf(F16, &[width])?, r.leaf(F16, &[width, rank])?, r.leaf(F16, &[rank, width])?, 1e-6)
+    }
+
+    /// And a gated residual's
+    fn residual_of(r: &Rec, d: i64, rank: i64) -> Result<GatedResidual, String> {
+        GatedResidual::new(r, mixer_of(r, d, rank)?, r.leaf(F16, &[4 * d, 4])?)
+    }
+
     /// A tensor of `ty` and `ne`, whole or a view, permuted or not, its rows, planes and samples side by side, 8 or
     /// 16 B between them or, one time in eight, at one of `strides`. Err for what the recorder refuses
     fn drawn(r: &Rec, ty: Ty, ne: [i64; 4], strides: &[usize], below: &mut dyn FnMut(usize) -> usize)
@@ -3259,7 +3433,7 @@ mod lk {
         const BYTES: [usize; 16] = [0, 2, 4, 8, 12, 16, 32, 40, 64, 96, 4096, (1 << 34) - 8, (1 << 34) - 4, 1 << 34,
                                     (1 << 34) + 32, usize::MAX - 31];
         type Call = fn(&Rec, &[Tn], i64) -> Result<Tn, String>;
-        let builders: [(&str, Call); 18] = [
+        let builders: [(&str, Call); 22] = [
             ("add", |r, t, _| add(r, t[0], t[1])), ("scale", |r, t, _| scale(r, t[0], 2.0)),
             ("swiglu", |r, t, _| swiglu(r, t[0], t[1], 7.0)),
             ("softmax_rows", |r, t, n| softmax_rows(r, t[0], t[1], 1.0, n)), ("mmv", |r, t, _| mmv(r, t[0], t[1])),
@@ -3273,11 +3447,25 @@ mod lk {
             ("widen", |r, t, _| widen(r, t[0])), ("concat_rows", |r, t, _| concat_rows(r, t[0], t[1])),
             ("l2_norm_add_eps", |r, t, _| l2_norm_add_eps(r, t[0], 1e-6)),
             ("gdn_gate", |r, t, n| gdn_gate(r, t[0], t[1], t[2], t[3], n)),
+            ("spread", |r, t, _| spread(r, t[0]).map(|y| y.tensor())),
+            ("gated_residual_read", |r, t, n| {
+                let w = residual_of(r, r.d(t[0]).ne[0], 8 * (1 + n % 9))?;
+                gated_residual_read(r, Branches::new(r, t[0])?, &w).map(|(input, _)| input)
+            }),
+            ("gated_residual_mix", |r, t, n| {
+                let w = mixer_of(r, r.d(t[0]).ne[0], 16 * (1 + n % 5))?;
+                gated_residual_mix(r, Branches::new(r, t[0])?, &w)
+            }),
+            ("gated_residual_write", |r, t, n| {
+                let w = residual_of(r, r.d(t[0]).ne[0], 8 * (1 + n % 9))?;
+                let (_, site) = gated_residual_read(r, Branches::new(r, t[0])?, &w)?;
+                gated_residual_write(r, site, t[1]).map(|y| y.tensor())
+            }),
         ];
-        let mut launched = [0; 18];
-        for round in 0..108_000usize {
+        let mut launched = [0; 22];
+        for round in 0..132_000usize {
             let mut below = dice(round);
-            let (which, r) = (round % 18, Rec::new());
+            let (which, r) = (round % 22, Rec::new());
             let ne: [i64; 4] = from_fn(|k| match below(8) {
                 0 if k < 3 => DIMS[below(16)],
                 _ => [1, 2, 3, 4, 6, 8][below(6)],
@@ -3299,6 +3487,10 @@ mod lk {
                 13 => vec![(if below(4) == 0 { F16 } else { F32 }, [ne[0], ne[1], ne[2], [1, 1, 1, 2][below(4)]])],
                 14 => vec![(F16, ne)],
                 17 => vec![(F32, ne), (F32, row), (F32, row), (F32, [ne[0], ne[2], ne[1], ne[3]])],
+                18 => vec![(F32, ne)],
+                19 | 20 => vec![(F32, [16 * ne[0], 4, ne[1], 1])],
+                21 => vec![(F32, [16 * ne[0], 4, ne[1].saturating_mul(ne[2]), 1]),
+                           (F32, [16 * ne[0], ne[2], ne[1], 1])],
                 _ => vec![(F32, [ne[0], ne[1], 1, 1]), (F32, [ne[0], ne[2], 1, 1])],
             };
             let mut made: Vec<Tn> = Vec::new();
@@ -3313,24 +3505,28 @@ mod lk {
             r.sink(y);
             let mut p = Planned::default();
             if r.finish(None, &mut p).is_err() || p.tape().ops.is_empty() { continue; }
-            let (lines, mut written) = (p.tape().step_lines(0), 0);
-            for line in lines.iter().filter(|l| !l.starts_with("refused")) {
-                launched[which] += 1;
-                let launch = Launched::of(line);
-                let (reached, wrote) = launch.reach();
-                written += wrote;
-                assert!(launch.grid[0] * launch.block < 1 << 32, "{name}'s threads: {line}");
-                for (pointer, end) in reached {
-                    let (slot, offs) = launch.place(pointer);
-                    // the output's rows after a's, no other pointer's
-                    assert!(offs == 0 || (name, pointer) == ("concat_rows", "y"), "{name}'s {pointer}: {line}");
-                    let d = r.d(if slot == 1 { y } else { made[slot - 2] });
-                    let have = d.checked_nbytes().expect("an extent that fits") as u128;
-                    assert!(offs + end * d.ty.size() as u128 <= have, "{name}'s {pointer}, {end} of {d:?}: {line}");
+            for (i, op) in p.tape().ops.iter().enumerate() {
+                let (lines, mut written) = (p.tape().step_lines(i), 0);
+                let (to, from) = passed(&p, op);
+                for line in lines.iter().filter(|l| !l.starts_with("refused")) {
+                    launched[which] += 1;
+                    let launch = Launched::of(line);
+                    let (reached, wrote) = launch.reach();
+                    written += wrote;
+                    assert!(launch.grid[0] * launch.block < 1 << 32, "{name}'s threads: {line}");
+                    for (pointer, end) in reached {
+                        let (slot, offs) = launch.place(pointer);
+                        // the output's rows after a's, no other pointer's
+                        assert!(offs == 0 || (name, pointer) == ("concat_rows", "y"), "{name}'s {pointer}: {line}");
+                        let T { ty, ne, nb, .. } = if slot == 1 { to } else { from[slot - 2] };
+                        let d = Desc { ty, ne, nb };
+                        let have = d.checked_nbytes().expect("an extent that fits") as u128;
+                        assert!(offs + end * ty.size() as u128 <= have, "{name}'s {pointer}, {end} of {d:?}: {line}");
+                    }
                 }
+                if lines.iter().any(|l| l.starts_with("refused")) { continue; }
+                assert_eq!(written, to.nelements() as u128, "{name}'s output: {lines:?}");
             }
-            if lines.iter().any(|l| l.starts_with("refused")) { continue; }
-            assert_eq!(written, r.d(y).nelements() as u128, "{name}'s output: {lines:?}");
         }
         assert!(launched.iter().all(|&n| n > 300), "too few launches: {launched:?}");
     }
@@ -3673,6 +3869,43 @@ mod lk {
         assert!(softmax(4096, 4096).is_ok() && softmax(4097, 4097).is_err());
     }
 
+    /// The gated residual's launchers take one token to the kernels for one, and others to those for eight, at one
+    /// block for eight tokens or a part of them; they refuse a size of none, a d or a rank that the kernels do not
+    /// divide, and packed rows without the values that are read there
+    #[test]
+    fn a_gated_residual_is_launched_by_its_tokens() {
+        let (f, h) = (without_provenance_mut::<f32>(64), without_provenance_mut::<u16>(64));
+        let down = |inject, d, rank, nt| kernels::gated_residual_down(f, h, h, inject, f, d, rank, nt, 1e-6);
+        let up = |d, rank, nt, row| kernels::gated_residual_up(f, h, h, f, f, d, rank, nt, row);
+        let write = |d, nt, row| kernels::gated_residual_write(f, f, f, f, d, nt, row);
+        let text = |made: Result<Dispatch, String>| Step::Kernel(made.expect("a launch")).text();
+        for (nt, kernel, blocks, lds) in [(1, "r1", 1, 1024), (2, "r8", 1, 8192), (8, "r8", 1, 8192),
+                                          (9, "r8", 2, 8192), (1027, "r8", 129, 8192)] {
+            for (inject, groups) in [(null_mut(), 64), (h, 65)] {
+                let made = text(down(inject.cast_const(), 2048, 256, nt));
+                let want = format!("gated_residual_down_{kernel} grid {groups}x{blocks}x1 block 32 lds 0 ");
+                assert!(made.starts_with(&want), "{made}");
+            }
+            let made = text(up(2048, 256, nt, 264));
+            let want = format!("gated_residual_up_{kernel} grid 32x{blocks}x1 block 256 lds {lds} ");
+            assert!(made.starts_with(&want), "{made}");
+            let made = text(write(2048, nt, 264));
+            assert!(made.starts_with(&format!("gated_residual_write grid 8x4x{nt} block 256 lds 0 ")), "{made}");
+        }
+        for (d, rank, nt) in [(0, 256, 1), (2048, 0, 1), (2048, 256, 0), (2044, 256, 1), (2048, 252, 1)] {
+            assert!(down(h, d, rank, nt).is_err_and(|e| e.starts_with("gated_residual_down: ")), "{d} {rank} {nt}");
+        }
+        for (d, rank, nt, row) in [(0, 256, 1, 264), (2048, 0, 1, 264), (2048, 256, 0, 264), (2048, 252, 1, 264),
+                                   (2048, 256, 1, 259), (2048, 256, 1, 255)] {
+            let made = up(d, rank, nt, row);
+            assert!(made.is_err_and(|e| e.starts_with("gated_residual_up: ")), "{d} {rank} {nt} {row}");
+        }
+        assert!(up(2048, 256, 1, 260).is_ok(), "rows without scales");
+        for (d, nt, row) in [(0, 1, 264), (2048, 0, 264), (2048, 1, 7)] {
+            assert!(write(d, nt, row).is_err_and(|e| e.starts_with("gated_residual_write: ")), "{d} {nt} {row}");
+        }
+    }
+
     /// The conditions that a safe builder's proof rests on, each broken alone: the builder refuses it, and takes the
     /// same tensors as they should be
     #[test]
@@ -3708,7 +3941,16 @@ mod lk {
                                    plain(F32, [9, 5, 1, 1]), plain(F32, [8, 5, 2, 1]), plain(F32, [8, 5, 1, 2]),
                                    plain(F32, [8, 0, 1, 1]), (F32, rows.1, Rows([34, 170, 170])),
                                    (F32, rows.1, Steps([6, 48, 240]))].map(|t| (k, t));
-        let tables: [Table; 24] = [
+        // the stream of 6 tokens, norm, down, up, inject and a block's output: d 16, rank 32
+        let site = [plain(F32, [16, 4, 6, 1]), plain(F16, [64, 1, 1, 1]), plain(F16, [64, 32, 1, 1]),
+                    plain(F16, [32, 64, 1, 1]), plain(F16, [64, 4, 1, 1]), plain(F32, [16, 6, 1, 1])];
+        let residual: Call = |r, t| {
+            let x = Branches::new(r, t[0])?;
+            let w = GatedResidual::new(r, Mixer::new(r, t[1], t[2], t[3], 1e-6)?, t[4])?;
+            let (_, site) = gated_residual_read(r, x, &w)?;
+            gated_residual_write(r, site, t[5]).map(|y| y.tensor())
+        };
+        let tables: [Table; 30] = [
             ("copy::to_f16: ", |r, t| to_f16(r, t[0]), &[x],
              &[&[(0, plain(I32, x.1)), (0, half), (0, plain(F32, [8, 6, 2, 2]))][..], &cut(0)].concat()),
             ("copy::copy: ", |r, t| copy(r, t[0], t[1]), &[x, other],
@@ -3777,6 +4019,36 @@ mod lk {
                &vectors(1), &vectors(2)].concat()),
             ("kda::gdn_gate: ", |r, t| gdn_gate(r, t[0], t[1], t[1], t[0], 4), &[x, w],
              &[(0, plain(F32, [8, 0, 1, 1])), (0, plain(F32, [0, 6, 2, 1]))]),
+            ("residual::spread: ", |r, t| spread(r, t[0]).map(|y| y.tensor()), &[x],
+             &[(0, plain(I32, x.1)), (0, plain(F16, x.1)), (0, uneven), (0, odd), (0, loose),
+               (0, plain(F32, [8, 0, 2, 1])), (0, plain(F32, [0, 6, 2, 1]))]),
+            ("residual::Branches: ", residual, &site,
+             &[(0, plain(I32, site[0].1)), (0, plain(F16, site[0].1)), (0, plain(F32, [16, 3, 6, 1])),
+               (0, plain(F32, [16, 5, 6, 1])), (0, plain(F32, [16, 4, 6, 2])), (0, plain(F32, [16, 4, 0, 1])),
+               (0, plain(F32, [0, 4, 6, 1])), (0, plain(F32, [64, 6, 1, 1])),
+               (0, (F32, site[0].1, Rows([68, 272, 1632]))), (0, (F32, site[0].1, Rows([64, 260, 1560]))),
+               (0, (F32, site[0].1, Steps([8, 128, 512])))]),
+            ("residual::Mixer: ", residual, &site,
+             &[(1, plain(F32, site[1].1)), (1, plain(I16, site[1].1)), (1, plain(F16, [63, 1, 1, 1])),
+               (1, plain(F16, [65, 1, 1, 1])), (1, plain(F16, [128, 1, 1, 1])), (1, plain(F16, [16, 4, 1, 1])),
+               (1, (F16, site[1].1, Steps([4, 256, 256]))), (2, plain(F32, site[2].1)), (2, plain(I16, site[2].1)),
+               (2, plain(F16, [64, 31, 1, 1])), (2, plain(F16, [64, 48, 1, 1])), (2, plain(F16, [64, 32, 2, 1])),
+               (2, plain(F16, [128, 32, 1, 1])), (2, plain(F16, [32, 64, 1, 1])),
+               (2, (F16, site[2].1, Rows([130, 4160, 4160]))), (3, plain(F32, site[3].1)), (3, plain(I16, site[3].1)),
+               (3, plain(F16, [32, 63, 1, 1])), (3, plain(F16, [16, 64, 1, 1])), (3, plain(F16, [64, 32, 1, 1])),
+               (3, plain(F16, [32, 64, 1, 2])), (3, (F16, site[3].1, Rows([66, 4224, 4224])))]),
+            ("residual::GatedResidual: ", residual, &site,
+             &[(4, plain(F32, site[4].1)), (4, plain(I16, site[4].1)), (4, plain(F16, [64, 3, 1, 1])),
+               (4, plain(F16, [64, 5, 1, 1])), (4, plain(F16, [128, 4, 1, 1])), (4, plain(F16, [4, 64, 1, 1])),
+               (4, plain(F16, [64, 4, 2, 1])), (4, (F16, site[4].1, Rows([130, 520, 520])))]),
+            // a stream of another d, whole
+            ("residual::gated_residual_read: ", residual, &site,
+             &[(0, plain(F32, [32, 4, 6, 1])), (0, plain(F32, [8, 4, 6, 1]))]),
+            ("residual::gated_residual_write: ", residual, &site,
+             &[(5, plain(F16, site[5].1)), (5, plain(I32, site[5].1)), (5, plain(F32, [16, 5, 1, 1])),
+               (5, plain(F32, [16, 7, 1, 1])), (5, plain(F32, [17, 6, 1, 1])), (5, plain(F32, [32, 3, 1, 1])),
+               (5, plain(F32, [8, 12, 1, 1])), (5, (F32, site[5].1, Rows([68, 408, 408]))),
+               (5, (F32, site[5].1, Steps([8, 128, 768])))]),
         ];
         let tensor = |r: &Rec, (ty, ne, how): Tensor| match how {
             Packed => r.leaf(ty, &ne),
@@ -3821,6 +4093,92 @@ mod lk {
         }
         for (per_mask, builds) in [(6, true), (12, true), (4, false), (5, false), (0, false), (-6, false)] {
             assert_eq!(softmax_rows(&r, x, m, 1.0, per_mask).is_ok(), builds, "12 rows, {per_mask} a row of 2 masks");
+        }
+        // weights that fit one another, of a d or a rank that the kernels do not divide, or of none
+        for (d, rank, builds) in [(8, 8, true), (24, 16, true), (48, 80, true), (12, 16, false), (17, 16, false),
+                                  (16, 4, false), (16, 20, false), (0, 16, false), (16, 0, false)] {
+            assert_eq!(mixer_of(&r, d, rank).is_ok(), builds, "a mixer of {d}, rank {rank}");
+        }
+        for (eps, builds) in [(1e-6, true), (0.0, false), (-1e-6, false), (f32::NAN, false), (f32::INFINITY, false)] {
+            let t = |ne: &[i64]| r.leaf(F16, ne).expect("a leaf");
+            assert_eq!(Mixer::new(&r, t(&[64]), t(&[64, 16]), t(&[16, 64]), eps).is_ok(), builds, "eps {eps}");
+        }
+    }
+
+    /// A stream, its site and the weights are of the recording they were made in, as `checked` weights are: none goes
+    /// into another recording, nor into the same Rec cleared
+    #[test]
+    fn a_stream_stays_in_its_recording() {
+        let refused = |what: &str| format!("residual::{what}: weights, a Gu or a stream of another recording, or of \
+                                            this Rec before it was cleared");
+        let (a, b) = (Rec::new(), Rec::new());
+        let stream = |r: &Rec| Branches::new(r, r.leaf(F32, &[16, 4, 3]).expect("a leaf")).expect("a stream");
+        let mixer = |r: &Rec| mixer_of(r, 16, 16).expect("a mixer");
+        let w = |r: &Rec| residual_of(r, 16, 16).expect("weights");
+        let out = |r: &Rec| r.leaf(F32, &[16, 3]).expect("a leaf");
+        let read = |r: &Rec, x, w: &GatedResidual| gated_residual_read(r, x, w).map(|_| ());
+        let mix = |r: &Rec, x, w: &Mixer| gated_residual_mix(r, x, w).map(|_| ());
+        let write = |r: &Rec, site, out| gated_residual_write(r, site, out).map(|_| ());
+        let site = |r: &Rec| gated_residual_read(r, stream(r), &w(r)).expect("a read").1;
+        assert_eq!(read(&a, stream(&a), &w(&a)), Ok(()));
+        assert_eq!(mix(&a, stream(&a), &mixer(&a)), Ok(()));
+        assert_eq!(write(&a, site(&a), out(&a)), Ok(()));
+        // each of the two of another recording, the other of this one
+        for (x, weights) in [(stream(&b), w(&a)), (stream(&a), w(&b))] {
+            assert_eq!(read(&a, x, &weights), Err(refused("gated_residual_read")));
+        }
+        for (x, weights) in [(stream(&b), mixer(&a)), (stream(&a), mixer(&b))] {
+            assert_eq!(mix(&a, x, &weights), Err(refused("gated_residual_mix")));
+        }
+        assert_eq!(write(&a, site(&b), out(&a)), Err(refused("gated_residual_write")));
+        let inject = a.leaf(F16, &[64, 4]).expect("a leaf");
+        let made = GatedResidual::new(&a, mixer(&b), inject).map(|_| ());
+        assert_eq!(made, Err(refused("GatedResidual")));
+        // after a clear, with as many tensors at the same places as before it
+        let (x, weights, before) = (stream(&a), w(&a), site(&a));
+        a.clear();
+        let (_, _, _) = (stream(&a), w(&a), site(&a));
+        assert_eq!(read(&a, x, &w(&a)), Err(refused("gated_residual_read")));
+        assert_eq!(read(&a, stream(&a), &weights), Err(refused("gated_residual_read")));
+        assert_eq!(write(&a, before, out(&a)), Err(refused("gated_residual_write")));
+    }
+
+    /// Qwen4's stream from the embedding to the output head, over two blocks and 9 tokens: each read is of what the
+    /// write before it left, a write goes into the stream its block read, at the scales of that read, and adds that
+    /// block's output, and the last mixer, which has no `inject`, reads the last write's
+    #[test]
+    fn a_stream_goes_from_block_to_block() {
+        let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+        let embedding = b.t("embedding", F32, &[2048, 9]);
+        let mut x = spread(&b.r, embedding).expect("a stream");
+        for _ in 0..2 {
+            let w = residual_of(&b.r, 2048, 256).expect("weights");
+            let (input, site) = gated_residual_read(&b.r, x, &w).expect("a read");
+            let out = scale(&b.r, input, 0.5).expect("a block");
+            x = gated_residual_write(&b.r, site, out).expect("a write");
+        }
+        let y = gated_residual_mix(&b.r, x, &mixer_of(&b.r, 2048, 256).expect("weights")).expect("a vector a token");
+        b.r.sink(y);
+        let mut p = Planned::default();
+        b.r.finish(None, &mut p).expect("a plan");
+        let ops = &p.tape().ops;
+        let names: Vec<&str> = ops.iter().map(|op| op.lk.name()).collect();
+        let block = ["gated_residual_down", "gated_residual_up", "scale", "gated_residual_write"];
+        let want = [&["spread"][..], &block, &block, &block[..2]].concat();
+        assert_eq!(names, want);
+        // each op's sources that a launch made, by the launch
+        let maker = |j: u32| ops.iter().position(|op| op.dst == j);
+        let made: Vec<Vec<usize>> = ops.iter().map(|op| op.srcs.iter().filter_map(|&j| maker(j)).collect()).collect();
+        let want: [&[usize]; 11] =
+            [&[], &[0], &[0, 1], &[2], &[0, 1, 3], &[4], &[4, 5], &[6], &[4, 5, 7], &[8], &[8, 9]];
+        assert_eq!(made, want);
+        let lines: Vec<String> = (0..ops.len()).flat_map(|op| p.tape().step_lines(op)).collect();
+        assert_eq!(lines.len(), 11);
+        for (i, fields) in [(0, "8x4x9 n0=0x800 n1=0x4 s0=0x1 s1=0x0 s2=0x800"), (1, "65x2x1 rank=0x100 nt=0x9"),
+                            (2, "32x2x1 rank=0x100 nt=0x9 row=0x108"), (4, "8x4x9 d=0x800 row=0x108"),
+                            (9, "64x2x1 inject=0x0"), (10, "32x2x1 row=0x104")] {
+            let words: Vec<&str> = lines[i].split(' ').collect();
+            assert!(fields.split(' ').all(|f| words.contains(&f)), "{fields}: {}", lines[i]);
         }
     }
 

@@ -16,9 +16,9 @@ use inspiral_qwen4::gated_delta_net::{
 };
 use ndarray::{Array1, Array2, ArrayView2, Axis, concatenate, s};
 
-use crate::cases::{Random, distance};
+use crate::cases::{Random, furthest, packed, relative};
 use crate::hip::{Buffer, Device, HipError, Launch};
-use crate::{Guarded, MARK};
+use crate::{Guarded, MARK, Outcome, floats, read};
 
 /// The most that a value of `l2_norm_add_eps` may differ from the formula, relative to it. The sum of the squares has
 /// ten roundings of 6e-8, of which the root leaves half; the device's reciprocal root is exact to 1.2e-7, and the
@@ -28,9 +28,6 @@ const NORM_TOLERANCE: f64 = 5e-7;
 /// The same for a value of `gdn_gate`: about 5e-7 for the exponential (3e-7 with its reduction), a quotient and the
 /// series, twice as much to be safe.
 const GATE_TOLERANCE: f64 = 1e-6;
-
-/// Below this a value has few bits left, or is 0 on the device. The formula's value is then small as well.
-const SMALL: f64 = 1e-36;
 
 /// The most that a row of the layer's output may differ from the reference, relative to its length. The reference is
 /// itself off by up to 1e-6 against the same layer in f64 (the tests below).
@@ -44,9 +41,6 @@ const TAPS: usize = abi::kda_conv::D_CONV as usize;
 
 /// 1/√128, what the scans multiply the scores with.
 const SCALE: f32 = FRAC_1_SQRT_2 / 8.0;
-
-/// The result of one check: what it is, whether it is right, and what was measured.
-pub type Outcome = (String, bool, String);
 
 /// A fault that a check of the layer must see.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -89,49 +83,9 @@ pub fn check(device: &Device) -> Result<Vec<Outcome>, Box<dyn Error>> {
     Ok(outcomes)
 }
 
-/// The largest distance of a row from the same row of `expected`.
-fn furthest(found: &Array2<f32>, expected: &Array2<f32>) -> f64 {
-    assert_eq!(found.dim(), expected.dim());
-    let wide = |row: ndarray::ArrayView1<'_, f32>| row.iter().map(|&value| f64::from(value)).collect::<Vec<_>>();
-    let rows = found.rows().into_iter().zip(expected.rows());
-    rows.map(|(found, expected)| distance(&wide(found), &wide(expected)))
-        // `max` would drop a NaN.
-        .fold(
-            0.0,
-            |max: f64, value| if value.is_nan() { f64::INFINITY } else { max.max(value) },
-        )
-}
-
-/// The difference relative to `expected`, or 0 if both are too small to have one.
-fn relative(found: f32, expected: f64) -> f64 {
-    let found = f64::from(found);
-    if found.is_nan() {
-        return f64::INFINITY;
-    }
-    if found.abs() <= SMALL && expected.abs() <= SMALL {
-        return 0.0;
-    }
-    (found - expected).abs() / expected.abs()
-}
-
 /// `ln(1 + exp(v))`.
 fn softplus(v: f64) -> f64 {
     v.max(0.0) + (-v.abs()).exp().ln_1p()
-}
-
-/// A buffer for `len` floats, all marked: a value that no thread writes is a NaN.
-fn floats(device: &Device, len: usize) -> Result<Guarded<'_, u32>, HipError> {
-    Guarded::new(device, &vec![MARK; len], MARK)
-}
-
-/// The floats of a buffer after the kernel `id` wrote it.
-fn read(buffer: &Guarded<'_, u32>, id: KernelId) -> Result<Vec<f32>, Box<dyn Error>> {
-    Ok(buffer.read(id)?.into_iter().map(f32::from_bits).collect())
-}
-
-/// The rows of `matrix`, one after another.
-fn packed(matrix: &Array2<f32>) -> Vec<f32> {
-    matrix.iter().copied().collect()
 }
 
 /// Rows of 128 and of 90 values, whose sums of squares go from far below the epsilon to far above it, one of them 0,
@@ -700,9 +654,9 @@ fn conv_launch(channels: usize, rows: usize) -> Launch {
 mod tests {
     use ndarray::{Array1, Array2, Array3, Axis, s};
 
-    use super::{
-        Fault, GATE_TOLERANCE, HEAD, LAYER_TOLERANCE, Layer, SCALE, TAPS, UNIT_EPS, furthest, relative, softplus,
-    };
+    use crate::cases::{furthest, relative};
+
+    use super::{Fault, GATE_TOLERANCE, HEAD, LAYER_TOLERANCE, Layer, SCALE, TAPS, UNIT_EPS, softplus};
 
     fn sigmoid(v: f64) -> f64 {
         1.0 / (1.0 + (-v).exp())
@@ -811,14 +765,5 @@ mod tests {
             [f32::INFINITY, 0.0]
         );
         assert!(device_softplus(f32::NAN).is_nan());
-    }
-
-    #[test]
-    fn a_difference_is_seen() {
-        assert_eq!(relative(f32::NAN, 1.0), f64::INFINITY);
-        assert_eq!(relative(0.0, 1e-3), 1.0);
-        assert_eq!(relative(1e-38, 2e-38), 0.0);
-        let row = |value| Array2::from_elem((1, 2), value);
-        assert_eq!(furthest(&row(f32::NAN), &row(1.0)), f64::INFINITY);
     }
 }

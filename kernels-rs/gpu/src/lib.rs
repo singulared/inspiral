@@ -77,6 +77,7 @@ mod lid;
 mod mmv;
 mod moe;
 mod norm;
+mod residual;
 mod sparse_attn;
 mod topk;
 mod wmma;
@@ -524,6 +525,53 @@ gdn_scan! {
             sq2, sv1, sv2, sb1, sb2, scale, kslots }) => {
     gpu::guard(abi::gdn_scan::BLOCK, abi::gdn_scan::LDS_BYTES);
     unsafe { kda::scan_tiled(q, k, v, g, beta, state, out, heads, rows, sq1, sq2, sv1, sv2, sb1, sb2, scale, kslots) }
+} }
+
+gated_residual_down_r1! {
+    /// A gated residual's norm and its products with `down` and `inject`, `abi::gated_residual`, for one token.
+    (Args { x: In(x), norm: In::<F16>(norm), down: In::<F16>(down), inject: Maybe::<F16>(inject), y: Out(y), d, rank,
+            nt, eps }) => {
+    use abi::gated_residual::{CHUNK, DOWN_BLOCK, LDS_BYTES};
+    gpu::guard(DOWN_BLOCK, LDS_BYTES);
+    if d % CHUNK != 0 || rank % CHUNK != 0 || nt == 0 { core::intrinsics::abort(); }
+    unsafe { residual::down::<1, 8>(x, norm.cast(), down.cast(), inject.cast(), y, d, rank, nt, eps) }
+} }
+
+gated_residual_down_r8! {
+    /// The same for 8 tokens.
+    (Args { x: In(x), norm: In::<F16>(norm), down: In::<F16>(down), inject: Maybe::<F16>(inject), y: Out(y), d, rank,
+            nt, eps }) => {
+    use abi::gated_residual::{CHUNK, DOWN_BLOCK, LDS_BYTES, ROWS};
+    gpu::guard(DOWN_BLOCK, LDS_BYTES);
+    if d % CHUNK != 0 || rank % CHUNK != 0 || nt == 0 { core::intrinsics::abort(); }
+    unsafe {
+        residual::down::<{ ROWS as usize }, 1>(x, norm.cast(), down.cast(), inject.cast(), y, d, rank, nt, eps)
+    }
+} }
+
+gated_residual_up_r1! {
+    /// A gated residual's gates and the input of its block, `abi::gated_residual`, for one token.
+    (Args { x: In(x), norm: In::<F16>(norm), up: In::<F16>(up), low: In(low), y: Out(y), d, rank, nt, row }) => {
+    use abi::gated_residual::{lds_up, CHUNK, UP_BLOCK};
+    gpu::guard(UP_BLOCK, lds_up(1));
+    if rank % CHUNK != 0 || nt == 0 { core::intrinsics::abort(); }
+    unsafe { residual::up::<1, 8>(x, norm.cast(), up.cast(), low, y, d, rank, nt, row) }
+} }
+
+gated_residual_up_r8! {
+    /// The same for 8 tokens.
+    (Args { x: In(x), norm: In::<F16>(norm), up: In::<F16>(up), low: In(low), y: Out(y), d, rank, nt, row }) => {
+    use abi::gated_residual::{lds_up, CHUNK, ROWS, UP_BLOCK};
+    gpu::guard(UP_BLOCK, lds_up(ROWS));
+    if rank % CHUNK != 0 || nt == 0 { core::intrinsics::abort(); }
+    unsafe { residual::up::<{ ROWS as usize }, 8>(x, norm.cast(), up.cast(), low, y, d, rank, nt, row) }
+} }
+
+gated_residual_write! {
+    /// The stream after a block, `abi::gated_residual`.
+    (Args { x: In(x), reads: In(reads), out: In(out), y: Out(y), d, row }) => {
+    gpu::guard(abi::gated_residual::WRITE_BLOCK, abi::gated_residual::LDS_BYTES);
+    unsafe { residual::write(x, reads, out, y, d, row) }
 } }
 
 gdn_gate! {

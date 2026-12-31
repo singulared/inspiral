@@ -56,6 +56,11 @@ pub enum Lk {
     ConcatRows,
     /// `mode` 0 the cells, 1 the mask, 2 visible
     SelExpand { mode: u32, kpool: u32 },
+    /// the embedding in each branch of the gated residual's stream
+    Spread,
+    GatedResidualDown { eps: f32 },
+    GatedResidualUp,
+    GatedResidualWrite,
     GdnGate { head_dim: u32 },
     GdnScan { kslots: u32 },
     IndexerPool,
@@ -146,6 +151,10 @@ impl Lk {
             Lk::Cont => lower!(cont),
             Lk::ConcatRows => lower!(concat_rows),
             Lk::SelExpand { .. } => lower!(sel_expand),
+            Lk::Spread => lower!(spread),
+            Lk::GatedResidualDown { .. } => lower!(gated_residual_down),
+            Lk::GatedResidualUp => lower!(gated_residual_up),
+            Lk::GatedResidualWrite => lower!(gated_residual_write),
             Lk::GdnGate { .. } => lower!(gdn_gate),
             Lk::GdnScan { .. } => lower!(gdn_scan),
             Lk::IndexerPool => lower!(indexer_pool),
@@ -183,7 +192,7 @@ impl Lk {
                 words(&[rms_eps.to_bits(), eps.to_bits(), iters])
             }
             Lk::RmsNorm { eps } | Lk::L2Norm { eps } | Lk::L2NormAddEps { eps } | Lk::LayerNorm { eps }
-            | Lk::RmsNormPair { eps } => words(&[eps.to_bits()]),
+            | Lk::RmsNormPair { eps } | Lk::GatedResidualDown { eps } => words(&[eps.to_bits()]),
             Lk::KdaGate { head_dim, lower } => words(&[head_dim, lower.to_bits()]),
             Lk::Scale { s } => words(&[s.to_bits()]),
             Lk::SoftmaxRows { scale, per_mask } => words(&[scale.to_bits(), per_mask]),
@@ -203,7 +212,8 @@ impl Lk {
             Lk::Exl3Dequant | Lk::Exl3Linear | Lk::HcMixPart | Lk::Exl3Fold | Lk::Exl3FoldT | Lk::EmbedQ8
             | Lk::HcMean | Lk::Add | Lk::GatherRows | Lk::Sgemm | Lk::ToF16 | Lk::Hgemm | Lk::Copy | Lk::SetRows
             | Lk::Mmv | Lk::Widen | Lk::Cont | Lk::ConcatRows | Lk::IndexerPool | Lk::KdaConvWin | Lk::KdaConv
-            | Lk::HcPost | Lk::MoeCombine | Lk::DenseGemm => [0; PARAMS],
+            | Lk::HcPost | Lk::MoeCombine | Lk::DenseGemm | Lk::Spread | Lk::GatedResidualUp
+            | Lk::GatedResidualWrite => [0; PARAMS],
         }
     }
 }
@@ -269,6 +279,7 @@ mod tests {
             Lk::HcMean, Lk::Add, Lk::GatherRows, Lk::Sgemm, Lk::ToF16, Lk::Hgemm, Lk::Copy, Lk::SetRows,
             Lk::Scale { s: 0.125 }, Lk::Mmv, Lk::Widen, Lk::SoftmaxRows { scale: 0.0625, per_mask: 64 }, Lk::Cont,
             Lk::ConcatRows, Lk::SelExpand { mode: 2, kpool: 4 }, Lk::GdnGate { head_dim: 128 },
+            Lk::Spread, Lk::GatedResidualDown { eps: 4e-6 }, Lk::GatedResidualUp, Lk::GatedResidualWrite,
             Lk::GdnScan { kslots: 3 }, Lk::IndexerPool,
             Lk::KdaConvWin, Lk::KdaConv, Lk::KdaKeep { end: 5 }, Lk::HcPost,
             Lk::MoeRouter { n_used: 8, clamp: 30.0, scale: 2.5 }, Lk::MoeCombine, Lk::Swiglu { limit: 7.0 },
@@ -302,6 +313,7 @@ mod tests {
             Lk::Scale { .. } => (Lk::Scale { s: real(p, 0) }, 4),
             Lk::SoftmaxRows { .. } => (Lk::SoftmaxRows { scale: real(p, 0), per_mask: word(p, 1) }, 8),
             Lk::SelExpand { .. } => (Lk::SelExpand { mode: word(p, 0), kpool: word(p, 1) }, 8),
+            Lk::GatedResidualDown { .. } => (Lk::GatedResidualDown { eps: real(p, 0) }, 4),
             Lk::GdnGate { .. } => (Lk::GdnGate { head_dim: word(p, 0) }, 4),
             Lk::GdnScan { .. } => (Lk::GdnScan { kslots: word(p, 0) }, 4),
             Lk::KdaKeep { .. } => (Lk::KdaKeep { end: word(p, 0) }, 4),
@@ -323,7 +335,8 @@ mod tests {
             Lk::Exl3Dequant | Lk::Exl3Linear | Lk::HcMixPart | Lk::Exl3Fold | Lk::Exl3FoldT | Lk::EmbedQ8
             | Lk::HcMean | Lk::Add | Lk::GatherRows | Lk::Sgemm | Lk::ToF16 | Lk::Hgemm | Lk::Copy | Lk::SetRows
             | Lk::Mmv | Lk::Widen | Lk::Cont | Lk::ConcatRows | Lk::IndexerPool | Lk::KdaConvWin | Lk::KdaConv
-            | Lk::HcPost | Lk::MoeCombine | Lk::DenseGemm => (*lk, 0),
+            | Lk::HcPost | Lk::MoeCombine | Lk::DenseGemm | Lk::Spread | Lk::GatedResidualUp
+            | Lk::GatedResidualWrite => (*lk, 0),
         }
     }
 
