@@ -797,7 +797,7 @@ pub(super) mod tests {
         // and so does the last Ext, whose copies find their stream
         let r = Rec::new();
         let x = r.external(&a);
-        r.out(unsafe { copy::cast(&r, x, Ty::F32) }.expect("a cast"));
+        r.out(copy::cast(&r, x, Ty::F32).expect("a cast"));
         let plan = be.plan_with(r).expect("a plan");
         fail(' ', 0);
         drop((p, a));
@@ -815,7 +815,7 @@ pub(super) mod tests {
         let run_failed = || {
             let be = gpu();
             let r = Rec::new();
-            r.out(unsafe { copy::cast(&r, r.input(Ty::F16, &[64]).expect("x"), Ty::F32) }.expect("a cast"));
+            r.out(copy::cast(&r, r.input(Ty::F16, &[64]).expect("x"), Ty::F32).expect("a cast"));
             let plan = be.plan_with(r).expect("a plan");
             fail('S', 1);
             assert!(be.run(&plan, &[]).is_err() && left() == 1, "a launch that nothing waited for");
@@ -876,7 +876,7 @@ pub(super) mod tests {
         let reads = |e: &Ext| {
             let r = Rec::new();
             let x = r.external(e);
-            r.out(unsafe { copy::cast(&r, x, Ty::F32) }.expect("a cast"));
+            r.out(copy::cast(&r, x, Ty::F32).expect("a cast"));
             r
         };
         assert_eq!(other.measure(&reads(&a)).map(drop), Ok(()), "two Backends on one GPU share a tensor");
@@ -890,12 +890,12 @@ pub(super) mod tests {
         // a reader's too
         let r = Rec::new();
         let x = r.input(Ty::F32, &[64]).expect("x");
-        let y = unsafe { copy::cast(&r, x, Ty::F32) }.expect("a cast");
+        let y = copy::cast(&r, x, Ty::F32).expect("a cast");
         r.out(y);
         let producer = host.plan_with(r).expect("a producer");
         let r = Rec::new();
         let (from, to) = (r.import(&producer.export(y).expect("an export")), r.external(&a));
-        let put = unsafe { copy::copy(&r, from, to) }.expect("a copy");
+        let put = copy::copy(&r, from, to).expect("a copy");
         let at = a.at.0.get();
         let want = format!("layout: plan_nodes '': 'a' at {at:#x}: device memory, for a plan on host memory");
         assert_eq!(host.plan_nodes(r, &[put], &producer).map(drop), Err(want));

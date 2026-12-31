@@ -230,8 +230,8 @@ mod tests {
             let view = |ne: &[i64]| r.reshape(to, ne).expect("a view");
             let scan = |state, planes| unsafe { kda_scan(&r, q, q, q, q, beta, state, planes, desc, 1, 0, 0) };
             let put = |win, state| unsafe { kda_put(&r, win, state, row, conv_in, desc, 1, 8, true, None) };
-            let made = [("copy", unsafe { copy(&r, row, to) }),
-                        ("copy to a view", unsafe { copy(&r, row, view(&[N, 1])) }),
+            let made = [("copy", copy(&r, row, to)),
+                        ("copy to a view", copy(&r, row, view(&[N, 1]))),
                         ("set_rows", unsafe { set_rows(&r, view(&[N, 1]), row, idx) }),
                         ("kda_scan's state", scan(to, state)), ("kda_scan's planes", scan(state, to)),
                         ("kda_put's window", put(view(&[4, 4, N / 16]), state)), ("kda_put's state", put(win, to))];

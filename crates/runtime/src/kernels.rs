@@ -887,11 +887,11 @@ pub fn permute3(x: *const f32, y: *mut f32, n: [u32; 3], s: [u32; 3]) -> Result<
 pub fn copy(x: *const c_void, xh: bool, nx: [u32; 4], sx: [u32; 4], y: *mut c_void, yh: bool, ny: [u32; 4],
             sy: [u32; 4]) -> Result<Dispatch, String> {
     use abi::copy::{BLOCK, LDS_BYTES};
-    let n: u64 = nx.iter().map(|&v| v as u64).product();
-    if n == 0 || n != ny.iter().map(|&v| v as u64).product::<u64>() || n > u32::MAX as u64 { return Err(format!("copy: {nx:?} into {ny:?}")); }
+    let n = count("copy", &nx)?;
+    if n == 0 || n != count("copy", &ny)? { return Err(format!("copy: {nx:?} into {ny:?}")); }
     let id = [KernelId::copy_ff, KernelId::copy_fh, KernelId::copy_hf, KernelId::copy_hh]
         [xh as usize * 2 + yh as usize];
-    let geom = Geom { grid: [(n as u32).div_ceil(BLOCK), 1, 1], block: BLOCK, lds: LDS_BYTES };
+    let geom = Geom { grid: [n.div_ceil(BLOCK), 1, 1], block: BLOCK, lds: LDS_BYTES };
     let ([nx0, nx1, nx2, nx3], [sx0, sx1, sx2, sx3], [ny0, ny1, ny2, ny3], [sy0, sy1, sy2, sy3]) = (nx, sx, ny, sy);
     let args = k::copy::Args { x: In(x.cast()), y: Out(y.cast()), nx0, nx1, nx2, nx3, sx0, sx1, sx2, sx3, ny0, ny1, ny2,
                                ny3, sy0, sy1, sy2, sy3 };
@@ -904,11 +904,11 @@ pub fn copy(x: *const c_void, xh: bool, nx: [u32; 4], sx: [u32; 4], y: *mut c_vo
 pub fn set_rows(x: *const f32, idx: *const c_void, i64: bool, y: *mut c_void, yh: bool, n: [u32; 4], sx: [u32; 3],
                 ni: [u32; 2], si: [u32; 3], sy: [u32; 3]) -> Result<Dispatch, String> {
     use abi::copy::{BLOCK, LDS_BYTES};
-    let total: u64 = n.iter().map(|&v| v as u64).product();
-    if total == 0 || total > u32::MAX as u64 || ni.contains(&0) { return Err(format!("set_rows: {n:?} rows, index broadcast {ni:?}")); }
+    let total = count("set_rows", &n)?;
+    if total == 0 || ni.contains(&0) { return Err(format!("set_rows: {n:?} rows, index broadcast {ni:?}")); }
     let id = [KernelId::set_rows_f_i32, KernelId::set_rows_f_i64, KernelId::set_rows_h_i32, KernelId::set_rows_h_i64]
         [yh as usize * 2 + i64 as usize];
-    let geom = Geom { grid: [(total as u32).div_ceil(BLOCK), 1, 1], block: BLOCK, lds: LDS_BYTES };
+    let geom = Geom { grid: [total.div_ceil(BLOCK), 1, 1], block: BLOCK, lds: LDS_BYTES };
     // the list's names are the kernel's: x's strides of dims 1-3, the index's broadcast over y's dims 2 and 3
     let ([n0, n1, n2, n3], [sx1, sx2, sx3], [ni1, ni2], [si0, si1, si2], [sy1, sy2, sy3]) = (n, sx, ni, si, sy);
     let args = k::set_rows::Args { x: In(x), idx: In(idx.cast()), y: Out(y.cast()), n0, n1, n2, n3, sx1, sx2, sx3, ni1,

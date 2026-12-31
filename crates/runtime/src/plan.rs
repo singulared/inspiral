@@ -1005,6 +1005,7 @@ mod tests {
     use crate::exec::{Tape, NONE};
     use crate::hip::{MEMCPY_DEVICE_TO_HOST, MEMCPY_HOST_TO_DEVICE};
     use crate::layout::{check_with, pack_into, Bufs, Layout, Life};
+    use crate::ops::copy::{cast, concat_rows, cont, copy, to_f16};
     use crate::ops::LidParams;
     use crate::lk::{DstEff, Eff, Lk};
     use crate::mem::{in_table, owners, regions, Packed, Region};
@@ -2372,6 +2373,31 @@ mod tests {
         assert_eq!(reader((64, 4, 0), &[64]), Ok(()), "to the end of both");
         for (view, bytes) in wide { assert_eq!(reader(view, &[1]), Err(refused(6, (bytes, view.2, "planes")))); }
         assert_eq!(reader((64, 4, 0), &[65]), Err(refused(6, ("260 B", 0, "y"))), "past the sink");
+        // the safe builders' launches too, each under its own name, whose checks leave this to the plan: two values,
+        // the second at the last one of a tensor of 8 or past it, whose own 32 B count, not ALIGN's padding of them
+        let few = be.packed([Desc::new(Ty::F32, &[8])], "few", true).expect("an owner");
+        let few = few.ext(0, Desc::new(Ty::F32, &[8])).named("few");
+        type Call = fn(&Rec, Tn, Tn) -> Result<Tn, String>;
+        let calls: [(&str, Call); 8] = [
+            ("cast", |r, x, _| cast(r, x, Ty::F32)), ("cast", |r, x, _| r.cast_f16(x)), ("cont", |r, x, _| cont(r, x)),
+            ("to_f16", |r, x, _| to_f16(r, x)), ("copy", |r, x, other| copy(r, x, other)),
+            ("copy", |r, x, other| copy(r, other, x)), ("concat_rows", |r, x, other| concat_rows(r, x, other)),
+            ("concat_rows", |r, x, other| concat_rows(r, other, x)),
+        ];
+        for (k, (name, call)) in calls.into_iter().enumerate() {
+            for (step, ok) in [(28, true), (32, false)] {
+                let r = Rec::new();
+                let x = r.view_2d(r.external(&few), 1, 2, step, 0).expect("a view");
+                let y = call(&r, x, r.input(Ty::F32, &[1, 2]).expect("another")).expect("a node");
+                r.sink(y);
+                let made = be.measure(&r).map(drop);
+                let past = made.as_ref().is_err_and(|e| {
+                    e.starts_with(&format!("layout: measure '': roots: launch '{name}' at step "))
+                        && e.ends_with(" touches 36 B at 0 of 'few', its 32 B")
+                });
+                assert!(if ok { made.is_ok() } else { past }, "{k}, {name} at {step} B: {made:?}");
+            }
+        }
         // an empty source at w's end, and past it: no byte of it is read
         let r = Rec::new();
         let (w, x) = (r.external(&w), r.input(Ty::F32, &[64]).expect("x"));

@@ -915,13 +915,18 @@ impl Planned {
 /// allocates only what the layout's own calls do: check_with's tree small blocks, its sorts and pack_into's being
 /// unstable (plan.rs's rec_walks_a_deep_chain counts them).
 ///
-/// A launch is recorded by one of ops/'s builders. One whose checks are shown to be enough is safe, as `add` is, and so
-/// is `cast_f16`, which checks where its launch reads. Any other is unsafe: its caller answers for what the builder
-/// does not check, which differs from one to the next.
+/// A launch is recorded by one of ops/'s builders. One whose checks are shown to be enough is safe, as `cast` is. Any
+/// other is unsafe: its caller answers for what the builder does not check, which differs from one to the next.
 ///
 /// ```
-/// # use inspiral_runtime::{ops::copy::cast, rec::{Rec, Tn}, tensor::Ty};
-/// unsafe fn copied(r: &Rec, x: Tn) -> Result<Tn, String> { unsafe { cast(r, x, Ty::F32) } }
+/// # use inspiral_runtime::{ops::{copy::cast, elem::gather_rows}, rec::{Rec, Tn}, tensor::Ty};
+/// /// # Safety
+/// /// In every run, each of `idx` is a row of `x`.
+/// unsafe fn rows_f16(r: &Rec, x: Tn, idx: Tn) -> Result<Tn, String> {
+///     // SAFETY: this fn's own condition
+///     let rows = unsafe { gather_rows(r, x, idx) }?;
+///     cast(r, rows, Ty::F16)
+/// }
 /// ```
 ///
 /// The method that a builder records its node by is private to the crate, since it takes a launch of any shapes over
@@ -1256,34 +1261,15 @@ impl Rec {
     }
 
     /// `x` cast to f16, one node per source node, by the Rec's memo. For dense linears that read one activation: a memo
-    /// hit anywhere else would make one node of what ggml has as two, and change the walk. A miss is copy.rs's
-    /// `cast_f16`, copy::cast's node through this Rec, or an Err for an `x` that reaches past its root or begins within
-    /// an element (`within_root`).
+    /// hit anywhere else would make one node of what ggml has as two, and change the walk. A miss is copy::cast's node,
+    /// or its Err.
     pub fn cast_f16(&self, x: Tn) -> Result<Tn, String> {
         if let Some(&t) = self.inner.borrow().f16.get(&x) {
             return Ok(t);
         }
-        let t = copy::cast_f16(self, x)?;
+        let t = copy::cast(self, x, Ty::F16)?;
         self.inner.borrow_mut().f16.insert(x, t);
         Ok(t)
-    }
-
-    /// Err unless `t`'s bytes, from its offset to its last element's end, lie within its root's, and begin at a whole
-    /// element. A view of a persistent tensor or of an import may reach past them, since a view is held to its count of
-    /// elements alone, at whatever offset and strides, and a plan's lives (`held_lives`) are those of its own roots.
-    /// For a `t` of a type of one element a block, whose strides its builder checks.
-    pub(super) fn within_root(&self, t: Tn) -> Result<(), String> {
-        let g = self.inner.borrow();
-        let of = root(&g.nodes, t);
-        let (d, offs, name) = (g.nodes[t.index()].d, offset(&g.nodes, t), g.nodes[of.index()].name);
-        let have = root_bytes(&g.nodes, &g.externals, of);
-        if past(&d, offs, have) {
-            let (ne, nb) = (d.ne, d.nb);
-            return Err(format!("ne {ne:?} at strides {nb:?}, {offs} B into '{name}': past its {have} B"));
-        }
-        let at = begin(&g.nodes, &g.externals, of);
-        if d.whole_at(at.wrapping_add(offs)) { return Ok(()); }
-        Err(format!("{offs} B into '{name}' at {at:#x}: within an element of {:?}", d.ty))
     }
 
     /// Where `t` begins, but for a multiple of ALIGN: an address in a persistent tensor, else an offset in a plan's
@@ -2261,7 +2247,6 @@ mod tests {
                 ViewOp, ALIGN, MAX_SRC};
     use crate::corpus::tests::corpus_dir;
     use crate::mem::Packed;
-    use crate::ops::copy;
     use crate::ops::LidParams;
     use crate::tests::non_test;
 
@@ -2870,6 +2855,7 @@ mod tests {
         assert!(r.leaf(Ty::F32, &[]).is_err() && r.input(Ty::F32, &[1; 5]).is_err(), "a rank ggml has none for");
         let t16 = r.cast_f16(t).expect("a cast");
         assert_eq!((r.cast_f16(t), r.recorded(t16).op, r.src(t16, 0)), (Ok(t16), NodeOp::Launch(Lk::Copy), Some(t)));
+        assert_eq!(r.d(t16), Desc::new(Ty::F16, &[4]));
     }
 
     /// src past MAX_SRC panics at the node's array bound, rather than read past it
@@ -3142,60 +3128,6 @@ mod tests {
         let at = ["out.slots.extend(", call, "Fit::Short", "is not reachable"]
             .map(|t| finish.find(t).unwrap_or_else(|| panic!("finish: {t}")));
         assert!(at.is_sorted(), "finish's lives check: {at:?}");
-    }
-
-    /// `cast_f16`, a cast that checks first, over views of a persistent tensor of 64 f32 and of an import of as many:
-    /// whole, its last value alone and every other one are cast; one value past its end, by the stride and by the
-    /// offset, and far past it are refused, and no node recorded; and a view that begins within a value is not made.
-    /// finish takes a view past the persistent tensor from an unsafe builder, whose caller answers for it
-    #[test]
-    fn a_safe_cast_stays_within_its_root() {
-        let r = Rec::new();
-        let w = r.external(&ext(0x10, Ty::F32, &[64], 0x8000, "w"));
-        let i = Import { from: PlanId(3), key: ExtKey::import(PlanId(3), Id(0)), d: Desc::new(Ty::F32, &[64]), offs: 0,
-                         name: Name::new("i") };
-        for (t, name) in [(w, "w"), (r.import(&i), "i")] {
-            let view = |rows: i64, step: usize, offs: usize| r.view_2d(t, 1, rows, step, offs).expect("a view");
-            for x in [t, view(64, 4, 0), view(1, 4, 252), view(1, 1 << 40, 252), view(32, 8, 4)] {
-                assert!(r.cast_f16(x).is_ok(), "{name}: {:?} within it", r.d(x));
-            }
-            // the last one's extent is more than a usize holds
-            for (rows, step, offs) in [(2, 256, 0), (32, 8, 8), (64, 1 << 30, 0), (2, 1 << 62, 0), (5, 1 << 62, 0)] {
-                let x = r.view_4d(t, [1, rows, 1, 1], [step, 4, 4], offs).expect("a view");
-                let nodes = r.inner.borrow().nodes.len();
-                let e = r.cast_f16(x).expect_err("past its end");
-                let end = format!("{offs} B into '{name}': past its 256 B");
-                assert!(e.starts_with("cast_f16: ") && e.ends_with(&end), "{e}");
-                assert_eq!(r.inner.borrow().nodes.len(), nodes, "no node");
-            }
-            for offs in [1, 2, 251] {
-                let e = r.view_2d(t, 1, 1, 4, offs).expect_err("within an element");
-                assert_eq!(e, format!("a view at {offs} B: within an element of F32"));
-            }
-        }
-        // a persistent tensor's own address counts, which no owner gives (`Packed::ext`): half a f32 in, a whole f16
-        let half = r.external(&ext(0x11, Ty::F32, &[8], 0x8002, "half"));
-        let e = r.cast_f16(half).expect_err("within an element");
-        assert!(e.contains("0 B into 'half' at 0x8002: ") && e.ends_with("within an element of F32"), "{e}");
-        assert!(r.cast_f16(r.external(&ext(0x12, Ty::F16, &[8], 0x8002, "h"))).is_ok());
-        // a persistent tensor's own bytes count, not those it takes with ALIGN's padding: 32 of 128
-        let few = r.external(&ext(0x14, Ty::F32, &[8], 0xa000, "few"));
-        for (step, ok) in [(28, true), (32, false)] {
-            let x = r.view_2d(few, 1, 2, step, 0).expect("a view");
-            assert_eq!(r.cast_f16(x).is_ok(), ok, "a value {step} B in, of 32");
-        }
-        // a restore's output has its sink's bytes, not its own
-        let sink = ext(0x13, Ty::F32, &[64], 0x9000, "sink");
-        for (n, ok) in [(64, true), (65, false)] {
-            let put = Lk::KdaPut { entries: 1, state_len: 64, restore: true };
-            let y = r.made(put, Ty::F32, &[n], &[(half, Eff::In)], Out::Into(&sink), DstEff::Unwritten, "y");
-            assert_eq!(r.cast_f16(y.expect("y")).is_ok(), ok, "{n} of the sink's 64");
-        }
-        let r = Rec::new();
-        let w = r.external(&ext(0x10, Ty::F32, &[64], 0x8000, "w"));
-        let wide = r.view_2d(w, 1, 64, 1 << 30, 0).expect("a view");
-        r.out(unsafe { copy::cast(&r, wide, Ty::F16) }.expect("a builder's"));
-        assert_eq!(r.finish(None, &mut Planned::default()), Ok(Fit::Fits));
     }
 
     /// Every tensor of a recording begins at a whole element of its type. A view of each kind within one is refused, at

@@ -105,10 +105,10 @@ fn strided(d: &Desc) -> bool {
 }
 
 /// Shape and element strides as the copy kernels take them. None for a type but f32 and f16, for an empty tensor, for a
-/// stride that is not a whole number of elements, and for a dim, or the stride of a dim of more than 1, past a u32.
+/// dim past a u32, and for a stride that `stride_in` refuses.
 fn shape(ty: Ty, ne: &[i64; 4], nb: &[usize; 4]) -> Option<([u32; 4], [u32; 4])> {
     let e = match ty { Ty::F32 => 4, Ty::F16 => 2, _ => return None };
-    if nb.iter().any(|&nb| nb % e != 0) || ne.iter().any(|&n| n <= 0) { return None; }
+    if ne.iter().any(|&n| n <= 0) { return None; }
     let (mut dims, mut strides) = ([0; 4], [0; 4]);
     for k in 0..4 {
         (dims[k], strides[k]) = (u32::try_from(ne[k]).ok()?, stride_in(ne[k], nb[k], e)?);
@@ -538,8 +538,9 @@ pub fn lid(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
 // A builder checks what a recording holds: its tensors' types, shapes and strides. It cannot check their contents,
 // which are there only when the plan runs. Some kernels take an index from there and use it as it is, so a wrong one
 // reads or writes other memory. The builders of those have a `# Safety` text that says which values the index may have.
-// Their caller answers for that in every run of the plan, whatever the run is fed. A rule whose breach gives wrong
-// numbers and stays inside the sources is in the builder's own text, not under `# Safety`.
+// Their caller answers for that in every run of the plan, whatever the run is fed, and whatever else writes there: a
+// host copy, or a launch of a safe builder (`copy`). A rule whose breach gives wrong numbers and stays inside the
+// sources is in the builder's own text, not under `# Safety`.
 //
 // `Rec::node`, which records a launch, is `unsafe`: its condition is that the launch stays inside the extents that its
 // tensors declare. A safe builder shows that its checks are enough for it, in the `SAFETY` text at that call. An
@@ -1135,21 +1136,21 @@ mod lk {
                    },
                    line: "gather_rows p=- d=F32[4,70000,1,1][4,16,1120000,1120000] s0=x s1=idx v=- n=gather_rows" },
             Case { what: "to_f16 of a transpose", run: Run::Here, lks: &[Lk::ToF16], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let x = b.t("x", F32, &[3, 8, 2]);
                        let xt = b.transposed("xT", x);
                        to_f16(&b.r, xt)
                    },
                    line: "to_f16 p=- d=F16[8,3,2,1][2,16,48,96] s0=xT v=- n=to_f16" },
             Case { what: "widen", run: Run::Here, lks: &[Lk::Widen], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let y = b.t("y", F16, &[8, 3, 5, 2]);
                        widen(&b.r, y)
                    },
                    line: "widen p=- d=F32[8,3,5,2][4,32,96,480] s0=y v=- n=widen" },
             Case { what: "copy into every other row of two planes", run: Run::Here, lks: &[Lk::Copy],
                    decl: Decl { eff: &[(1, Eff::Out)], out: Out::Alias(1), dst: DstEff::Full },
-                   call: |b| unsafe {
+                   call: |b| {
                        let (a, dst) = (b.t("a", F32, &[24]), b.t("dst", F32, &[10, 6, 5]));
                        let part = b.rows("dst.part", dst, &[4, 3, 2], 80, 52);
                        copy(&b.r, a, part)
@@ -1157,19 +1158,19 @@ mod lk {
                    line: "copy p=- d=F32[4,3,2,1][4,80,240,480] s0=a s1=dst.part v=dst+52 n=copy" },
             Case { what: "copy of f32 into f16", run: Run::Here, lks: &[Lk::Copy],
                    decl: Decl { eff: &[(1, Eff::Out)], out: Out::Alias(1), dst: DstEff::Full },
-                   call: |b| unsafe {
+                   call: |b| {
                        let (a, dst) = (b.t("a", F32, &[24, 10]), b.t("dst", F16, &[8, 3, 5, 2]));
                        copy(&b.r, a, dst)
                    },
                    line: "copy p=- d=F16[8,3,5,2][2,16,48,240] s0=a s1=dst v=dst+0 n=copy" },
             Case { what: "cast to f16", run: Run::Here, lks: &[Lk::Copy], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let a = b.t("a", F32, &[8, 3, 5, 2]);
                        cast(&b.r, a, Ty::F16)
                    },
                    line: "copy p=- d=F16[8,3,5,2][2,16,48,240] s0=a v=- n=cast" },
             Case { what: "cast to f32", run: Run::Here, lks: &[Lk::Copy], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let a = b.t("a", F16, &[8, 3, 5, 2]);
                        cast(&b.r, a, Ty::F32)
                    },
@@ -1264,14 +1265,14 @@ mod lk {
                    },
                    line: "softmax_rows p=0000803d3c d=F32[16,3,4,5][4,64,192,768] s0=x s1=mask v=- n=softmax_rows" },
             Case { what: "cont of an f32 transpose", run: Run::Here, lks: &[Lk::Cont], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let x = b.t("x", F32, &[3, 8, 5]);
                        let xt = b.transposed("xT", x);
                        cont(&b.r, xt)
                    },
                    line: "cont p=- d=F32[8,3,5,1][4,32,96,480] s0=xT v=- n=cont" },
             Case { what: "cont of an f32 permute of its last two dims", run: Run::Here, lks: &[Lk::Cont], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let x = b.t("x", F32, &[8, 3, 5]);
                        let xp = b.r.permute(x, [0, 2, 1, 3]).expect("a permute");
                        let xp = b.label("xP", xp);
@@ -1280,7 +1281,7 @@ mod lk {
                    line: "cont p=- d=F32[8,5,3,1][4,32,160,480] s0=xP v=- n=cont" },
             Case { what: "cont of an f32 permute of its last two dims, one row a plane", run: Run::Here,
                    lks: &[Lk::Cont], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let x = b.t("x", F32, &[8, 3]);
                        let xp = b.r.permute(x, [0, 2, 1, 3]).expect("a permute");
                        let xp = b.label("xP", xp);
@@ -1288,14 +1289,14 @@ mod lk {
                    },
                    line: "cont p=- d=F32[8,1,3,1][4,32,32,96] s0=xP v=- n=cont" },
             Case { what: "cont of an f32 transpose of four dims, a cast", run: Run::Here, lks: &[Lk::Copy], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let x = b.t("x", F32, &[3, 8, 5, 2]);
                        let xt = b.transposed("xT", x);
                        cont(&b.r, xt)
                    },
                    line: "copy p=- d=F32[8,3,5,2][4,32,96,480] s0=xT v=- n=cast" },
             Case { what: "cont of an f16 transpose, a cast", run: Run::Here, lks: &[Lk::Copy], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let x = b.t("x", F16, &[3, 8, 5, 2]);
                        let xt = b.transposed("xT", x);
                        cont(&b.r, xt)
@@ -1303,14 +1304,14 @@ mod lk {
                    line: "copy p=- d=F16[8,3,5,2][2,16,48,240] s0=xT v=- n=cast" },
             Case { what: "cont of an f16 transpose of three dims, a cast", run: Run::Here, lks: &[Lk::Copy],
                    decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let x = b.t("x", F16, &[3, 8, 5]);
                        let xt = b.transposed("xT", x);
                        cont(&b.r, xt)
                    },
                    line: "copy p=- d=F16[8,3,5,1][2,16,48,240] s0=xT v=- n=cast" },
             Case { what: "concat_rows", run: Run::Here, lks: &[Lk::ConcatRows], decl: NEW,
-                   call: |b| unsafe {
+                   call: |b| {
                        let (x, y) = (b.t("a", F32, &[8, 2]), b.t("b", F32, &[8, 3]));
                        concat_rows(&b.r, x, y)
                    },
@@ -2221,7 +2222,7 @@ mod lk {
                                     where `mask` is −inf."),
         ];
         let safe = ["add", "scale", "mmv", "softmax_rows", "swiglu", "rms_norm", "rms_norm_gate", "l2_norm",
-                    "layer_norm", "rms_norm_pair"];
+                    "layer_norm", "rms_norm_pair", "to_f16", "copy", "cast", "widen", "cont", "concat_rows"];
         let (mut found, mut builders, mut proved) = (Vec::new(), 0, Vec::new());
         for (f, text) in SOURCES.iter().filter(|(f, _)| f.starts_with("ops/")) {
             let mut doc: Vec<&str> = Vec::new();
@@ -2755,9 +2756,9 @@ mod lk {
                 let (d, t) = (Desc { ty: F32, ne, nb: stride }, T { data: null_mut(), ty: F32, ne, nb: stride });
                 let took = (super::strided(&d), super::step(&t, k).ok());
                 assert_eq!(took, (want.is_some(), want), "dim {k}: {n} at {nb} B");
-                // the copy kernels take no empty tensor, and no part of an element at a dim of 1 either
+                // the copy kernels take no empty tensor
                 let got = super::shape_of(&t).map(|(n, s)| (n[k] as i64, s[k]));
-                assert_eq!(got, want.filter(|_| n > 0 && nb % 4 == 0).map(|s| (n, s)), "dim {k}: {n} at {nb} B");
+                assert_eq!(got, want.filter(|_| n > 0).map(|s| (n, s)), "dim {k}: {n} at {nb} B");
                 ne[k] = OVER;
                 assert!(!super::strided(&Desc { ne, ..d }) && super::shape(F32, &ne, &[4; 4]).is_none(), "dim {k}");
             }
@@ -2802,7 +2803,7 @@ mod lk {
             nb[dim - 1] = n as usize * ty.size();
             b.strided("rows", all, ne, nb)
         }
-        let calls: [(&str, Call); 21] = [
+        let calls: [(&str, Call); 38] = [
             ("elem::add: ", |b, n| { let x = b.t("x", F32, &[n]); add(&b.r, x, x) }),
             ("elem::scale: ", |b, n| { let x = b.t("x", F32, &[n]); scale(&b.r, x, 2.0) }),
             ("elem::swiglu: ", |b, n| { let x = b.t("x", F32, &[n]); swiglu(&b.r, x, x, 1.0) }),
@@ -2859,6 +2860,46 @@ mod lk {
                 let (w, x) = (b.t("w", F16, &[8, 2, 2]), apart(b, F32, [8, 2, 2, 1], 2, n));
                 mmv(&b.r, w, x)
             }),
+            ("copy::to_f16: ", |b, n| { let x = b.t("x", F32, &[1, n]); to_f16(&b.r, x) }),
+            ("copy::to_f16: ", |b, n| { let x = apart(b, F32, [8, 2, 2, 1], 1, n); to_f16(&b.r, x) }),
+            ("copy::to_f16: ", |b, n| { let x = apart(b, F32, [8, 2, 2, 1], 2, n); to_f16(&b.r, x) }),
+            ("copy::copy: ", |b, n| { let (x, y) = (b.t("x", F32, &[n]), b.t("y", F16, &[n])); copy(&b.r, x, y) }),
+            // a count of dims that each fit: 2^32 - 2^16 and 2^32
+            ("copy::copy: ", |b, n| {
+                let (x, y) = (b.t("x", F32, &[1 << 16, n >> 16]), b.t("y", F32, &[n >> 16, 1 << 16]));
+                copy(&b.r, x, y)
+            }),
+            ("copy::copy: ", |b, n| {
+                let (x, y) = (apart(b, F16, [8, 2, 2, 2], 3, n), b.t("y", F32, &[64]));
+                copy(&b.r, x, y)
+            }),
+            ("copy::copy: ", |b, n| {
+                let (x, y) = (b.t("x", F32, &[64]), apart(b, F16, [8, 2, 2, 2], 2, n));
+                copy(&b.r, x, y)
+            }),
+            ("copy::cast: ", |b, n| { let x = b.t("x", F16, &[n]); cast(&b.r, x, F32) }),
+            ("copy::cast: ", |b, n| { let x = b.t("x", F32, &[1 << 16, n >> 16]); cast(&b.r, x, F16) }),
+            ("copy::cast: ", |b, n| { let x = apart(b, F16, [8, 2, 2, 2], 3, n); cast(&b.r, x, F16) }),
+            // cont's, whose refusal is cast's
+            ("copy::cast: ", |b, n| { let x = b.t("x", F32, &[1, n]); cont(&b.r, x) }),
+            ("copy::cast: ", |b, n| { let x = apart(b, F32, [8, 2, 2, 1], 2, n); cont(&b.r, x) }),
+            ("copy::widen: ", |b, n| { let x = b.t("x", F16, &[n]); widen(&b.r, x) }),
+            ("copy::concat_rows: ", |b, n| {
+                let (x, y) = (b.t("x", F32, &[1, n]), b.t("y", F32, &[1, 1]));
+                concat_rows(&b.r, x, y)
+            }),
+            ("copy::concat_rows: ", |b, n| {
+                let (x, y) = (b.t("x", F32, &[1, 1]), b.t("y", F32, &[1, n]));
+                concat_rows(&b.r, x, y)
+            }),
+            ("copy::concat_rows: ", |b, n| {
+                let (x, y) = (b.t("x", F32, &[1 << 16, n >> 16]), b.t("y", F32, &[1 << 16, n >> 16]));
+                concat_rows(&b.r, x, y)
+            }),
+            ("copy::concat_rows: ", |b, n| {
+                let (x, y) = (b.t("x", F32, &[8, 2]), apart(b, F32, [8, 2, 1, 1], 1, n));
+                concat_rows(&b.r, x, y)
+            }),
         ];
         for (i, (what, call)) in calls.into_iter().enumerate() {
             let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
@@ -2868,9 +2909,9 @@ mod lk {
             b.r.finish(None, &mut p).unwrap_or_else(|e| panic!("{i}, {what}{e}"));
             let steps = p.tape().step_lines(0);
             let few = !steps.is_empty() && !steps.iter().any(|l| l.starts_with("refused"));
-            let along_x = [0, 1, 2, 3, 4, 5, 7, 10, 12, 17].contains(&i);
-            assert!(if along_x { steps[0].ends_with("threads: more than a launch takes") } else { few },
-                    "{i}, {what}{steps:?}");
+            let along_x = [0, 1, 2, 3, 4, 5, 7, 10, 12, 17, 24, 28, 33, 34, 35].contains(&i);
+            let refused = steps.last().is_some_and(|l| l.ends_with("threads: more than a launch takes"));
+            assert!(if along_x { refused } else { few }, "{i}, {what}{steps:?}");
             let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
             let over = call(&mut b, MOST + 1);
             assert!(over.as_ref().is_err_and(|e| e.starts_with(what)), "{i}, {what}{over:?}");
@@ -2914,6 +2955,15 @@ mod lk {
             Launched { name: words[0], grid, block: number(words[4]), lds: number(words[6]), fields }
         }
 
+        /// `pointer`'s tensor and the bytes into it: 1 is the output, k + 2 source k, as a tape's placeholders are
+        fn place(&self, pointer: &str) -> (usize, u128) {
+            let at = self.fields[pointer];
+            ((at >> 56 & 0x7f) as usize, at & ((1 << 56) - 1))
+        }
+
+        /// The four fields `f`0 to `f`3
+        fn four(&self, f: &str) -> [u128; 4] { from_fn(|k| self.fields[format!("{f}{k}").as_str()]) }
+
         /// What the kernels of the safe builders reach, as their text has it (kernels-rs/gpu's elem.rs, norm.rs and
         /// mmv.rs): for each pointer the element past its last one; then the elements written
         fn reach(&self) -> (Vec<(&'static str, u128)>, u128) {
@@ -2923,15 +2973,36 @@ mod lk {
             let apart = |rows: u128, s: &str| (rows - 1) * v(s);
             let sums = |block: u128| assert!(self.block == block && self.lds >= block / 32 * 4, "{}", self.name);
             match self.name {
-                "add_f32" | "scale" | "swiglu_f32" | "swiglu_f16" => {
+                "add_f32" | "scale" | "swiglu_f32" | "swiglu_f16" | "widen_h" => {
                     let n = v("n");
                     assert!((gx - 1) * self.block < n && n <= gx * self.block && gy * gz == 1, "a thread an element");
                     let from: &[&str] = match self.name {
                         "add_f32" => &["a", "b"],
-                        "scale" => &["x"],
+                        "scale" | "widen_h" => &["x"],
                         _ => &["g", "u"],
                     };
                     (from.iter().chain(&["y"]).map(|&p| (p, n)).collect(), n)
+                }
+                "copy_ff" | "copy_fh" | "copy_hf" | "copy_hh" => {
+                    let [nx, sx, ny, sy] = ["nx", "sx", "ny", "sy"].map(|f| self.four(f));
+                    let n = nx.iter().product();
+                    assert!((gx - 1) * self.block < n && n <= gx * self.block && gy * gz == 1, "a thread an element");
+                    assert_eq!(ny.iter().product::<u128>(), n, "as many in both shapes");
+                    let end = |n: [u128; 4], s: [u128; 4]| (0..4).map(|k| (n[k] - 1) * s[k]).sum::<u128>() + 1;
+                    (vec![("x", end(nx, sx)), ("y", end(ny, sy))], n)
+                }
+                "permute3" | "permute3_h" => {
+                    let n0 = v("n0");
+                    assert!((gx - 1) * self.block < n0 && n0 <= gx * self.block && gy == v("n1"), "a block a row's");
+                    let last = apart(n0, "s0") + apart(gy, "s1") + apart(gz, "s2");
+                    (vec![("x", last + 1), ("y", n0 * gy * gz)], n0 * gy * gz)
+                }
+                "transpose" => {
+                    let tiles = |n: u128, along: u128| (along - 1) * 32 < n && n <= along * 32;
+                    assert!(self.block == 256 && self.lds >= 32 * 33 * 4, "a tile's rows, one float apart");
+                    assert!(tiles(v("b"), gx) && tiles(v("a"), gy), "a block a tile");
+                    let all = v("a") * v("b") * gz;
+                    (vec![("x", all), ("y", all)], all)
                 }
                 "rms_norm_256" | "rms_norm_1024" | "rms_norm_gate_256" | "rms_norm_gate_1024" => {
                     sums(if self.name.ends_with("256") { 256 } else { 1024 });
@@ -2970,12 +3041,83 @@ mod lk {
                 name => panic!("no safe builder's: {name}"),
             }
         }
+
+        /// What the copy kernels move, as their text has it: for each element written, the byte it is read at in the
+        /// source, counted from its pointer's, and the byte it goes to in the output
+        fn moves(&self) -> Vec<(u128, u128)> {
+            let v = |field: &str| self.fields[field];
+            let ((_, x), (_, y)) = (self.place("x"), self.place("y"));
+            let half = |h: bool| if h { 2 } else { 4 };
+            let (ex, ey) = match self.name {
+                "permute3" | "transpose" => (4, 4),
+                "permute3_h" => (4, 2),
+                "widen_h" => (2, 4),
+                copy => (half(copy.starts_with("copy_h")), half(copy.ends_with('h'))),
+            };
+            let of: Vec<(u128, u128)> = match self.name {
+                "widen_h" => (0..v("n")).map(|i| (i, i)).collect(),
+                "permute3" | "permute3_h" => {
+                    let (n0, n1, [s0, s1, s2]) = (v("n0"), v("n1"), ["s0", "s1", "s2"].map(v));
+                    let at = |i2, i1, i0| (i0 * s0 + i1 * s1 + i2 * s2, (i2 * n1 + i1) * n0 + i0);
+                    (0..self.grid[2]).flat_map(|i2| (0..self.grid[1]).map(move |i1| (i2, i1)))
+                        .flat_map(|(i2, i1)| (0..n0).map(move |i0| at(i2, i1, i0))).collect()
+                }
+                "transpose" => {
+                    let (a, b) = (v("a"), v("b"));
+                    (0..self.grid[2] * a * b).map(|i| {
+                        let (z, ib, ia) = (i / (a * b), i / a % b, i % a);
+                        (z * a * b + ib * a + ia, z * a * b + ia * b + ib)
+                    }).collect()
+                }
+                _ => {
+                    let [nx, sx, ny, sy] = ["nx", "sx", "ny", "sy"].map(|f| self.four(f));
+                    let at = |i: u128, n: [u128; 4], s: [u128; 4]| {
+                        let (i1, i2) = (i / n[0], i / n[0] / n[1]);
+                        i % n[0] * s[0] + i1 % n[1] * s[1] + i2 % n[2] * s[2] + i2 / n[2] * s[3]
+                    };
+                    (0..nx.iter().product()).map(|i| (at(i, nx, sx), at(i, ny, sy))).collect()
+                }
+            };
+            of.into_iter().map(|(from, to)| (x + from * ex, y + to * ey)).collect()
+        }
+    }
+
+    /// A tensor of `ty` and `ne`, whole or a view, permuted or not, its rows, planes and samples side by side, 8 or
+    /// 16 B between them or, one time in eight, at one of `strides`. Err for what the recorder refuses
+    fn drawn(r: &Rec, ty: Ty, ne: [i64; 4], strides: &[usize], below: &mut dyn FnMut(usize) -> usize)
+             -> Result<Tn, String> {
+        let axes = [[1, 0, 2, 3], [0, 2, 1, 3], [0, 3, 2, 1], [0, 1, 3, 2]][below(4)];
+        let from: [i64; 4] = from_fn(|k| ne[axes[k] as usize]);
+        let shape = if below(4) == 0 { from } else { ne };
+        let mut nb = [0; 3];
+        let mut next = ty.size();
+        for k in 0..3 {
+            next = next.wrapping_mul(shape[k] as usize).wrapping_add([0, 0, 8, 16][below(4)]);
+            if !strides.is_empty() && below(8) == 0 { next = strides[below(strides.len())]; }
+            nb[k] = next;
+        }
+        let t = if below(3) == 0 {
+            r.leaf(ty, &shape)?
+        } else {
+            r.view_4d(r.leaf(ty, &[1 << 36])?, shape, nb, [0, 2, 4, 8, 64][below(5)])?
+        };
+        if shape == ne { Ok(t) } else { r.permute(t, axes) }
+    }
+
+    /// The numbers of round `round`: a next one below n at each call
+    fn dice(round: usize) -> impl FnMut(usize) -> usize {
+        let mut state = (round as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        move |n| {
+            (0..3).for_each(|k| state ^= if k == 1 { state >> 7 } else { state << [13, 0, 17][k] });
+            (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % n
+        }
     }
 
     /// Every launch that a safe builder leads to stays inside the extents its tensors declare, and writes as many
-    /// elements as its output has: over tensors of every kind that a recording makes, whole, views at any strides,
-    /// permuted ones, with dims of 0 and 1, sizes at the edge of 32 bits, and one tensor for two sources. What a kernel
-    /// reaches is `Launched::reach`'s, a model of its text: who changes a kernel changes it too
+    /// elements as its output has: over whole tensors, views at any strides and permuted ones, with dims of 0 and 1,
+    /// sizes at the edge of 32 bits, and one tensor for two sources. What a builder refuses is not looked at: that is
+    /// `safe_builders_hold_each_condition`'s and `copies_move_each_element_to_its_place`'s. What a kernel reaches is
+    /// `Launched::reach`'s, a model of its text: who changes a kernel changes it too
     #[test]
     fn safe_builders_stay_within_their_tensors() {
         const DIMS: [i64; 16] = [0, 1, 2, 3, 5, 7, 9, 16, 1022, 1023, 1024, 4096, 1 << 22, (1 << 32) - 1, 1 << 32,
@@ -2983,7 +3125,7 @@ mod lk {
         const BYTES: [usize; 16] = [0, 2, 4, 8, 12, 16, 32, 40, 64, 96, 4096, (1 << 34) - 8, (1 << 34) - 4, 1 << 34,
                                     (1 << 34) + 32, usize::MAX - 31];
         type Call = fn(&Rec, &[Tn], i64) -> Result<Tn, String>;
-        let builders: [(&str, Call); 10] = [
+        let builders: [(&str, Call); 16] = [
             ("add", |r, t, _| add(r, t[0], t[1])), ("scale", |r, t, _| scale(r, t[0], 2.0)),
             ("swiglu", |r, t, _| swiglu(r, t[0], t[1], 7.0)),
             ("softmax_rows", |r, t, n| softmax_rows(r, t[0], t[1], 1.0, n)), ("mmv", |r, t, _| mmv(r, t[0], t[1])),
@@ -2992,15 +3134,14 @@ mod lk {
             ("rms_norm_pair", |r, t, _| rms_norm_pair(r, t[0], t[1], t[2], t[3], 1e-6)),
             ("l2_norm", |r, t, _| l2_norm(r, t[0], 1e-6)),
             ("layer_norm", |r, t, _| layer_norm(r, t[0], t[1], t[2], 1e-6)),
+            ("to_f16", |r, t, _| to_f16(r, t[0])), ("copy", |r, t, _| copy(r, t[0], t[1])),
+            ("cast", |r, t, n| cast(r, t[0], if n == 1 { F16 } else { F32 })), ("cont", |r, t, _| cont(r, t[0])),
+            ("widen", |r, t, _| widen(r, t[0])), ("concat_rows", |r, t, _| concat_rows(r, t[0], t[1])),
         ];
-        let mut launched = [0; 10];
-        for round in 0..60_000usize {
-            let mut state = (round as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            let mut below = |n: usize| {
-                (0..3).for_each(|k| state ^= if k == 1 { state >> 7 } else { state << [13, 0, 17][k] });
-                (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % n
-            };
-            let (which, r) = (round % 10, Rec::new());
+        let mut launched = [0; 16];
+        for round in 0..96_000usize {
+            let mut below = dice(round);
+            let (which, r) = (round % 16, Rec::new());
             let ne: [i64; 4] = from_fn(|k| match below(8) {
                 0 if k < 3 => DIMS[below(16)],
                 _ => [1, 2, 3, 4, 6, 8][below(6)],
@@ -3015,27 +3156,18 @@ mod lk {
                 5 => vec![(F32, ne), (F32, row)],
                 6 => vec![(F32, ne), (F32, row), (F32, ne)],
                 7 => vec![(F32, ne), (F32, row), (F32, [ne[0], ne[2], ne[1], ne[3]]), (F32, row)],
-                _ => vec![(F32, ne), (F32, row), (F32, row)],
+                9 => vec![(F32, ne), (F32, row), (F32, row)],
+                10 => vec![(F32, [ne[0], ne[1], ne[2], 1])],
+                11 => vec![(ty, ne), (if below(2) == 0 { F16 } else { F32 }, [ne[1], ne[0], ne[3], ne[2]])],
+                12 => vec![(ty, ne)],
+                13 => vec![(if below(4) == 0 { F16 } else { F32 }, [ne[0], ne[1], ne[2], [1, 1, 1, 2][below(4)]])],
+                14 => vec![(F16, ne)],
+                _ => vec![(F32, [ne[0], ne[1], 1, 1]), (F32, [ne[0], ne[2], 1, 1])],
             };
             let mut made: Vec<Tn> = Vec::new();
             for (i, &(ty, ne)) in shapes.iter().enumerate() {
                 if i > 0 && shapes[i - 1] == (ty, ne) && below(4) == 0 { made.push(made[i - 1]); continue; }
-                let axes = [[1, 0, 2, 3], [0, 2, 1, 3], [0, 3, 2, 1], [0, 1, 3, 2]][below(4)];
-                let from: [i64; 4] = from_fn(|k| ne[axes[k] as usize]);
-                let shape = if below(4) == 0 { from } else { ne };
-                let mut nb = [0; 3];
-                let mut next = ty.size();
-                for k in 0..3 {
-                    next = next.wrapping_mul(shape[k] as usize).wrapping_add([0, 0, 8, 16][below(4)]);
-                    if below(8) == 0 { next = BYTES[below(16)]; }
-                    nb[k] = next;
-                }
-                let t = if below(3) == 0 {
-                    r.leaf(ty, &shape)
-                } else {
-                    r.leaf(ty, &[1 << 36]).and_then(|all| r.view_4d(all, shape, nb, [0, 2, 4, 8, 64][below(5)]))
-                };
-                made.extend(t.and_then(|t| if shape == ne { Ok(t) } else { r.permute(t, axes) }));
+                made.extend(drawn(&r, ty, ne, &BYTES, &mut below));
                 if made.len() <= i { break; }
             }
             if made.len() < shapes.len() { continue; }
@@ -3044,23 +3176,126 @@ mod lk {
             r.sink(y);
             let mut p = Planned::default();
             if r.finish(None, &mut p).is_err() || p.tape().ops.is_empty() { continue; }
-            for line in p.tape().step_lines(0).iter().filter(|l| !l.starts_with("refused")) {
+            let (lines, mut written) = (p.tape().step_lines(0), 0);
+            for line in lines.iter().filter(|l| !l.starts_with("refused")) {
                 launched[which] += 1;
                 let launch = Launched::of(line);
                 let (reached, wrote) = launch.reach();
-                assert_eq!(wrote, r.d(y).nelements() as u128, "{name}'s output: {line}");
+                written += wrote;
                 assert!(launch.grid[0] * launch.block < 1 << 32, "{name}'s threads: {line}");
                 for (pointer, end) in reached {
-                    // a placeholder: 1 the output, k + 2 source k, over no offset
-                    let slot = (launch.fields[pointer] >> 56 & 0x7f) as usize;
-                    assert_eq!(launch.fields[pointer] << 72, 0, "{name}'s {pointer}, an offset: {line}");
+                    let (slot, offs) = launch.place(pointer);
+                    // the output's rows after a's, no other pointer's
+                    assert!(offs == 0 || (name, pointer) == ("concat_rows", "y"), "{name}'s {pointer}: {line}");
                     let d = r.d(if slot == 1 { y } else { made[slot - 2] });
                     let have = d.checked_nbytes().expect("an extent that fits") as u128;
-                    assert!(end * d.ty.size() as u128 <= have, "{name}'s {pointer}, {end} of {d:?}: {line}");
+                    assert!(offs + end * d.ty.size() as u128 <= have, "{name}'s {pointer}, {end} of {d:?}: {line}");
                 }
             }
+            if lines.iter().any(|l| l.starts_with("refused")) { continue; }
+            assert_eq!(written, r.d(y).nelements() as u128, "{name}'s output: {lines:?}");
         }
         assert!(launched.iter().all(|&n| n > 300), "too few launches: {launched:?}");
+    }
+
+    /// Each copy builder puts each element where it belongs: the output's i-th, in its shape's order and at its
+    /// strides, is the source's i-th, a's rows before b's in concat_rows. Over small tensors, whole ones, views and
+    /// permuted ones, each of which is taken, but by widen one that is not contiguous; over a row whose other dims, of
+    /// 1, have odd strides, which nothing steps by; and `cont` and `to_f16` over every set of a few dims and strides,
+    /// those of a transpose and those that miss one by a single stride among them. What a kernel moves is
+    /// `Launched::moves`'s, a model of its text
+    #[test]
+    fn copies_move_each_element_to_its_place() {
+        type Call = fn(&Rec, &[Tn], Ty) -> Result<Tn, String>;
+        let builders: [(&str, Call); 6] = [
+            ("to_f16", |r, t, _| to_f16(r, t[0])), ("copy", |r, t, _| copy(r, t[0], t[1])),
+            ("cast", |r, t, ty| cast(r, t[0], ty)), ("cont", |r, t, _| cont(r, t[0])),
+            ("widen", |r, t, _| widen(r, t[0])), ("concat_rows", |r, t, _| concat_rows(r, t[0], t[1])),
+        ];
+        // where each element of a tensor of `d` lies in it, in its shape's order
+        let places = |d: Desc| -> Vec<u128> {
+            (0..d.nelements() as usize).map(|i| {
+                let ([n0, n1, n2, _], [b0, b1, b2, b3]) = (d.ne.map(|n| n as usize), d.nb);
+                let (i1, i2) = (i / n0, i / n0 / n1);
+                (i % n0 * b0 + i1 % n1 * b1 + i2 % n2 * b2 + i2 / n2 * b3) as u128
+            }).collect()
+        };
+        let mut moved: HashMap<String, usize> = HashMap::new();
+        let mut held = |name: &str, r: &Rec, made: &[Tn], y: Result<Tn, String>| {
+            let of: Vec<Desc> = made.iter().map(|&t| r.d(t)).collect();
+            let y = y.unwrap_or_else(|e| panic!("{name} of {of:?}: {e}"));
+            r.sink(y);
+            let mut p = Planned::default();
+            r.finish(None, &mut p).expect("a plan");
+            let (mut got, lines) = (Vec::new(), p.tape().step_lines(0));
+            for launch in lines.iter().map(|l| Launched::of(l)) {
+                let source = launch.place("x").0 - 2;
+                got.extend(launch.moves().into_iter().map(|(from, to)| (to, source, from)));
+            }
+            let sources = if name == "copy" { &of[..1] } else { &of[..] };
+            let from = sources.iter().enumerate().flat_map(|(k, &d)| places(d).into_iter().map(move |at| (k, at)));
+            let mut want: Vec<_> = places(r.d(y)).into_iter().zip(from).map(|(to, (k, at))| (to, k, at)).collect();
+            got.sort_unstable();
+            want.sort_unstable();
+            assert!(got == want, "{name}: {of:?} into {:?}: {lines:?}", r.d(y));
+            *moved.entry(format!("{name} {}", Launched::of(&lines[0]).name)).or_default() += 1;
+        };
+        for round in 0..9_000 {
+            let (mut below, (name, call), r) = (dice(round), builders[round % 6], Rec::new());
+            let ne: [i64; 4] = from_fn(|k| if k < 2 { [1, 2, 3, 5, 33, 40][below(6)] } else { [1, 1, 2, 3][below(4)] });
+            let [ty, to] = [(); 2].map(|()| if below(2) == 0 { F16 } else { F32 });
+            let shapes = match name {
+                "to_f16" => vec![(F32, [ne[0], ne[1], ne[2], 1])],
+                "copy" => vec![(ty, ne), (to, [ne[1], ne[0], ne[3], ne[2]])],
+                "widen" => vec![(F16, ne)],
+                "concat_rows" => vec![(F32, [ne[0], ne[1], 1, 1]), (F32, [ne[0], ne[2], 1, 1])],
+                _ => vec![(ty, ne)],
+            };
+            // a source's elements may lie over one another, a copy's destination's not
+            let strides = |k: usize| if (name, k) == ("copy", 1) { &[][..] } else { &[0, 4, 8, 12, 40, 264][..] };
+            let made: Result<Vec<Tn>, String> = if name == "cont" && below(3) == 0 {
+                // a whole tensor's first two dims swapped, which few of the others are
+                r.leaf(F32, &[ne[1], ne[0], ne[2]]).and_then(|t| r.permute(t, [1, 0, 2, 3])).map(|t| vec![t])
+            } else {
+                shapes.into_iter().enumerate().map(|(k, (ty, ne))| drawn(&r, ty, ne, strides(k), &mut below)).collect()
+            };
+            // a view at 2 B of an f32 tensor is none
+            let Ok(made) = made else { continue };
+            let y = call(&r, &made, to);
+            if name == "widen" && !r.d(made[0]).contiguous() {
+                assert!(y.is_err(), "widen of {:?}", r.d(made[0]));
+                continue;
+            }
+            held(name, &r, &made, y);
+        }
+        for (name, call) in builders {
+            let r = Rec::new();
+            let row = |ty| {
+                let all = r.leaf(ty, &[64]).expect("a leaf");
+                r.view_4d(all, [3, 1, 1, 1], [5, 7, 9], 0).expect("a view")
+            };
+            let made = [row(if name == "widen" { F16 } else { F32 }), row(F32)];
+            held(name, &r, &made[..if ["copy", "concat_rows"].contains(&name) { 2 } else { 1 }], call(&r, &made, F16));
+        }
+        let (dims, steps) = ([1, 2, 3], [0, 4, 8, 12, 20, 24]);
+        for i in 0..27 * 216 {
+            let ne = [dims[i % 3], dims[i / 3 % 3], dims[i / 9 % 3]];
+            let nb = [steps[i / 27 % 6], steps[i / 162 % 6], steps[i / 972]];
+            for (name, call) in [builders[0], builders[3]] {
+                let r = Rec::new();
+                let all = r.leaf(F32, &[64]).expect("a leaf");
+                let x = r.view_4d(all, [1, ne[0], ne[1], ne[2]], nb, 0).and_then(|v| r.permute(v, [3, 0, 1, 2]));
+                let x = x.expect("a view, its dims from the second on moved to the first");
+                assert_eq!((&r.d(x).ne[..3], &r.d(x).nb[..3]), (&ne[..], &nb[..]));
+                held(name, &r, &[x], call(&r, &[x], F16));
+            }
+        }
+        let mut kinds: Vec<_> = moved.iter().map(|(kind, &n)| (kind.as_str(), n)).collect();
+        kinds.sort_unstable();
+        let all = ["cast copy_ff", "cast copy_fh", "cast copy_hf", "cast copy_hh", "concat_rows copy_ff",
+                   "cont copy_ff", "cont copy_hh", "cont permute3", "cont transpose", "copy copy_ff", "copy copy_fh",
+                   "copy copy_hf", "copy copy_hh", "to_f16 permute3_h", "widen widen_h"];
+        assert!(kinds.iter().map(|k| k.0).eq(all) && kinds.iter().all(|k| k.1 > 40), "each kernel's: {kinds:?}");
     }
 
     /// mmv, l2_norm and layer_norm step along each dim at its own stride: x's rows, channels and samples each at one
@@ -3109,7 +3344,15 @@ mod lk {
         let (i, u) = (without_provenance_mut::<i32>(64), without_provenance_mut::<u32>(64));
         let any = f.cast_const().cast();
         // each at a product that fits, at 2^32, whose low word is 0, and at 2^32 + 2, whose low word is 2
-        let launchers: [(&str, &Launch); 6] = [
+        let square = |a, b| [a, 1, b, 1];
+        let row = [1, 1, 1, 1];
+        let set = |n| kernels::set_rows(f, any, false, f.cast(), true, n, [1; 3], [1; 2], [1; 3], [1; 3]);
+        let launchers: [(&str, &Launch); 9] = [
+            ("copy: ", &|a, b| kernels::copy(any, false, square(a, b), row, f.cast(), true, square(b, a), row)),
+            // y's count alone, whose low word is x's
+            ("copy: ", &|a, b| kernels::copy(any, false, [a.wrapping_mul(b).max(1), 1, 1, 1], row, f.cast(), true,
+                                             square(b, a), row)),
+            ("set_rows: ", &|a, b| set(square(a, b))),
             ("hc_mean: ", &|a, b| kernels::hc_mean(f, f, a, 4, b)),
             ("indexer_pool: ", &|a, b| kernels::indexer_pool(h, h, a, f, i, f, a, b)),
             ("hc_post: ", &|a, b| kernels::hc_post(any, f, f, f, f, a, b, 1, [1; 8], false)),
@@ -3123,6 +3366,12 @@ mod lk {
                 let made = launch(a, b);
                 assert!(made.as_ref().is_err_and(|e| e.starts_with(what)), "{what}{a} x {b}: {made:?}");
             }
+        }
+        // a product past a u64 too: 2^64 + 4, whose low words are 4, into as many, from 4 and into 4
+        let four = [4 * 5 * 5581, 8681, 49477, 384773];
+        let copied = |nx, ny| kernels::copy(any, false, nx, row, f.cast(), true, ny, row);
+        for made in [copied(four, four), copied([4, 1, 1, 1], four), copied(four, [4, 1, 1, 1]), set(four)] {
+            assert!(made.as_ref().is_err_and(|e| e.ends_with("a product that a u32 does not hold")), "{made:?}");
         }
         let gate = |n| kernels::kda_gate(f, f, f, f, n, 2, 1, 0.5, f, 2, 2);
         assert!(gate(1 << 20).is_ok() && gate(HALF).is_err_and(|e| e.starts_with("kda_gate: ")), "beta beside as many");
@@ -3205,7 +3454,34 @@ mod lk {
         let sames = |k: usize| same.map(|t| (k, t));
         let (weight, column) = (plain(F16, [8, 5, 2, 1]), plain(F32, [8, 3, 2, 1]));
         let mask = plain(F32, [10, 2, 1, 1]);
-        let tables: [Table; 14] = [
+        // a copy's: a stride of parts of an element along each dim, F32 and F16
+        let parts = [(F32, x.1, Steps([6, 48, 288])), (F32, x.1, Rows([34, 204, 408])),
+                     (F32, x.1, Rows([32, 194, 388])), (F16, x.1, Steps([3, 24, 144])),
+                     (F16, x.1, Rows([17, 102, 204])), (F16, x.1, Rows([16, 97, 194]))];
+        let cut = |k: usize| parts.map(|t| (k, t));
+        let (other, half) = (plain(F16, [6, 8, 1, 2]), plain(F16, x.1));
+        let rows = plain(F32, [8, 5, 1, 1]);
+        let matrices = |k: usize| [plain(I32, rows.1), plain(F16, rows.1), plain(F32, [7, 5, 1, 1]),
+                                   plain(F32, [9, 5, 1, 1]), plain(F32, [8, 5, 2, 1]), plain(F32, [8, 5, 1, 2]),
+                                   plain(F32, [8, 0, 1, 1]), (F32, rows.1, Rows([34, 170, 170])),
+                                   (F32, rows.1, Steps([6, 48, 240]))].map(|t| (k, t));
+        let tables: [Table; 21] = [
+            ("copy::to_f16: ", |r, t| to_f16(r, t[0]), &[x],
+             &[&[(0, plain(I32, x.1)), (0, half), (0, plain(F32, [8, 6, 2, 2]))][..], &cut(0)].concat()),
+            ("copy::copy: ", |r, t| copy(r, t[0], t[1]), &[x, other],
+             &[&[(0, plain(I32, x.1)), (0, plain(I16, x.1)), (0, plain(F32, [8, 6, 1, 1])),
+                 (0, plain(F32, [8, 7, 2, 1])), (1, plain(I32, other.1)), (1, plain(I16, other.1)),
+                 (1, plain(F16, [6, 8, 1, 1])), (1, plain(F16, [6, 9, 1, 2]))][..], &cut(0), &cut(1)].concat()),
+            ("copy::copy: ", |r, t| copy(r, t[0], t[0]), &[x], &[(0, plain(F32, [8, 0, 2, 1]))]),
+            ("copy::cast: ", |r, t| cast(r, t[0], F32), &[x],
+             &[&[(0, plain(I32, x.1)), (0, plain(I16, x.1)), (0, plain(F32, [8, 0, 2, 1]))][..], &cut(0)].concat()),
+            ("copy::cast: ", |r, t| cont(r, t[0]), &[x],
+             &[&[(0, plain(I32, x.1)), (0, plain(I16, x.1)), (0, plain(I32, [8, 6, 2, 2]))][..], &cut(0)].concat()),
+            ("copy::widen: ", |r, t| widen(r, t[0]), &[half],
+             &[(0, plain(I16, x.1)), (0, x), (0, (F16, x.1, Rows([20, 120, 240]))),
+               (0, (F16, x.1, Steps([4, 16, 96])))]),
+            ("copy::concat_rows: ", |r, t| concat_rows(r, t[0], t[1]), &[rows, plain(F32, [8, 3, 1, 1])],
+             &[matrices(0), matrices(1)].concat()),
             ("elem::add: ", |r, t| add(r, t[0], t[1]), &[x, x], &[sames(0), sames(1)].concat()),
             ("elem::scale: ", |r, t| scale(r, t[0], 2.0), &[x],
              &[(0, plain(F16, x.1)), (0, plain(I32, x.1)), (0, wide), (0, loose)]),
@@ -3477,10 +3753,8 @@ mod lk {
         }
         for ty in Ty::ALL {
             let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
-            let made = unsafe {
-                let x = b.t("x", F32, &[32, 4]);
-                cast(&b.r, x, ty)
-            };
+            let x = b.t("x", F32, &[32, 4]);
+            let made = cast(&b.r, x, ty);
             let builds = matches!(ty, Ty::F32 | Ty::F16);
             let ok = match &made { Ok(_) => builds, Err(e) => !builds && e.starts_with("copy::cast:") };
             assert!(ok, "cast into {ty:?}: {made:?}");

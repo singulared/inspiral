@@ -829,7 +829,7 @@ mod tests {
         let (x, y, z) = (r.external(&a), r.external(&b), r.external(&c));
         assert!(x == y && x != z, "one node a key");
         // no entry of an owner's, whatever its key, so the effect checks take a plan over either
-        for t in [x, z] { r.out(unsafe { copy::cast(&r, t, Ty::F32) }.expect("a cast")); }
+        for t in [x, z] { r.out(copy::cast(&r, t, Ty::F32).expect("a cast")); }
         let checked = Backend::new(false, ExecOpts { checks: Checks::Effects, ..ExecOpts::default() });
         assert!(checked.expect("a CPU backend").measure(&r).is_ok(), "under the effect checks");
         drop((a, b, c, r));

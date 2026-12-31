@@ -463,11 +463,11 @@ pub(crate) mod tests {
     }
 
     /// No code outside the crate records a launch without `unsafe`, but by a builder that shows its checks to be enough
-    /// or by `Rec::cast_f16`, which checks first, nor makes or changes an Import but by `Plan::export`. Held as text,
+    /// or by `Rec::cast_f16`, the memo of one, nor makes or changes an Import but by `Plan::export`. Held as text,
     /// since a `compile_fail` holds one case: rec.rs's `node`, `Out`, `ExtKey::import` and each field of `Import` are
     /// the crate's alone; `node` is `unsafe`, rec.rs's one word of it, and called in ops/ alone, and the `launch` it
     /// calls by it alone; each `unsafe` block in ops/ is one of those listed here, with its reason above it: a safe
-    /// builder's node, the cast of copy.rs's `cast_f16`, and the fixtures' `Exl3Counters::fake`, which records nothing;
+    /// builder's node, and the fixtures' `Exl3Counters::fake`, which records nothing;
     /// rec.rs is the one file to name a builders' module; an Import is made in plan.rs, once. Not seen here: a call
     /// that a macro spells, and a new `pub fn` that gives out an Import which another fn made.
     #[test]
@@ -514,7 +514,9 @@ pub(crate) mod tests {
             }
         }
         assert!(nodes >= 45, "the builders' nodes read: {nodes}");
-        assert_eq!(calls, [("ops/copy.rs", "cast_f16"), ("ops/counters.rs", "fake"), ("ops/elem.rs", "add"),
+        assert_eq!(calls, [("ops/copy.rs", "to_f16"), ("ops/copy.rs", "copy"), ("ops/copy.rs", "cast"),
+                           ("ops/copy.rs", "widen"), ("ops/copy.rs", "cont"), ("ops/copy.rs", "concat_rows"),
+                           ("ops/counters.rs", "fake"), ("ops/elem.rs", "add"),
                            ("ops/elem.rs", "scale"), ("ops/elem.rs", "mmv"), ("ops/elem.rs", "softmax_rows"),
                            ("ops/elem.rs", "swiglu"), ("ops/norm.rs", "rms_norm_node"), ("ops/norm.rs", "l2_norm"),
                            ("ops/norm.rs", "layer_norm"), ("ops/norm.rs", "rms_norm_pair")], "an unsafe block in ops/");
@@ -527,8 +529,6 @@ pub(crate) mod tests {
                 assert!(above.into_iter().any(|l| l.starts_with("// SAFETY: ")), "{f}:{}: no reason", i + 1);
             }
         }
-        let checked = "    r.within_root(x).map_err(|e| format!(\"cast_f16: {e}\"))?;\n    unsafe { cast(r, x, ";
-        assert!(code_of("ops/copy.rs").contains(checked), "cast_f16 checks first");
         assert_eq!(named, [("lk.rs", "use super::ops::{self, LidParams, Lower};"),
                            ("lk.rs", "($f:ident) => { (ops::$f as Lower, stringify!($f)) };"),
                            ("plan.rs", "Ok(Import { from: self.id, key: ExtKey::import(self.id, t), d: self.ctx.d(t), \

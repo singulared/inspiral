@@ -250,6 +250,11 @@ impl Tape {
     }
 
     /// Every launch in order on `stream` (`issue`). Returns once the last launch is issued, not when it is done.
+    ///
+    /// # Safety
+    /// The tape is that of a plan which plan.rs's `ours` or `ordered` let through, so that each launch's tensors lie
+    /// within their roots (`held_lives`, `held_roots`): the builders' proofs rest on it. What it is bound to stays
+    /// allocated, and no one else's to touch, until the stream is done. And `stream` is a live one of HIP's.
     pub unsafe fn run(&self, stream: *mut c_void) -> Result<(), String> {
         unsafe { self.issue(0..self.steps.len(), stream) }?;
         LAUNCHES.fetch_add(self.ops.len() as u64, Ordering::Relaxed);
