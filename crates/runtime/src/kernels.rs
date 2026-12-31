@@ -670,6 +670,27 @@ pub fn kda_gate(x: *const f32, dt_bias: *const f32, a: *const f32, y: *mut f32, 
     Dispatch::new(KernelId::kda_gate, geom, &args, "kda_gate")
 }
 
+/// Gated DeltaNet's gates (see `abi::gdn_gate`): the decay gate of `rows` rows of `heads` heads, each value for
+/// `head_dim` channels, then beta; x's and b's rows `strides` floats apart.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_gate(x: *const f32, dt_bias: *const f32, a: *const f32, b: *const f32, y: *mut f32, heads: u32, rows: u32,
+                head_dim: u32, strides: [u32; 2]) -> Result<Dispatch, String> {
+    use abi::gdn_gate::{grid, BLOCK, LDS_BYTES};
+    let [x_stride, b_stride] = strides;
+    if heads == 0 || rows == 0 || head_dim == 0 || x_stride < heads || b_stride < heads {
+        return Err(format!("gdn_gate: {rows} rows of {heads} heads of {head_dim}, at {x_stride} and {b_stride}"));
+    }
+    // the gate's channels, then one beta: `head_dim + 1` floats a head of a row
+    let all = head_dim.checked_add(1).and_then(|n| n.checked_mul(heads)).and_then(|n| n.checked_mul(rows));
+    let all = all.ok_or_else(|| {
+        format!("gdn_gate: {rows} rows of {heads} heads of {head_dim}: more elements than a u32 holds")
+    })?;
+    let geom = Geom { grid: [grid(all), 1, 1], block: BLOCK, lds: LDS_BYTES };
+    let args = k::gdn_gate::Args { x: In(x), dt_bias: In(dt_bias), a: In(a), b: In(b), y: Out(y), heads, rows, head_dim,
+                                   x_stride, b_stride };
+    Dispatch::new(KernelId::gdn_gate, geom, &args, "gdn_gate")
+}
+
 /// LayerNorm (see `abi::layer_norm`): rows × channels × samples rows of `ncols` at x's strides (floats).
 #[allow(clippy::too_many_arguments)]
 pub fn layer_norm(x: *const f32, w: *const f32, b: *const f32, y: *mut f32, ncols: u32, nrows: u32, nchannels: u32,
@@ -689,14 +710,28 @@ pub fn layer_norm(x: *const f32, w: *const f32, b: *const f32, y: *mut f32, ncol
 #[allow(clippy::too_many_arguments)]
 pub fn l2_norm(x: *const f32, y: *mut f32, ncols: u32, nrows: u32, nchannels: u32, nsamples: u32, strides: [u32; 3],
                eps: f32) -> Result<Dispatch, String> {
+    l2_norm_as(KernelId::l2_norm, "l2_norm", x, y, [ncols, nrows, nchannels, nsamples], strides, eps)
+}
+
+/// `l2_norm` with eps added to the sum of the squares (`abi::l2_norm`'s NAME_ADD_EPS), at the same arguments.
+#[allow(clippy::too_many_arguments)]
+pub fn l2_norm_add_eps(x: *const f32, y: *mut f32, ncols: u32, nrows: u32, nchannels: u32, nsamples: u32,
+                       strides: [u32; 3], eps: f32) -> Result<Dispatch, String> {
+    l2_norm_as(KernelId::l2_norm_add_eps, "l2_norm_add_eps", x, y, [ncols, nrows, nchannels, nsamples], strides, eps)
+}
+
+/// Either form of l2_norm, `id`, named `what`.
+fn l2_norm_as(id: KernelId, what: &'static str, x: *const f32, y: *mut f32, dims: [u32; 4], strides: [u32; 3], eps: f32)
+              -> Result<Dispatch, String> {
     use abi::l2_norm::{BLOCK, LDS_BYTES, MAX_COLS};
+    let [ncols, nrows, nchannels, nsamples] = dims;
     if ncols == 0 || ncols > MAX_COLS || nrows == 0 || nchannels == 0 || nsamples == 0 {
-        return Err(format!("l2_norm: {nrows} x {nchannels} x {nsamples} rows of {ncols} (at most {MAX_COLS} columns)"));
+        return Err(format!("{what}: {nrows} x {nchannels} x {nsamples} rows of {ncols} (at most {MAX_COLS} columns)"));
     }
     let [s_row, s_channel, s_sample] = strides;
     let geom = Geom { grid: [nrows, nchannels, nsamples], block: BLOCK, lds: LDS_BYTES };
     let args = k::l2_norm::Args { x: In(x), y: Out(y), ncols, nrows, nchannels, s_row, s_channel, s_sample, eps };
-    Dispatch::new(KernelId::l2_norm, geom, &args, "l2_norm")
+    Dispatch::new(id, geom, &args, what)
 }
 
 /// The pair norm (see `abi::rms_norm`, PAIR_NAMES): `rows` rows of y [2 · ncols] from x0 and x1 (rows `s0` and `s1`

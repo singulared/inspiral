@@ -22,7 +22,7 @@ use core::arch::amdgpu::{workgroup_id_x, workgroup_id_y, workitem_id_x};
 use core::intrinsics::fmaf32;
 use core::intrinsics::gpu::gpu_launch_sized_workgroup_mem;
 
-use crate::gpu::{expf, expf_fast, swap16, sync_threads, warp_reduce_sum, xmask};
+use crate::gpu::{expf, expf_fast, sigmoid, softplus, swap16, sync_threads, warp_reduce_sum, xmask};
 use inspiral_kernel_abi as abi;
 
 /// The port.
@@ -101,6 +101,27 @@ pub unsafe fn scan<const V: u32>(lane: usize, col: usize, n: usize, st: *mut f32
         }
     }
     unsafe { *st.add(at(0)) = s[0]; *st.add(at(1)) = s[1]; *st.add(at(2)) = s[2]; *st.add(at(3)) = s[3]; }
+}
+
+/// Gated DeltaNet's gates (`abi::gdn_gate`): the decay gate `a · softplus(x + dt_bias)` of a head, the same value for
+/// each of its channels, then beta. The scans read a gate for each channel, as KDA has it.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gdn_gate(x: *const f32, dt_bias: *const f32, a: *const f32, b: *const f32, y: *mut f32, heads: u32,
+                       rows: u32, head_dim: u32, x_stride: u32, b_stride: u32) {
+    let i = workgroup_id_x() * abi::gdn_gate::BLOCK + workitem_id_x();
+    let gates = heads * rows;
+    let n = gates * head_dim;
+    if i < n {
+        let g = i / head_dim;
+        let (r, h) = ((g / heads) as usize, (g % heads) as usize);
+        let v = unsafe { *x.add(r * x_stride as usize + h) + *dt_bias.add(h) };
+        unsafe { *y.add(i as usize) = *a.add(h) * softplus(v) };
+    } else if i - n < gates {
+        let g = i - n;
+        let (r, h) = ((g / heads) as usize, (g % heads) as usize);
+        unsafe { *y.add(i as usize) = sigmoid(*b.add(r * b_stride as usize + h)) };
+    }
 }
 
 /// The prefill scan: the tiled kernel (`gated_delta_net_tiled_cuda<128, 8, 8, 16, KDA, keep>`, Piotr Wilkin's, with

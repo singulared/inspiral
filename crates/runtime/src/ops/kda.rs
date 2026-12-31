@@ -1,8 +1,8 @@
 //! The kda builders: the KDA layers' gates, convolution and prefill scan, and for the batched decode the lanes'
-//! windows, scan and stores (`kda_win`, `kda_scan`, `kda_put`), which share one descriptor. Their launches are
-//! ops.rs's.
+//! windows, scan and stores (`kda_win`, `kda_scan`, `kda_put`), which share one descriptor. Gated DeltaNet's layers
+//! take the same but for their gates (`gdn_gate`). Their launches are ops.rs's.
 
-use super::{fits, ins};
+use super::{fits, ins, product, row_stride};
 use crate::lk::{DstEff, Eff, Lk};
 use crate::rec::{Desc, Ext, Out, Rec, Tn};
 use crate::tensor::Ty;
@@ -24,6 +24,35 @@ pub unsafe fn kda_gate(ctx: &Rec, x: Tn, dt_bias: Tn, a: Tn, b: Tn, head_dim: i6
     if !ok { return Err(format!("kda::kda_gate: x F32 [{d_inner}, rows] contiguous, dt_bias F32 [{d_inner}], a F32 [{n_head}] with {n_head} x {head_dim} = {d_inner}, b F32 [{n_head}, rows] at a row stride")); }
     ctx.node(Lk::KdaGate { head_dim: fits(head_dim)?, lower }, Ty::F32, &[(d_inner + n_head) * rows, 1, 1, 1],
              &ins(&[x, dt_bias, a, b]), Out::New, DstEff::Full, "kda_gate")
+}
+
+/// Gated DeltaNet's two gates as one kernel (`kernels::gdn_gate`), in the form that `gdn_scan` and `kda_scan` read. x
+/// F32 [heads, rows], `a · x` of the layer, and b F32 [heads, rows], `b · x`, each with its rows at one stride (so both
+/// may be columns of one product); dt_bias F32 `[heads]`; a F32 `[heads]`, −exp(A_log). y F32
+/// [(head_dim + 1) · heads · rows]: the decay gate `a · softplus(x + dt_bias)`, [head_dim, heads, rows], the same value
+/// for each channel of a head, then beta, `sigmoid(b)`, [heads, rows], each viewed out by the caller.
+pub fn gdn_gate(ctx: &Rec, x: Tn, dt_bias: Tn, a: Tn, b: Tn, head_dim: i64) -> Result<Tn, String> {
+    let (dx, db) = (ctx.d(x), ctx.d(b));
+    let heads = dx.ne[0];
+    let rows: i64 = product(&dx.ne[1..])?;
+    // rows of `heads` floats, `rows` of them, at one stride and none within another
+    let at_a_stride = |t: &Desc| row_stride(t.ty, &t.ne, &t.nb).is_some_and(|s| i64::from(s) >= heads)
+        && t.ne[0] == heads && product(&t.ne[1..]) == Ok(rows);
+    let vec = |v: Tn| { let v = ctx.d(v); v.ty == Ty::F32 && v.contiguous() && v.nelements() == heads };
+    let per_head = head_dim.checked_add(1).filter(|_| head_dim > 0);
+    let all = per_head.and_then(|n| product::<u32>(&[n, heads, rows]).ok()).filter(|&n| n > 0);
+    let (Some(all), true) = (all, at_a_stride(&dx) && at_a_stride(&db) && vec(dt_bias) && vec(a)) else {
+        return Err(format!("kda::gdn_gate: x and b F32 [heads, rows], their rows at one stride of whole floats, \
+                            dt_bias and a F32 [heads] contiguous, heads of {head_dim} >= 1, (head_dim + 1) heads rows \
+                            a u32 above 0; got {dx:?}, {db:?}"));
+    };
+    // SAFETY: the launch goes over `rows` rows of `heads` floats of x and of b, which have that many, each at the
+    // stride they lie at, over `heads` floats of dt_bias and of a, and writes `head_dim + 1` floats for each head of
+    // each row, which the output has: their count fits the 32 bits that the kernel counts in
+    unsafe {
+        ctx.node(Lk::GdnGate { head_dim: fits(head_dim)? }, Ty::F32, &[i64::from(all)], &ins(&[x, dt_bias, a, b]),
+                 Out::New, DstEff::Full, "gdn_gate")
+    }
 }
 
 /// The KDA prefill scan as a Rust kernel, ggml's `gated_delta_net` (its tiled kernel) bit for bit, in its packed output

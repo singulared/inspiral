@@ -54,9 +54,10 @@ unsafe fn rms_norm_row<const B: usize, const GATE: bool>(x: *const f32, w: *cons
 /// ggml's l2_norm (norm.cu `l2_norm_f32<32>`, fewer than 1024 columns): one wave per row, its squares in one FMA chain
 /// over the lane's columns (stride 32), the wave's butterfly, scale = rsqrtf(fmaxf(sum, eps²)), y = scale · x. The grid is
 /// ggml's (row, channel, sample), each with its stride into x; y contiguous in that order.
+/// With ADD the scale is rsqrtf(sum + eps), Gated DeltaNet's: this project's own form of the same loop.
 #[inline(always)]
-pub unsafe fn l2_norm(x: *const f32, y: *mut f32, ncols: u32, nrows: u32, nchannels: u32, s_row: u32, s_channel: u32, s_sample: u32,
-                      eps: f32) {
+pub unsafe fn l2_norm<const ADD: bool>(x: *const f32, y: *mut f32, ncols: u32, nrows: u32, nchannels: u32, s_row: u32,
+                                       s_channel: u32, s_sample: u32, eps: f32) {
     let (row, channel, sample) = (workgroup_id_x() as usize, workgroup_id_y() as usize, workgroup_id_z() as usize);
     let (tid, n) = (workitem_id_x() as usize, ncols as usize);
     let x = unsafe { x.add(sample * s_sample as usize + channel * s_channel as usize + row * s_row as usize) };
@@ -68,7 +69,8 @@ pub unsafe fn l2_norm(x: *const f32, y: *mut f32, ncols: u32, nrows: u32, nchann
         s = fmaf32(v, v, s);
         c += 32;
     }
-    let scale = rsqrtf(fmaxf(warp_reduce_sum(s), eps * eps));
+    let s = warp_reduce_sum(s);
+    let scale = rsqrtf(if ADD { s + eps } else { fmaxf(s, eps * eps) });
     let mut c = tid;
     while c < n {
         unsafe { *y.add(c) = scale * *x.add(c) };

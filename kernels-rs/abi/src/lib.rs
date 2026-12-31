@@ -38,7 +38,7 @@ pub use elem::{add_f32, copy, embed_q8, gather_rows, hc_mean, kda_gate, mmv, per
                transpose};
 pub use exl3::{exl3_dequant_t, exl3_fold, exl3_fold_t, exl3_linear, exl3_linear_ids, exl3_moe_gemm, exl3_rot};
 pub use hc::{hc_mix, hc_post};
-pub use kda::{gdn_scan, kda_conv, kda_put, kda_scan, kda_win, KdaEntry};
+pub use kda::{gdn_gate, gdn_scan, kda_conv, kda_put, kda_scan, kda_win, KdaEntry};
 pub use legacy::{exl3_dequant, exl3_gemv_spike, expf_probe, lds_echo, lds_probe, shadow_cmp, topk_argsort, topk_compact,
                  topk_rank_sort, vadd, vadd_mutant, wmma_probe};
 pub use lid::{lid_scores, lid_select, lid_wmma, topk_radix, topk_select};

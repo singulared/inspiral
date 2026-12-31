@@ -1,5 +1,5 @@
 //! The KDA layers' kernels (list.rs's KDA family): the convolution and its windows, the prefill scan, the lanes'
-//! scan and what a lane keeps.
+//! scan and what a lane keeps; and Gated DeltaNet's gates, whose layers take the others as they are.
 
 use core::mem::offset_of;
 
@@ -32,6 +32,19 @@ pub mod gdn_scan {
     pub const BLOCK: u32 = (WARPS * 32) as u32;
     pub const LDS_BYTES: u32 = ((3 * TT * 128 + TT * WARPS * COLS + TT) * 4) as u32;
     pub const fn blocks_per_head() -> u32 { (128 / (WARPS * COLS)) as u32 }
+}
+
+/// `gdn_gate(x, dt_bias, a, b, y, heads, rows, head_dim, x_stride, b_stride)`: Gated DeltaNet's two gates, in the form
+/// that the scans read. y[0..head_dim · heads · rows] is the decay gate, one value a head, written for each of the
+/// head's channels: `a[h]` · softplus(`x[r · x_stride + h]` + `dt_bias[h]`), where `a[h]` is −exp of the layer's
+/// `A_log`; the scan takes its exp. The heads · rows floats after it are beta, sigmoid(`b[r · b_stride + h]`). x and b
+/// are read at their row strides, so both may be columns of one product. One element per thread.
+pub mod gdn_gate {
+    pub const NAME: &[u8] = b"gdn_gate\0";
+    pub const BLOCK: u32 = 256;
+    pub const LDS_BYTES: u32 = 0;
+    /// The blocks for `n` elements, both gates together.
+    pub const fn grid(n: u32) -> u32 { n.div_ceil(BLOCK) }
 }
 
 /// One entry of a KDA descriptor: `rows` rows from `row0` on are `lane`'s, their planes from `plane0` on; no rows, an

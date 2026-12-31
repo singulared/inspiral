@@ -1,5 +1,5 @@
-//! Launches the EXL3 kernels one at a time and holds their results to a model of them on the CPU, which decodes with
-//! `inspiral-exl3`.
+//! Launches kernels one at a time and holds their results to the CPU: the EXL3 kernels to a model of them, which
+//! decodes with `inspiral-exl3`, and those of Gated DeltaNet to their formulas and to the layer of `inspiral-qwen4`.
 //!
 //! ```text
 //! inspiral-kernel-check CODE_OBJECT [--hip LIBRARY] [--pack FILE LAYER...]
@@ -9,6 +9,7 @@
 //! gfx1151 GPU and the HIP runtime, by default `libamdhip64.so.7`. The exit status is 1 if a result is wrong.
 
 mod cases;
+mod delta_net;
 mod hip;
 mod model;
 
@@ -132,6 +133,9 @@ fn run(arguments: Vec<String>) -> Result<usize, Box<dyn Error>> {
         worst > 0.1,
         format!("off by {worst:.1e}"),
     );
+    for (what, right, detail) in delta_net::check(&device)? {
+        report(what, right, detail);
+    }
     println!("{:.1} s", start.elapsed().as_secs_f64());
     Ok(wrong)
 }

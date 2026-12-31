@@ -21,4 +21,6 @@ half = "2"
 inspiral-exl3 = { path = "../../crates/exl3" }
 inspiral-kernel-abi = { path = "../abi" }
 inspiral-loader = { path = "../../crates/loader" }
+inspiral-qwen4 = { path = "../../crates/qwen4" }
 libloading = "0.9"
+ndarray = "0.17"

@@ -126,7 +126,7 @@ pub fn distance(found: &[f64], expected: &[f64]) -> f64 {
 }
 
 /// SplitMix64, so that every run has the same layers.
-struct Random(u64);
+pub struct Random(pub u64);
 
 impl Random {
     fn next(&mut self) -> u64 {
@@ -137,7 +137,8 @@ impl Random {
         value ^ (value >> 31)
     }
 
-    fn signed(&mut self) -> f32 {
+    /// A value between -1 and 1.
+    pub fn signed(&mut self) -> f32 {
         (self.next() >> 40) as f32 / (1 << 23) as f32 - 1.0
     }
 

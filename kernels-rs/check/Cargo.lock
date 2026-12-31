@@ -88,7 +88,9 @@ dependencies = [
  "inspiral-exl3",
  "inspiral-kernel-abi",
  "inspiral-loader",
+ "inspiral-qwen4",
  "libloading",
+ "ndarray",
 ]
 
 [[package]]
@@ -99,6 +101,17 @@ dependencies = [
  "io-uring",
  "libc",
  "safetensors",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "inspiral-qwen4"
+version = "0.0.0"
+dependencies = [
+ "inspiral-exl3",
+ "inspiral-loader",
+ "ndarray",
  "serde",
  "serde_json",
 ]

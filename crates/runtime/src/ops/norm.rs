@@ -1,4 +1,5 @@
-//! The norm builders: RMS norm, alone, gated or in a pair, L2 norm and LayerNorm. Their launches are ops.rs's.
+//! The norm builders: RMS norm, alone, gated or in a pair, L2 norm in two forms and LayerNorm. Their launches are
+//! ops.rs's.
 
 use super::{fits, ins, product, row_stride, strided};
 use crate::lk::{DstEff, Lk};
@@ -38,15 +39,27 @@ fn rms_norm_node(ctx: &Rec, x: Tn, w: Tn, gate: Option<Tn>, eps: f32, name: &str
 /// ggml's l2_norm as one Rust kernel, bit for bit (`kernels::l2_norm`): x F32 with `ne[0]` < 1024 and contiguous rows,
 /// at any strides beyond (KDA's q and k as one 4D view of the conv output); y F32 of x's shape, contiguous.
 pub fn l2_norm(ctx: &Rec, x: Tn, eps: f32) -> Result<Tn, String> {
+    l2_norm_node(ctx, x, Lk::L2Norm { eps }, "l2_norm")
+}
+
+/// Each row of x divided by `sqrt(Σx² + eps)` (`kernels::l2_norm_add_eps`), x as for `l2_norm`. A dim of x at a stride
+/// of 0 gives the same rows again: Gated DeltaNet's q and k, a key head for each of its value heads. One view takes q
+/// and k together with up to two value heads for each key head, as a view may not have more bytes than what it is of.
+pub fn l2_norm_add_eps(ctx: &Rec, x: Tn, eps: f32) -> Result<Tn, String> {
+    l2_norm_node(ctx, x, Lk::L2NormAddEps { eps }, "l2_norm_add_eps")
+}
+
+/// The node of either form, `lk`, named `name`.
+fn l2_norm_node(ctx: &Rec, x: Tn, lk: Lk, name: &str) -> Result<Tn, String> {
     let t = ctx.d(x);
     let ok = t.ty == Ty::F32 && t.nb[0] == 4 && t.ne[0] < 1024 && t.nb[1..].iter().all(|&nb| nb % 4 == 0)
         && strided(&t);
     if !ok {
-        return Err(format!("norm::l2_norm: x F32, fewer than 1024 contiguous columns, sizes and strides a u32; {t:?}"));
+        return Err(format!("norm::{name}: x F32, fewer than 1024 contiguous columns, sizes and strides a u32; {t:?}"));
     }
     // SAFETY: the launch goes over x's dims at x's own strides, whole floats that fit, and writes the output, which is
     // contiguous and of x's shape
-    unsafe { ctx.node(Lk::L2Norm { eps }, Ty::F32, &t.ne, &ins(&[x]), Out::New, DstEff::Full, "l2_norm") }
+    unsafe { ctx.node(lk, Ty::F32, &t.ne, &ins(&[x]), Out::New, DstEff::Full, name) }
 }
 
 /// ggml's norm, then its mul by w and add of b, as one Rust kernel, bit for bit (`kernels::layer_norm`): x F32 with

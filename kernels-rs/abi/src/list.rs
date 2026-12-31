@@ -61,7 +61,8 @@ macro_rules! for_each_kernel {
     layer_norm [layer_norm] {
         x: $crate::In<f32>, w: $crate::In<f32>, b: $crate::In<f32>, y: $crate::Out<f32>, ncols: u32, nrows: u32,
         nchannels: u32, s_row: u32, s_channel: u32, s_sample: u32, eps: f32 }
-    l2_norm [l2_norm] {
+    // eps: l2_norm takes max(sum, eps²), l2_norm_add_eps sum + eps
+    l2_norm [l2_norm, l2_norm_add_eps] {
         x: $crate::In<f32>, y: $crate::Out<f32>, ncols: u32, nrows: u32, nchannels: u32, s_row: u32, s_channel: u32,
         s_sample: u32, eps: f32 }
 
@@ -135,6 +136,9 @@ macro_rules! for_each_kernel {
         q: $crate::In<f32>, k: $crate::In<f32>, v: $crate::In<f32>, g: $crate::In<f32>, beta: $crate::In<f32>,
         state: $crate::In<f32>, out: $crate::Out<f32>, heads: u32, rows: u32, sq1: u32, sq2: u32, sv1: u32, sv2: u32,
         sb1: u32, sb2: u32, scale: f32, kslots: u32 }
+    gdn_gate [gdn_gate] {
+        x: $crate::In<f32>, dt_bias: $crate::In<f32>, a: $crate::In<f32>, b: $crate::In<f32>, y: $crate::Out<f32>,
+        heads: u32, rows: u32, head_dim: u32, x_stride: u32, b_stride: u32 }
     // planes written only for an entry of more than one row (its rows but the last)
     kda_scan [kda_scan] {
         q: $crate::In<f32>, k: $crate::In<f32>, v: $crate::In<f32>, g: $crate::In<f32>, beta: $crate::In<f32>,

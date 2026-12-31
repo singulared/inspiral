@@ -131,6 +131,26 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + expf(-x))
 }
 
+/// `ln(1 + e^x)`, as `max(x, 0) + ln(1 + e)` with `e = expf(-|x|)`, so that nothing overflows. For e in [0, 1]
+/// `ln(1 + e) = 2 · atanh(s)` with `s = e / (2 + e)`, at most 1/3, and the series of atanh stops after s¹³: what is
+/// left out is less than 2e-8 of the value. Where e is small the result keeps its relative precision, which a logarithm
+/// of the rounded sum `1 + e` would lose.
+#[inline(always)]
+pub fn softplus(x: f32) -> f32 {
+    use core::intrinsics::fmaf32;
+    let e = expf(-x.abs());
+    let s = e / (2.0 + e);
+    let q = s * s;
+    let mut p = 1.0 / 13.0;
+    p = fmaf32(p, q, 1.0 / 11.0);
+    p = fmaf32(p, q, 1.0 / 9.0);
+    p = fmaf32(p, q, 1.0 / 7.0);
+    p = fmaf32(p, q, 1.0 / 5.0);
+    p = fmaf32(p, q, 1.0 / 3.0);
+    let twice = s + s;
+    fmaxf(x, 0.0) + fmaf32(twice, q * p, twice)
+}
+
 /// Piotr Wilkin's `gdn_permlanex16_swap` (`ggml_cuda_dpp_permlanex16_swap` in this project's ggml fork): lane i
 /// reads lane i xor 16, across the two rows.
 #[inline(always)]

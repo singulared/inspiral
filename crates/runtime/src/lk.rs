@@ -34,6 +34,8 @@ pub enum Lk {
     RmsNorm { eps: f32 },
     KdaGate { head_dim: u32, lower: f32 },
     L2Norm { eps: f32 },
+    /// l2_norm with eps added to the sum
+    L2NormAddEps { eps: f32 },
     LayerNorm { eps: f32 },
     RmsNormPair { eps: f32 },
     EmbedQ8,
@@ -54,6 +56,7 @@ pub enum Lk {
     ConcatRows,
     /// `mode` 0 the cells, 1 the mask, 2 visible
     SelExpand { mode: u32, kpool: u32 },
+    GdnGate { head_dim: u32 },
     GdnScan { kslots: u32 },
     IndexerPool,
     KdaConvWin,
@@ -124,6 +127,7 @@ impl Lk {
             Lk::RmsNorm { .. } => lower!(rms_norm),
             Lk::KdaGate { .. } => lower!(kda_gate),
             Lk::L2Norm { .. } => lower!(l2_norm),
+            Lk::L2NormAddEps { .. } => lower!(l2_norm_add_eps),
             Lk::LayerNorm { .. } => lower!(layer_norm),
             Lk::RmsNormPair { .. } => lower!(rms_norm_pair),
             Lk::EmbedQ8 => lower!(embed_q8),
@@ -142,6 +146,7 @@ impl Lk {
             Lk::Cont => lower!(cont),
             Lk::ConcatRows => lower!(concat_rows),
             Lk::SelExpand { .. } => lower!(sel_expand),
+            Lk::GdnGate { .. } => lower!(gdn_gate),
             Lk::GdnScan { .. } => lower!(gdn_scan),
             Lk::IndexerPool => lower!(indexer_pool),
             Lk::KdaConvWin => lower!(kda_conv_win),
@@ -177,13 +182,13 @@ impl Lk {
             Lk::HcMixFin { rms_eps, eps, iters } | Lk::HcMix { rms_eps, eps, iters } => {
                 words(&[rms_eps.to_bits(), eps.to_bits(), iters])
             }
-            Lk::RmsNorm { eps } | Lk::L2Norm { eps } | Lk::LayerNorm { eps } | Lk::RmsNormPair { eps } => {
-                words(&[eps.to_bits()])
-            }
+            Lk::RmsNorm { eps } | Lk::L2Norm { eps } | Lk::L2NormAddEps { eps } | Lk::LayerNorm { eps }
+            | Lk::RmsNormPair { eps } => words(&[eps.to_bits()]),
             Lk::KdaGate { head_dim, lower } => words(&[head_dim, lower.to_bits()]),
             Lk::Scale { s } => words(&[s.to_bits()]),
             Lk::SoftmaxRows { scale, per_mask } => words(&[scale.to_bits(), per_mask]),
             Lk::SelExpand { mode, kpool } => words(&[mode, kpool]),
+            Lk::GdnGate { head_dim } => words(&[head_dim]),
             Lk::GdnScan { kslots } => words(&[kslots]),
             Lk::KdaKeep { end } => words(&[end]),
             Lk::MoeRouter { n_used, clamp, scale } => words(&[n_used, clamp.to_bits(), scale.to_bits()]),
@@ -259,10 +264,12 @@ mod tests {
             Lk::Exl3MoeGemm { x_div: 8, v2: true }, Lk::Exl3MoeGemm { x_div: 1, v2: false }, Lk::HcMixPart,
             Lk::HcMixFin { rms_eps: 1e-6, eps: 1e-5, iters: 20 }, Lk::HcMix { rms_eps: 2e-6, eps: 3e-5, iters: 7 },
             Lk::Exl3Fold, Lk::Exl3FoldT, Lk::RmsNorm { eps: 1e-6 }, Lk::KdaGate { head_dim: 128, lower: -0.75 },
-            Lk::L2Norm { eps: 1e-12 }, Lk::LayerNorm { eps: 1e-5 }, Lk::RmsNormPair { eps: 3e-6 }, Lk::EmbedQ8,
+            Lk::L2Norm { eps: 1e-12 }, Lk::L2NormAddEps { eps: 2e-6 }, Lk::LayerNorm { eps: 1e-5 },
+            Lk::RmsNormPair { eps: 3e-6 }, Lk::EmbedQ8,
             Lk::HcMean, Lk::Add, Lk::GatherRows, Lk::Sgemm, Lk::ToF16, Lk::Hgemm, Lk::Copy, Lk::SetRows,
             Lk::Scale { s: 0.125 }, Lk::Mmv, Lk::Widen, Lk::SoftmaxRows { scale: 0.0625, per_mask: 64 }, Lk::Cont,
-            Lk::ConcatRows, Lk::SelExpand { mode: 2, kpool: 4 }, Lk::GdnScan { kslots: 3 }, Lk::IndexerPool,
+            Lk::ConcatRows, Lk::SelExpand { mode: 2, kpool: 4 }, Lk::GdnGate { head_dim: 128 },
+            Lk::GdnScan { kslots: 3 }, Lk::IndexerPool,
             Lk::KdaConvWin, Lk::KdaConv, Lk::KdaKeep { end: 5 }, Lk::HcPost,
             Lk::MoeRouter { n_used: 8, clamp: 30.0, scale: 2.5 }, Lk::MoeCombine, Lk::Swiglu { limit: 7.0 },
             Lk::DenseGemm, Lk::DenseGemmRb { nn: true, f32acc: false }, Lk::DenseGemmRb { nn: false, f32acc: true },
@@ -289,11 +296,13 @@ mod tests {
             Lk::RmsNorm { .. } => (Lk::RmsNorm { eps: real(p, 0) }, 4),
             Lk::KdaGate { .. } => (Lk::KdaGate { head_dim: word(p, 0), lower: real(p, 1) }, 8),
             Lk::L2Norm { .. } => (Lk::L2Norm { eps: real(p, 0) }, 4),
+            Lk::L2NormAddEps { .. } => (Lk::L2NormAddEps { eps: real(p, 0) }, 4),
             Lk::LayerNorm { .. } => (Lk::LayerNorm { eps: real(p, 0) }, 4),
             Lk::RmsNormPair { .. } => (Lk::RmsNormPair { eps: real(p, 0) }, 4),
             Lk::Scale { .. } => (Lk::Scale { s: real(p, 0) }, 4),
             Lk::SoftmaxRows { .. } => (Lk::SoftmaxRows { scale: real(p, 0), per_mask: word(p, 1) }, 8),
             Lk::SelExpand { .. } => (Lk::SelExpand { mode: word(p, 0), kpool: word(p, 1) }, 8),
+            Lk::GdnGate { .. } => (Lk::GdnGate { head_dim: word(p, 0) }, 4),
             Lk::GdnScan { .. } => (Lk::GdnScan { kslots: word(p, 0) }, 4),
             Lk::KdaKeep { .. } => (Lk::KdaKeep { end: word(p, 0) }, 4),
             Lk::MoeRouter { .. } => (Lk::MoeRouter { n_used: word(p, 0), clamp: real(p, 1), scale: real(p, 2) }, 12),

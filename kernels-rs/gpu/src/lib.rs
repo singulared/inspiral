@@ -253,7 +253,14 @@ l2_norm! {
     /// ggml's l2_norm (fewer than 1024 columns), `abi::l2_norm`.
     (Args { x: In(x), y: Out(y), ncols, nrows, nchannels, s_row, s_channel, s_sample, eps }) => {
     gpu::guard(abi::l2_norm::BLOCK, abi::l2_norm::LDS_BYTES);
-    unsafe { norm::l2_norm(x, y, ncols, nrows, nchannels, s_row, s_channel, s_sample, eps) }
+    unsafe { norm::l2_norm::<false>(x, y, ncols, nrows, nchannels, s_row, s_channel, s_sample, eps) }
+} }
+
+l2_norm_add_eps! {
+    /// The same with eps added to the sum of the squares, `abi::l2_norm`.
+    (Args { x: In(x), y: Out(y), ncols, nrows, nchannels, s_row, s_channel, s_sample, eps }) => {
+    gpu::guard(abi::l2_norm::BLOCK, abi::l2_norm::LDS_BYTES);
+    unsafe { norm::l2_norm::<true>(x, y, ncols, nrows, nchannels, s_row, s_channel, s_sample, eps) }
 } }
 
 rms_norm_pair_256! {
@@ -517,6 +524,14 @@ gdn_scan! {
             sq2, sv1, sv2, sb1, sb2, scale, kslots }) => {
     gpu::guard(abi::gdn_scan::BLOCK, abi::gdn_scan::LDS_BYTES);
     unsafe { kda::scan_tiled(q, k, v, g, beta, state, out, heads, rows, sq1, sq2, sv1, sv2, sb1, sb2, scale, kslots) }
+} }
+
+gdn_gate! {
+    /// Gated DeltaNet's decay gate and beta, `abi::gdn_gate`.
+    (Args { x: In(x), dt_bias: In(dt_bias), a: In(a), b: In(b), y: Out(y), heads, rows, head_dim, x_stride,
+            b_stride }) => {
+    gpu::guard(abi::gdn_gate::BLOCK, abi::gdn_gate::LDS_BYTES);
+    unsafe { kda::gdn_gate(x, dt_bias, a, b, y, heads, rows, head_dim, x_stride, b_stride) }
 } }
 
 indexer_pool! {

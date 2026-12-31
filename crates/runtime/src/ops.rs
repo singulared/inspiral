@@ -209,6 +209,19 @@ pub fn l2_norm(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
                                       fits(x.ne[3])?, strides, real(p, 0)))
 }
 
+pub fn l2_norm_add_eps(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let x = &s[0];
+    let strides = [step(x, 1)?, step(x, 2)?, step(x, 3)?];
+    lower_into(sink, kernels::l2_norm_add_eps(x.f32(), d.f32_mut(), fits(x.ne[0])?, fits(x.ne[1])?, fits(x.ne[2])?,
+                                              fits(x.ne[3])?, strides, real(p, 0)))
+}
+
+pub fn gdn_gate(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let (x, b) = (&s[0], &s[3]);
+    lower_into(sink, kernels::gdn_gate(x.f32(), s[1].f32(), s[2].f32(), b.f32(), d.f32_mut(), fits(x.ne[0])?,
+                                       product(&x.ne[1..])?, word(p, 0), [stride_of(x)?, stride_of(b)?]))
+}
+
 pub fn layer_norm(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let x = &s[0];
     let strides = [step(x, 1)?, step(x, 2)?, step(x, 3)?];
@@ -573,12 +586,12 @@ mod tests {
 
     use super::readers::launches;
 
-    /// The launches of this file, each a `pub fn` over a sink, an output, its sources and its params: 51, no name twice
+    /// The launches of this file, each a `pub fn` over a sink, an output, its sources and its params: 53, no name twice
     /// (a tape names a launch by it)
     #[test]
     fn every_launch_is_named_once() {
         let all = launches();
-        assert_eq!((all.len(), all.iter().collect::<BTreeSet<_>>().len()), (51, 51));
+        assert_eq!((all.len(), all.iter().collect::<BTreeSet<_>>().len()), (53, 53));
     }
 }
 
@@ -624,10 +637,10 @@ mod lk {
     use super::elem::{add, embed_q8, gather_rows, mmv, scale, softmax_rows, swiglu};
     use super::exl3::{exl3_dequant, exl3_fold, exl3_fold_t, exl3_linear, exl3_linear_ids, exl3_rot};
     use super::hc::{hc_mean, hc_mix, hc_post};
-    use super::kda::{gdn_scan, kda_conv, kda_conv_win, kda_gate, kda_keep, kda_put, kda_scan, kda_win};
+    use super::kda::{gdn_gate, gdn_scan, kda_conv, kda_conv_win, kda_gate, kda_keep, kda_put, kda_scan, kda_win};
     use super::lid::{indexer_pool, lid, lid_wmma};
     use super::moe::{exl3_moe_down, exl3_moe_ffn_fits, exl3_moe_gemm, exl3_moe_gu, moe_combine, moe_router, Gu};
-    use super::norm::{l2_norm, layer_norm, rms_norm, rms_norm_gate, rms_norm_pair};
+    use super::norm::{l2_norm, l2_norm_add_eps, layer_norm, rms_norm, rms_norm_gate, rms_norm_pair};
     use super::weights::{Exl3Dims, Exl3Matrix, Exl3Stack};
     use crate::SOURCES;
     use crate::exec::{Op as TapeOp, Step, NONE};
@@ -1084,6 +1097,51 @@ mod lk {
                        l2_norm(&b.r, x, 1e-12)
                    },
                    line: "l2_norm p=ccbc8c2b d=F32[16,2,3,5][4,64,128,384] s0=x v=- n=l2_norm" },
+            Case { what: "l2_norm_add_eps", run: Run::Here, lks: &[Lk::L2NormAddEps { eps: 2e-6 }], decl: NEW,
+                   call: |b| {
+                       let x = b.t("x", F32, &[16, 2, 3, 5]);
+                       l2_norm_add_eps(&b.r, x, 2e-6)
+                   },
+                   line: "l2_norm_add_eps p=bd370636 d=F32[16,2,3,5][4,64,128,384] s0=x v=- n=l2_norm_add_eps" },
+            Case { what: "l2_norm_add_eps of the q and k of a chunk of Qwen4, each key head twice", run: Run::Here,
+                   lks: &[Lk::L2NormAddEps { eps: 1e-6 }], decl: NEW,
+                   call: |b| {
+                       let conv = b.t("conv", F32, &[8192, 1027]);
+                       let qk = b.r.view_4d(conv, [128, 2, 32, 1027], [0, 512, 32768], 0)?;
+                       let qk = b.label("qk", qk);
+                       l2_norm_add_eps(&b.r, qk, 1e-6)
+                   },
+                   line: "l2_norm_add_eps p=bd378635 d=F32[128,2,32,1027][4,512,1024,32768] s0=qk v=- \
+                          n=l2_norm_add_eps" },
+            Case { what: "gdn_gate", run: Run::Here, lks: &[Lk::GdnGate { head_dim: 5 }], decl: NEW,
+                   call: |b| {
+                       let (dt_bias, a) = (b.t("dt_bias", F32, &[3, 2]), b.t("a", F32, &[2, 3]));
+                       let (wide, wider) = (b.t("wide", F32, &[11, 253]), b.t("wider", F32, &[17, 253]));
+                       let x = b.rows("x", wide, &[6, 4, 7, 9], 44, 8);
+                       let beta = b.rows("beta", wider, &[6, 252], 68, 12);
+                       gdn_gate(&b.r, x, dt_bias, a, beta, 5)
+                   },
+                   line: "gdn_gate p=05 d=F32[9072,1,1,1][4,36288,36288,36288] s0=x s1=dt_bias s2=a s3=beta v=- \
+                          n=gdn_gate" },
+            Case { what: "gdn_gate over one row", run: Run::Here, lks: &[Lk::GdnGate { head_dim: 5 }], decl: NEW,
+                   call: |b| {
+                       let (dt_bias, a) = (b.t("dt_bias", F32, &[3, 2]), b.t("a", F32, &[2, 3]));
+                       let ab = b.t("ab", F32, &[12]);
+                       let (x, beta) = (b.rows("x", ab, &[6], 48, 0), b.rows("beta", ab, &[6], 48, 24));
+                       gdn_gate(&b.r, x, dt_bias, a, beta, 5)
+                   },
+                   line: "gdn_gate p=05 d=F32[36,1,1,1][4,144,144,144] s0=x s1=dt_bias s2=a s3=beta v=- n=gdn_gate" },
+            Case { what: "gdn_gate of a chunk of Qwen4", run: Run::Here, lks: &[Lk::GdnGate { head_dim: 128 }],
+                   decl: NEW,
+                   call: |b| {
+                       let (dt_bias, a) = (b.t("dt_bias", F32, &[32]), b.t("a", F32, &[32]));
+                       let ab = b.t("ab", F32, &[64, 1027]);
+                       let (x, beta) = (b.rows("x", ab, &[32, 1027], 256, 0),
+                                        b.rows("beta", ab, &[32, 1027], 256, 128));
+                       gdn_gate(&b.r, x, dt_bias, a, beta, 128)
+                   },
+                   line: "gdn_gate p=80 d=F32[4239456,1,1,1][4,16957824,16957824,16957824] s0=x s1=dt_bias s2=a \
+                          s3=beta v=- n=gdn_gate" },
             Case { what: "layer_norm", run: Run::Here, lks: &[Lk::LayerNorm { eps: 1e-5 }], decl: NEW,
                    call: |b| {
                        let (x, w, bias) = (b.t("x", F32, &[16, 3, 5, 7]), b.t("w", F32, &[8, 2]),
@@ -2264,7 +2322,8 @@ mod lk {
                                     where `mask` is −inf."),
         ];
         let safe = ["add", "scale", "mmv", "softmax_rows", "swiglu", "rms_norm", "rms_norm_gate", "l2_norm",
-                    "layer_norm", "rms_norm_pair", "to_f16", "copy", "cast", "widen", "cont", "concat_rows"];
+                    "l2_norm_add_eps", "layer_norm", "rms_norm_pair", "to_f16", "copy", "cast", "widen", "cont",
+                    "concat_rows", "gdn_gate"];
         let (mut found, mut builders, mut proved) = (Vec::new(), 0, Vec::new());
         for (f, text) in SOURCES.iter().filter(|(f, _)| f.starts_with("ops/")) {
             let mut doc: Vec<&str> = Vec::new();
@@ -2283,7 +2342,7 @@ mod lk {
                 doc.clear();
             }
         }
-        assert_eq!(builders, 52, "the builders read");
+        assert_eq!(builders, 54, "the builders read");
         assert_eq!(proved, safe, "the safe ones");
         assert_eq!(found.iter().map(|(f, _)| *f).collect::<Vec<_>>(), rules.map(|(f, _)| f), "who has a rule");
         for ((f, rule), (_, said)) in found.iter().zip(rules) {
@@ -2846,7 +2905,7 @@ mod lk {
             nb[dim - 1] = n as usize * ty.size();
             b.strided("rows", all, ne, nb)
         }
-        let calls: [(&str, Call); 38] = [
+        let calls: [(&str, Call); 45] = [
             ("elem::add: ", |b, n| { let x = b.t("x", F32, &[n]); add(&b.r, x, x) }),
             ("elem::scale: ", |b, n| { let x = b.t("x", F32, &[n]); scale(&b.r, x, 2.0) }),
             ("elem::swiglu: ", |b, n| { let x = b.t("x", F32, &[n]); swiglu(&b.r, x, x, 1.0) }),
@@ -2943,6 +3002,31 @@ mod lk {
                 let (x, y) = (b.t("x", F32, &[8, 2]), apart(b, F32, [8, 2, 1, 1], 1, n));
                 concat_rows(&b.r, x, y)
             }),
+            ("norm::l2_norm_add_eps: ", |b, n| { let x = b.t("x", F32, &[1, n]); l2_norm_add_eps(&b.r, x, 1e-6) }),
+            ("norm::l2_norm_add_eps: ", |b, n| {
+                let x = apart(b, F32, [8, 2, 2, 2], 2, n);
+                l2_norm_add_eps(&b.r, x, 1e-6)
+            }),
+            // two channels a head and beta: 3 floats a row, of which 2^32 - 1 is a multiple
+            ("kda::gdn_gate: ", |b, n| {
+                let (x, v) = (b.t("x", F32, &[1, (n + 2) / 3]), b.t("v", F32, &[1]));
+                gdn_gate(&b.r, x, v, v, x, 2)
+            }),
+            // heads, then channels
+            ("kda::gdn_gate: ", |b, n| {
+                let x = b.t("x", F32, &[(n + 2) / 3]);
+                gdn_gate(&b.r, x, x, x, x, 2)
+            }),
+            ("kda::gdn_gate: ", |b, n| { let x = b.t("x", F32, &[1]); gdn_gate(&b.r, x, x, x, x, n - 1) }),
+            // x's stride, then b's
+            ("kda::gdn_gate: ", |b, n| {
+                let (x, y, v) = (apart(b, F32, [8, 2, 1, 1], 1, n), b.t("y", F32, &[8, 2]), b.t("v", F32, &[8]));
+                gdn_gate(&b.r, x, v, v, y, 2)
+            }),
+            ("kda::gdn_gate: ", |b, n| {
+                let (x, y, v) = (apart(b, F32, [8, 2, 1, 1], 1, n), b.t("y", F32, &[8, 2]), b.t("v", F32, &[8]));
+                gdn_gate(&b.r, y, v, v, x, 2)
+            }),
         ];
         for (i, (what, call)) in calls.into_iter().enumerate() {
             let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
@@ -2952,7 +3036,7 @@ mod lk {
             b.r.finish(None, &mut p).unwrap_or_else(|e| panic!("{i}, {what}{e}"));
             let steps = p.tape().step_lines(0);
             let few = !steps.is_empty() && !steps.iter().any(|l| l.starts_with("refused"));
-            let along_x = [0, 1, 2, 3, 4, 5, 7, 10, 12, 17, 24, 28, 33, 34, 35].contains(&i);
+            let along_x = [0, 1, 2, 3, 4, 5, 7, 10, 12, 17, 24, 28, 33, 34, 35, 38, 40, 41, 42].contains(&i);
             let refused = steps.last().is_some_and(|l| l.ends_with("threads: more than a launch takes"));
             assert!(if along_x { refused } else { few }, "{i}, {what}{steps:?}");
             let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
@@ -3059,11 +3143,18 @@ mod lk {
                     (vec![("x0", apart(gx, "s0") + n), ("x1", apart(gx, "s1") + n), ("w0", n), ("w1", n),
                           ("y", gx * 2 * n)], gx * 2 * n)
                 }
-                "l2_norm" | "layer_norm" => {
+                "l2_norm" | "l2_norm_add_eps" | "layer_norm" => {
                     let last = apart(gx, "s_row") + apart(gy, "s_channel") + apart(gz, "s_sample");
                     let all = gx * gy * gz * n;
                     let scales = if self.name == "layer_norm" { vec![("w", n), ("b", n)] } else { vec![] };
                     ([("x", last + n), ("y", all)].into_iter().chain(scales).collect(), all)
+                }
+                "gdn_gate" => {
+                    let (heads, rows) = (v("heads"), v("rows"));
+                    let all = (v("head_dim") + 1) * heads * rows;
+                    assert!((gx - 1) * self.block < all && all <= gx * self.block && gy * gz == 1, "a thread each");
+                    (vec![("x", apart(rows, "x_stride") + heads), ("b", apart(rows, "b_stride") + heads),
+                          ("dt_bias", heads), ("a", heads), ("y", all)], all)
                 }
                 "softmax_rows" => {
                     assert!(self.block == 1024 && self.lds >= 256, "the waves' maxima, then their sums");
@@ -3168,7 +3259,7 @@ mod lk {
         const BYTES: [usize; 16] = [0, 2, 4, 8, 12, 16, 32, 40, 64, 96, 4096, (1 << 34) - 8, (1 << 34) - 4, 1 << 34,
                                     (1 << 34) + 32, usize::MAX - 31];
         type Call = fn(&Rec, &[Tn], i64) -> Result<Tn, String>;
-        let builders: [(&str, Call); 16] = [
+        let builders: [(&str, Call); 18] = [
             ("add", |r, t, _| add(r, t[0], t[1])), ("scale", |r, t, _| scale(r, t[0], 2.0)),
             ("swiglu", |r, t, _| swiglu(r, t[0], t[1], 7.0)),
             ("softmax_rows", |r, t, n| softmax_rows(r, t[0], t[1], 1.0, n)), ("mmv", |r, t, _| mmv(r, t[0], t[1])),
@@ -3180,11 +3271,13 @@ mod lk {
             ("to_f16", |r, t, _| to_f16(r, t[0])), ("copy", |r, t, _| copy(r, t[0], t[1])),
             ("cast", |r, t, n| cast(r, t[0], if n == 1 { F16 } else { F32 })), ("cont", |r, t, _| cont(r, t[0])),
             ("widen", |r, t, _| widen(r, t[0])), ("concat_rows", |r, t, _| concat_rows(r, t[0], t[1])),
+            ("l2_norm_add_eps", |r, t, _| l2_norm_add_eps(r, t[0], 1e-6)),
+            ("gdn_gate", |r, t, n| gdn_gate(r, t[0], t[1], t[2], t[3], n)),
         ];
-        let mut launched = [0; 16];
-        for round in 0..96_000usize {
+        let mut launched = [0; 18];
+        for round in 0..108_000usize {
             let mut below = dice(round);
-            let (which, r) = (round % 16, Rec::new());
+            let (which, r) = (round % 18, Rec::new());
             let ne: [i64; 4] = from_fn(|k| match below(8) {
                 0 if k < 3 => DIMS[below(16)],
                 _ => [1, 2, 3, 4, 6, 8][below(6)],
@@ -3192,7 +3285,7 @@ mod lk {
             let (ty, row) = (if below(2) == 0 { F16 } else { F32 }, [ne[0], 1, 1, 1]);
             let shapes: Vec<(Ty, [i64; 4])> = match which {
                 0 => vec![(F32, ne); 2],
-                1 | 8 => vec![(F32, ne)],
+                1 | 8 | 16 => vec![(F32, ne)],
                 2 => vec![(ty, ne); 2],
                 3 => vec![(F32, ne), (F32, [ne[0].saturating_add(below(3) as i64), ne[2], ne[3], 1])],
                 4 => vec![(ty, [ne[0] & !1, ne[1], ne[2], 1]), (F32, [ne[0] & !1, 1 + below(9) as i64, ne[2], 1])],
@@ -3205,6 +3298,7 @@ mod lk {
                 12 => vec![(ty, ne)],
                 13 => vec![(if below(4) == 0 { F16 } else { F32 }, [ne[0], ne[1], ne[2], [1, 1, 1, 2][below(4)]])],
                 14 => vec![(F16, ne)],
+                17 => vec![(F32, ne), (F32, row), (F32, row), (F32, [ne[0], ne[2], ne[1], ne[3]])],
                 _ => vec![(F32, [ne[0], ne[1], 1, 1]), (F32, [ne[0], ne[2], 1, 1])],
             };
             let mut made: Vec<Tn> = Vec::new();
@@ -3341,16 +3435,21 @@ mod lk {
         assert!(kinds.iter().map(|k| k.0).eq(all) && kinds.iter().all(|k| k.1 > 40), "each kernel's: {kinds:?}");
     }
 
-    /// mmv, l2_norm and layer_norm step along each dim at its own stride: x's rows, channels and samples each at one
-    /// that no other quantity equals, and mmv's over both its sources
+    /// mmv, l2_norm in both forms and layer_norm step along each dim at its own stride: x's rows, channels and samples
+    /// each at one that no other quantity equals, and mmv's over both its sources
     #[test]
     fn each_dim_is_launched_at_its_own_stride() {
         type Call = fn(&mut Tensors) -> Result<Tn, String>;
-        let calls: [(Call, &str); 3] = [
+        let calls: [(Call, &str); 4] = [
             (|b| {
                 let all = b.t("all", F32, &[4096]);
                 let x = b.strided("x", all, [8, 3, 4, 5], [40, 136, 560]);
                 l2_norm(&b.r, x, 1e-6)
+            }, "ncols=0x8 nrows=0x3 nchannels=0x4 s_row=0xa s_channel=0x22 s_sample=0x8c"),
+            (|b| {
+                let all = b.t("all", F32, &[4096]);
+                let x = b.strided("x", all, [8, 3, 4, 5], [40, 136, 560]);
+                l2_norm_add_eps(&b.r, x, 1e-6)
             }, "ncols=0x8 nrows=0x3 nchannels=0x4 s_row=0xa s_channel=0x22 s_sample=0x8c"),
             (|b| {
                 let (all, w, bias) = (b.t("all", F32, &[4096]), b.t("w", F32, &[8]), b.t("b", F32, &[8]));
@@ -3418,6 +3517,13 @@ mod lk {
         }
         let gate = |n| kernels::kda_gate(f, f, f, f, n, 2, 1, 0.5, f, 2, 2);
         assert!(gate(1 << 20).is_ok() && gate(HALF).is_err_and(|e| e.starts_with("kda_gate: ")), "beta beside as many");
+        let gates = |heads, rows, head_dim| kernels::gdn_gate(f, f, f, f, f, heads, rows, head_dim, [heads; 2]);
+        assert!(gates(32, 1 << 18, 128).is_ok());
+        for (heads, rows, head_dim) in [(HALF, 2, 1), (2, HALF, 1), (1 << 16, 1 << 16, 3), (1, 1, u32::MAX),
+                                        (3, 1, u32::MAX / 3), (0, 1, 1), (1, 0, 1), (1, 1, 0)] {
+            let made = gates(heads, rows, head_dim);
+            assert!(made.as_ref().is_err_and(|e| e.starts_with("gdn_gate: ")), "{heads} {rows} {head_dim}: {made:?}");
+        }
         let cells = |k, kpool| kernels::sel_expand(0, i, i, f, f, i, f, f, u, k, kpool, 1);
         assert!(cells(1 << 20, 4).is_ok());
         for (k, kpool) in [(HALF, 2), (u32::MAX, 1 << 4), ((1 << 30) - 1, 4), (3, (1 << 30) + 1), (0, 0), (5, 0)] {
@@ -3559,7 +3665,9 @@ mod lk {
         let norm = |stride| kernels::rms_norm(f, f, f, f, 2, 8, stride, 1e-6);
         let pair = |s0, s1| kernels::rms_norm_pair(f, f, f, f, f, 2, 8, s0, s1, 1e-6);
         let softmax = |n, stride| kernels::softmax_rows(f, f, f, 2, n, 1, stride, 1.0);
+        let gate = |x, b| kernels::gdn_gate(f, f, f, f, f, 8, 2, 4, [x, b]);
         assert!(norm(8).is_ok() && norm(7).is_err());
+        assert!(gate(8, 8).is_ok() && gate(7, 8).is_err() && gate(8, 7).is_err());
         assert!(pair(8, 8).is_ok() && pair(7, 8).is_err() && pair(8, 7).is_err());
         assert!(softmax(8, 8).is_ok() && softmax(8, 7).is_err());
         assert!(softmax(4096, 4096).is_ok() && softmax(4097, 4097).is_err());
@@ -3600,7 +3708,7 @@ mod lk {
                                    plain(F32, [9, 5, 1, 1]), plain(F32, [8, 5, 2, 1]), plain(F32, [8, 5, 1, 2]),
                                    plain(F32, [8, 0, 1, 1]), (F32, rows.1, Rows([34, 170, 170])),
                                    (F32, rows.1, Steps([6, 48, 240]))].map(|t| (k, t));
-        let tables: [Table; 21] = [
+        let tables: [Table; 24] = [
             ("copy::to_f16: ", |r, t| to_f16(r, t[0]), &[x],
              &[&[(0, plain(I32, x.1)), (0, half), (0, plain(F32, [8, 6, 2, 2]))][..], &cut(0)].concat()),
             ("copy::copy: ", |r, t| copy(r, t[0], t[1]), &[x, other],
@@ -3658,6 +3766,17 @@ mod lk {
                &vectors(1), &vectors(2)].concat()),
             ("norm::layer_norm: ", |r, t| layer_norm(r, t[0], t[0], t[0], 1e-6), &[plain(F32, [1023, 1, 1, 1])],
              &[(0, plain(F32, [1024, 1, 1, 1]))]),
+            ("norm::l2_norm_add_eps: ", |r, t| l2_norm_add_eps(r, t[0], 1e-6), &[x],
+             &[(0, plain(I32, x.1)), (0, odd), (0, (F32, x.1, Rows([40, 242, 484]))), (0, loose),
+               (0, plain(F32, [1024, 1, 1, 1]))]),
+            // 12 rows of 8 heads, x's, then b's, the last of them within one another
+            ("kda::gdn_gate: ", |r, t| gdn_gate(r, t[0], t[1], t[2], t[3], 4), &[x, w, w, x],
+             &[&[0, 3].map(|k| [(k, plain(I32, x.1)), (k, uneven), (k, odd), (k, loose),
+                                (k, plain(F32, [8, 11, 1, 1])), (k, plain(F32, [7, 6, 2, 1])),
+                                (k, plain(F32, [9, 6, 2, 1])), (k, (F32, x.1, Rows([28, 168, 336])))]).concat()[..],
+               &vectors(1), &vectors(2)].concat()),
+            ("kda::gdn_gate: ", |r, t| gdn_gate(r, t[0], t[1], t[1], t[0], 4), &[x, w],
+             &[(0, plain(F32, [8, 0, 1, 1])), (0, plain(F32, [0, 6, 2, 1]))]),
         ];
         let tensor = |r: &Rec, (ty, ne, how): Tensor| match how {
             Packed => r.leaf(ty, &ne),
@@ -3695,8 +3814,95 @@ mod lk {
         }
         let r = Rec::new();
         let [x, m] = [tensor(&r, x), tensor(&r, mask)].map(|t| t.expect("a tensor"));
+        let w = tensor(&r, w).expect("a tensor");
+        for (head_dim, builds) in [(1, true), (128, true), (0, false), (-1, false), (-2, false), (i64::MAX, false),
+                                   (i64::MIN, false)] {
+            assert_eq!(gdn_gate(&r, x, w, w, x, head_dim).is_ok(), builds, "heads of {head_dim}");
+        }
         for (per_mask, builds) in [(6, true), (12, true), (4, false), (5, false), (0, false), (-6, false)] {
             assert_eq!(softmax_rows(&r, x, m, 1.0, per_mask).is_ok(), builds, "12 rows, {per_mask} a row of 2 masks");
+        }
+    }
+
+    /// Qwen4's Gated DeltaNet layer goes through the builders that KDA has, but for its norm and its gates: 16 key
+    /// heads for 32 value heads, each key head twice by a stride of 0. The prefill's scan reads q and k side by side,
+    /// the lanes' scan wants each contiguous, so they are two norms there. A chunk of 12 rows, then 3 rows of two lanes
+    #[test]
+    fn a_gated_delta_net_layer_goes_through_the_builders() {
+        const HEAD: usize = 128 * 4;
+        const ROW: usize = 64 * HEAD;
+        let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+        let (w, norm) = (b.t("w", F32, &[4, 8192]), b.t("norm", F32, &[128]));
+        let (dt_bias, a) = (b.t("dt_bias", F32, &[32]), b.t("a", F32, &[32]));
+        // the gates of `rows` rows, and beta
+        let gates = |b: &mut Tensors, rows: i64| {
+            let ab = b.t("ab", F32, &[64, rows]);
+            let (x, beta) = (b.rows("a x", ab, &[32, rows], 256, 0), b.rows("b x", ab, &[32, rows], 256, 128));
+            let y = gdn_gate(&b.r, x, dt_bias, a, beta, 128).expect("the gates");
+            let at = 4 * 128 * 32 * rows as usize;
+            (b.rows("g", y, &[128, 32, rows], HEAD, 0), b.rows("beta", y, &[1, 32, rows], 4, at))
+        };
+        // the scores' norm and output gate
+        let out = |b: &mut Tensors, scores: Tn, rows: i64| {
+            let (scores, z) = (b.rows("scores", scores, &[128, 32, rows], HEAD, 0), b.t("z", F32, &[128, 32, rows]));
+            rms_norm_gate(&b.r, scores, norm, z, 1e-6).expect("the output")
+        };
+        let (qkv, window) = (b.t("qkv", F16, &[8192, 12]), b.t("window", F32, &[3, 8192]));
+        // SAFETY: nothing runs it
+        let conv = unsafe { kda_conv(&b.r, qkv, window, w) }.expect("the convolution");
+        let qk = b.r.view_4d(conv, [128, 2, 32, 12], [0, HEAD, ROW], 0).expect("a view");
+        let qk = l2_norm_add_eps(&b.r, qk, 1e-6).expect("the norms");
+        let half = |b: &mut Tensors, of: Tn, offs: usize| {
+            let t = b.r.view_4d(of, [128, 32, 12, 1], [HEAD, ROW, 12 * ROW], offs).expect("a view");
+            b.label("half", t)
+        };
+        let (q, k, v) = (half(&mut b, qk, 0), half(&mut b, qk, ROW / 2), half(&mut b, conv, ROW / 2));
+        let ((g, beta), state) = (gates(&mut b, 12), b.t("state", F32, &[128, 128, 32]));
+        // SAFETY: nothing runs it
+        let scores = unsafe { gdn_scan(&b.r, q, k, v, g, beta, state, 1) }.expect("the scan");
+        let y = out(&mut b, scores, 12);
+        b.r.sink(y);
+
+        let (qkv, windows) = (b.t("rows", F32, &[8192, 3]), b.t("windows", F32, &[3, 8192, 2]));
+        let (states, planes) = (b.t("states", F32, &[128, 128, 32, 2]), b.t("planes", F32, &[128, 128, 32, 2]));
+        let desc = b.t("desc", I32, &[4, 8]);
+        // SAFETY: nothing runs it
+        let conv = unsafe { kda_win(&b.r, qkv, windows, desc, 2).and_then(|win| kda_conv_win(&b.r, win, w)) };
+        let conv = conv.expect("the convolution");
+        let mut unit = |offs: usize| {
+            let x = b.r.view_4d(conv, [128, 2, 16, 3], [0, HEAD, ROW], offs).expect("a view");
+            let y = l2_norm_add_eps(&b.r, x, 1e-6).expect("a norm");
+            b.rows("unit", y, &[128, 32, 3], HEAD, 0)
+        };
+        let (q, k) = (unit(0), unit(ROW / 4));
+        let v = b.r.view_4d(conv, [128, 32, 3, 1], [HEAD, ROW, 3 * ROW], ROW / 2).expect("a view");
+        let (g, beta) = gates(&mut b, 3);
+        // SAFETY: nothing runs it
+        let scores = unsafe { kda_scan(&b.r, q, k, v, g, beta, states, planes, desc, 2, 0, 0) }.expect("the scan");
+        let y = out(&mut b, scores, 3);
+        b.r.sink(y);
+
+        let mut p = Planned::default();
+        b.r.finish(None, &mut p).expect("a plan");
+        let lines: Vec<String> = (0..p.tape().ops.len()).flat_map(|op| p.tape().step_lines(op)).collect();
+        let want = [
+            ("kda_conv_f16", "ch=0x2000"),
+            ("l2_norm_add_eps", "2x32x12 ncols=0x80 nrows=0x2 nchannels=0x20 s_row=0x0 s_channel=0x80 s_sample=0x2000"),
+            ("gdn_gate", "heads=0x20 rows=0xc head_dim=0x80 x_stride=0x40 b_stride=0x40"),
+            ("gdn_scan", "heads=0x20 rows=0xc sq1=0x80 sq2=0x2000 sv1=0x80 sv2=0x2000 sb1=0x1 sb2=0x20"),
+            ("rms_norm_gate_256", "384x1x1 ncols=0x80 stride=0x80"),
+            ("kda_win", "rows=0x3 chans=0x2000 d_conv=0x4 entries=0x2"),
+            ("kda_conv_win", "ch=0x2000"),
+            ("l2_norm_add_eps", "2x16x3 ncols=0x80 nrows=0x2 nchannels=0x10 s_row=0x0 s_channel=0x80 s_sample=0x2000"),
+            ("l2_norm_add_eps", "2x16x3 ncols=0x80 nrows=0x2 nchannels=0x10 s_row=0x0 s_channel=0x80 s_sample=0x2000"),
+            ("gdn_gate", "heads=0x20 rows=0x3 head_dim=0x80 x_stride=0x40 b_stride=0x40"),
+            ("kda_scan", "n_head=0x20 lane_stride=0x80000 v_stride=0x2000"),
+            ("rms_norm_gate_256", "96x1x1 ncols=0x80 stride=0x80"),
+        ];
+        assert_eq!(lines.len(), want.len(), "{lines:#?}");
+        for (line, (name, fields)) in lines.iter().zip(want) {
+            let words: Vec<&str> = line.split(' ').collect();
+            assert!(words[0] == name && fields.split(' ').all(|f| words.contains(&f)), "{name} {fields}: {line}");
         }
     }
 
