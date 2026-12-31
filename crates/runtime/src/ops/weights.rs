@@ -46,6 +46,13 @@ pub(super) fn whole_rate(what: &str, trellis: &Desc) -> Result<(), String> {
     }
 }
 
+/// Refuses, for the builder `what`, a K that is not one of `rates`, those its kernels are for. Its launcher refuses it
+/// too, but that Err comes only in the run, after the launches before it.
+pub(super) fn rate_of(what: &str, k: i64, rates: &[i64]) -> Result<(), String> {
+    if rates.contains(&k) { return Ok(()); }
+    Err(format!("{what}: K {k}: it has kernels for {rates:?}"))
+}
+
 /// Refuses a value `of` another recording than the one `ctx` holds: its tensors are places there, which are other
 /// tensors here, whose types and sizes nobody checked. The text says no more, as the recordings' numbers are the
 /// process's.

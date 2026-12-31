@@ -3,17 +3,23 @@
 
 use super::counters::Exl3Counters;
 use super::{fits, ins};
-use super::weights::{whole_rate, Exl3Dims, Exl3Matrix, Exl3Stack};
+use super::weights::{rate_of, whole_rate, Exl3Dims, Exl3Matrix, Exl3Stack};
 use crate::kernels::{exl3_counters, exl3_part_floats, exl3_part_floats_ids};
 use crate::lk::{DstEff, Eff, Lk};
 use crate::rec::{Out, Rec, Tn};
 use crate::tensor::Ty;
 
+/// The rates K of the kernels that take it.
+const RATES: [i64; 4] = [2, 3, 4, 5];
+/// Those of the dense linears, which have kernels of their own for 8.
+const DENSE_RATES: [i64; 5] = [2, 3, 4, 5, 8];
+
 /// An EXL3 linear's weight, decoded: `trellis` I16 [16k, nts, kts(, n)] to F16 [16·kts = in, 16·nts = out(, n)], the
-/// layout `mul_mat` takes. A node per use: the bandwidth spent to keep memory at one layer's weights.
+/// layout `mul_mat` takes. A node per use: the bandwidth spent to keep memory at one layer's weights. K is 2 to 5.
 pub unsafe fn exl3_dequant(ctx: &Rec, trellis: Tn) -> Result<Tn, String> {
     let t = ctx.d(trellis);
     whole_rate("exl3::exl3_dequant", &t)?;
+    rate_of("exl3::exl3_dequant", t.ne[0] / 16, &RATES)?;
     if t.ty != Ty::I16 || !t.contiguous() {
         return Err("exl3::exl3_dequant: a contiguous I16 trellis [16k, out/16, in/16(, n)]".into());
     }
@@ -24,10 +30,12 @@ pub unsafe fn exl3_dequant(ctx: &Rec, trellis: Tn) -> Result<Tn, String> {
 
 /// An EXL3 linear at decode: x F32 [in, rows] with 1..=8 rows, into F32 [out, rows] — the whole of
 /// y = H(H(x ⊙ suh)/√128 · W_hat)/√128 ⊙ svh in one launch of `exl3_linear` (kernels-rs/gpu/src/exl3.rs). Every
-/// launch finds `counters` zero and leaves them zero; the split-k partials live in a scratch src its plan places.
+/// launch finds `counters` zero and leaves them zero; the split-k partials live in a scratch src its plan places. K is
+/// 2 to 5 or 8.
 pub unsafe fn exl3_linear(ctx: &Rec, x: Tn, w: Exl3Matrix, counters: &Exl3Counters) -> Result<Tn, String> {
     let [trellis, suh, svh] = w.tensors(ctx, "exl3::exl3_linear")?;
-    let Exl3Dims { kts, nts, .. } = w.dims();
+    let Exl3Dims { k, kts, nts } = w.dims();
+    rate_of("exl3::exl3_linear", k, &DENSE_RATES)?;
     let dx = ctx.d(x);
     let rows = dx.ne[1] * dx.ne[2] * dx.ne[3];
     let ok = dx.ty == Ty::F32 && dx.ne[0] == 16 * kts && (1..=8).contains(&rows) && dx.contiguous()
@@ -42,7 +50,7 @@ pub unsafe fn exl3_linear(ctx: &Rec, x: Tn, w: Exl3Matrix, counters: &Exl3Counte
 
 /// An EXL3 expert stack at decode: x F32 [in, 1 or n_used, nt] (one input per token, or per slot), ids I32
 /// [n_used, nt], into F32 [out, n_used, nt] — every slot through its own expert with `exl3_linear_ids`. `counters` as
-/// `exl3_linear`'s.
+/// `exl3_linear`'s. K is 2 to 5: there is no such kernel for 8.
 ///
 /// # Safety
 /// In every run, each of `ids` is an expert of `w`: 0 <= id < `w.experts()`. The kernel does not check it, where the
@@ -50,7 +58,8 @@ pub unsafe fn exl3_linear(ctx: &Rec, x: Tn, w: Exl3Matrix, counters: &Exl3Counte
 pub unsafe fn exl3_linear_ids(ctx: &Rec, x: Tn, ids: Tn, w: Exl3Stack, counters: &Exl3Counters)
                               -> Result<Tn, String> {
     let [trellis, suh, svh] = w.tensors(ctx, "exl3::exl3_linear_ids")?;
-    let Exl3Dims { kts, nts, .. } = w.dims();
+    let Exl3Dims { k, kts, nts } = w.dims();
+    rate_of("exl3::exl3_linear_ids", k, &RATES)?;
     let (dx, dids) = (ctx.d(x), ctx.d(ids));
     let (n_used, nt) = (dids.ne[0], dids.ne[1]);
     let slots = n_used * nt;
@@ -93,20 +102,22 @@ pub unsafe fn exl3_rot(ctx: &Rec, x: Tn, pre: Option<Tn>, post: Option<Tn>, f16_
 }
 
 /// A dense EXL3 linear's weight with its rotations folded in (`kernels::exl3_fold2`): F16 [in, out] in ggml's layout,
-/// x · w the linear's output with no rotation of x or y.
+/// x · w the linear's output with no rotation of x or y. K is 2 to 5 or 8.
 pub unsafe fn exl3_fold(ctx: &Rec, w: Exl3Matrix) -> Result<Tn, String> {
     let [trellis, suh, svh] = w.tensors(ctx, "exl3::exl3_fold")?;
-    let Exl3Dims { kts, nts, .. } = w.dims();
+    let Exl3Dims { k, kts, nts } = w.dims();
+    rate_of("exl3::exl3_fold", k, &DENSE_RATES)?;
     if kts % 8 != 0 || nts % 8 != 0 { return Err(format!("exl3::exl3_fold: kts and nts multiples of 8; {kts} x {nts}")); }
     ctx.node(Lk::Exl3Fold, Ty::F16, &[16 * kts, 16 * nts], &ins(&[trellis, suh, svh]), Out::New, DstEff::Full,
              "exl3_fold")
 }
 
 /// `exl3_fold`'s weight stored transposed (`kernels::exl3_fold2t`): F16 [out, in], the outputs contiguous, for
-/// `dense_gemm_rb`'s NN layout (Kyojin's); the same values bit for bit.
+/// `dense_gemm_rb`'s NN layout (Kyojin's); the same values bit for bit, at the same K.
 pub unsafe fn exl3_fold_t(ctx: &Rec, w: Exl3Matrix) -> Result<Tn, String> {
     let [trellis, suh, svh] = w.tensors(ctx, "exl3::exl3_fold_t")?;
-    let Exl3Dims { kts, nts, .. } = w.dims();
+    let Exl3Dims { k, kts, nts } = w.dims();
+    rate_of("exl3::exl3_fold_t", k, &DENSE_RATES)?;
     if kts % 8 != 0 || nts % 8 != 0 { return Err(format!("exl3::exl3_fold_t: kts and nts multiples of 8; {kts} x {nts}")); }
     ctx.node(Lk::Exl3FoldT, Ty::F16, &[16 * nts, 16 * kts], &ins(&[trellis, suh, svh]), Out::New, DstEff::Full,
              "exl3_fold_t")

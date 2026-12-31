@@ -10,8 +10,8 @@ use crate::tensor::Ty;
 /// An EXL3 expert stack at prefill: x F32 [in, 1 or n_used, nt] (one input per token, or per slot), ids I32
 /// [n_used, nt], into F32 [out, n_used, nt] -- every slot through its own expert, y = H(H(x ⊙ suh)/√128 · W_hat)/√128 ⊙
 /// svh, with the route, the input rotation (in the gather), the grouped GEMM with the trellis decoded inside it and the
-/// output rotation (in its epilogue) in `exl3_moe_gemm2` (`v2`: K 2 or 3) or `exl3_moe_gemm`. The route's metadata and
-/// the fp16 rows in expert order are scratch srcs.
+/// output rotation (in its epilogue) in `exl3_moe_gemm2` (`v2`: K 2 or 3) or `exl3_moe_gemm` (K 2 to 5). The route's
+/// metadata and the fp16 rows in expert order are scratch srcs.
 pub unsafe fn exl3_moe_gemm(ctx: &Rec, x: Tn, ids: Tn, w: Exl3Stack, v2: bool) -> Result<Tn, String> {
     use inspiral_kernel_abi::exl3_moe_gemm::{meta_ints, KS, MAX_EXPERTS, MAX_INF};
     let [trellis, suh, svh] = w.tensors(ctx, "moe::exl3_moe_gemm")?;

@@ -47,7 +47,8 @@ pub mod exl3_linear {
 /// `[E][kts, nts, 16K]`, suh f32 `[E][16·kts]`, svh f32 `[E][16·nts]`. x f32 is `[slots / x_div][16·kts]` (x_div = the
 /// slots per token when the experts share their token's input), y f32 `[slots][16·nts]`. Launched as (ceil(nts/COLS),
 /// ksplit, slots) blocks with `exl3_linear::lds_bytes(kts/ksplit, 1)`; `part` holds slots·ceil(nts/COLS)·ksplit·COLS·16
-/// floats, `counters` slots·ceil(nts/COLS) u32, zero before and after.
+/// floats, `counters` slots·ceil(nts/COLS) u32, zero before and after. The rule for `k` is that of `exl3_linear_r*`:
+/// 2..=5, which the launcher must check. There is no such kernel at K = 8.
 pub mod exl3_linear_ids {
     pub const NAME: &[u8] = b"exl3_linear_ids\0";
 }
@@ -99,7 +100,8 @@ pub mod exl3_fold_t {
 /// H(a · `W_hat[ids[slot]]`)/√128 ⊙ `svh[ids[slot]]`, the trellis stack `[experts][kts][nts][16K]` decoded inside the
 /// GEMM (into LDS, in v_wmma B-fragment order) and multiplied in f16 with f32 sums, the output Hadamard over each
 /// block's 128 columns in its epilogue. Launched as (nts / 8, max_tiles) blocks of BLOCK with LDS_BYTES; blocks past
-/// ntiles return. kts is a multiple of KS. Together: y = W x for every slot through its own expert, as the graph
+/// ntiles return. kts is a multiple of KS. K is in 2..=5, which the launcher must check: any value but 2, 3 and 4 runs
+/// as 5. Together: y = W x for every slot through its own expert, as the graph
 /// builder's reference arm for mm_id.
 pub mod exl3_moe_gemm {
     pub const NAME_ROUTE: &[u8] = b"exl3_moe_route\0";

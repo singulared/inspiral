@@ -109,7 +109,12 @@ pub fn exl3_dequant_t(trellis: *const u16, w: *mut u16, kts: u32, nts: u32, k: u
     Dispatch::new(KernelId::exl3_dequant_t, geom, &args, "exl3_dequant_t")
 }
 
-/// The block count `exl3_ksplit` stays within (found by a sweep of the GPU's occupancy).
+/// Whether the dense EXL3 linears have a kernel for K: one for 2 to 5, which takes K, and one for 8 alone, which does
+/// not. So a launcher that takes an 8 must choose its kernel by it: the first would run it as 5.
+fn exl3_dense_rate(k: u32) -> bool { matches!(k, 2..=5 | 8) }
+
+/// The block count `exl3_ksplit` stays within (found by a sweep of the GPU's occupancy). The kernels of K 8 take more
+/// registers, so the best count for them may be another: it is not measured.
 pub const EXL3_BLOCK_CAP: u32 = 240;
 
 /// The product of a launch's sizes, for its launcher `what`. Err past a u32: its low word would launch a part of the
@@ -165,7 +170,8 @@ pub fn exl3_counters(nts: u32, rows: u32) -> usize {
     scratch(&[nts.div_ceil(COLS), exl3_chunks(rows).1])
 }
 
-/// The decode GEMV (see `abi::exl3_linear`): 1..=8 rows of x `[rows][16·kts]` f32 into y `[rows][16·nts]`.
+/// The decode GEMV (see `abi::exl3_linear`): 1..=8 rows of x `[rows][16·kts]` f32 into y `[rows][16·nts]`, K 2..=5
+/// or 8.
 pub fn exl3_linear(rows: u32, x: *const f32, trellis: *const u16, suh: *const f32, svh: *const f32, y: *mut f32,
                    part: *mut f32, counters: *mut u32, kts: u32, nts: u32, k: u32) -> Result<Dispatch, String> {
     exl3_linear_split(rows, x, trellis, suh, svh, y, part, counters, kts, nts, k, exl3_ksplit(kts, nts))
@@ -178,15 +184,22 @@ pub fn exl3_linear_split(rows: u32, x: *const f32, trellis: *const u16, suh: *co
                          -> Result<Dispatch, String> {
     use abi::exl3_linear::{lds_bytes, BLOCK, COLS};
     // the rows checked before they are split (`exl3_chunks` divides by their chunks)
-    if !(1..=8).contains(&rows) || !(2..=5).contains(&k) || kts % 8 != 0 || nts % 8 != 0 || ksplit == 0 || (kts / 8) % ksplit != 0
-        || !exl3_lds_fits(kts / ksplit, exl3_chunks(rows).0) {
-        return Err(format!("exl3_linear: {rows} rows, K={k}, {kts} x {nts} tiles, ksplit {ksplit} (rows 1..=8, K 2..=5, both \
-                            multiples of 8, ksplit dividing kts/8 within 64 KiB of LDS)"));
+    if !(1..=8).contains(&rows) || !exl3_dense_rate(k) || kts % 8 != 0 || nts % 8 != 0 || ksplit == 0
+        || (kts / 8) % ksplit != 0 || !exl3_lds_fits(kts / ksplit, exl3_chunks(rows).0) {
+        return Err(format!("exl3_linear: {rows} rows, K={k}, {kts} x {nts} tiles, ksplit {ksplit} (rows 1..=8, \
+                            K 2..=5 or 8, both multiples of 8, ksplit dividing kts/8 within 64 KiB of LDS)"));
     }
     let (r, chunks) = exl3_chunks(rows);
+    let geom = Geom { grid: [nts.div_ceil(COLS) * chunks, ksplit, 1], block: BLOCK, lds: lds_bytes(kts / ksplit, r) };
+    if k == 8 {
+        let id = [KernelId::exl3_linear8_r1, KernelId::exl3_linear8_r2, KernelId::exl3_linear8_r3,
+                  KernelId::exl3_linear8_r4][r as usize - 1];
+        let args = k::exl3_linear8::Args { x: In(x), trellis: In(trellis), suh: In(suh), svh: In(svh), y: Out(y),
+                                           part: InOut(part), counters: InOut(counters), kts, nts, rows };
+        return Dispatch::new(id, geom, &args, "exl3_linear8");
+    }
     let id = [KernelId::exl3_linear_r1, KernelId::exl3_linear_r2, KernelId::exl3_linear_r3, KernelId::exl3_linear_r4]
         [r as usize - 1];
-    let geom = Geom { grid: [nts.div_ceil(COLS) * chunks, ksplit, 1], block: BLOCK, lds: lds_bytes(kts / ksplit, r) };
     let args = k::exl3_linear::Args { x: In(x), trellis: In(trellis), suh: In(suh), svh: In(svh), y: Out(y),
                                       part: InOut(part), counters: InOut(counters), kts, nts, k, rows };
     Dispatch::new(id, geom, &args, "exl3_linear")
@@ -590,10 +603,14 @@ pub fn hc_mix_fin(x: *const f32, part: *const f32, scale: *const f32, base: *con
 pub fn exl3_fold2(trellis: *const u16, suh: *const f32, svh: *const f32, w: *mut u16, kts: u32, nts: u32, k: u32)
                   -> Result<Dispatch, String> {
     use abi::exl3_fold::{BLOCK, LDS_BYTES};
-    if !(2..=5).contains(&k) || kts % 8 != 0 || nts % 8 != 0 || kts == 0 || nts == 0 {
-        return Err(format!("exl3_fold2: K={k}, {kts} x {nts} tiles"));
+    if !exl3_dense_rate(k) || kts % 8 != 0 || nts % 8 != 0 || kts == 0 || nts == 0 {
+        return Err(format!("exl3_fold2: K={k}, {kts} x {nts} tiles (K 2..=5 or 8, both multiples of 8)"));
     }
     let geom = Geom { grid: [kts / 8, nts / 8, 1], block: BLOCK, lds: LDS_BYTES };
+    if k == 8 {
+        let args = k::exl3_fold8::Args { trellis: In(trellis), suh: In(suh), svh: In(svh), w: Out(w.cast()), kts, nts };
+        return Dispatch::new(KernelId::exl3_fold8, geom, &args, "exl3_fold8");
+    }
     let args = k::exl3_fold::Args { trellis: In(trellis), suh: In(suh), svh: In(svh), w: Out(w.cast()), kts, nts, k };
     Dispatch::new(KernelId::exl3_fold2, geom, &args, "exl3_fold2")
 }
@@ -602,10 +619,14 @@ pub fn exl3_fold2(trellis: *const u16, suh: *const f32, svh: *const f32, w: *mut
 pub fn exl3_fold2t(trellis: *const u16, suh: *const f32, svh: *const f32, w: *mut u16, kts: u32, nts: u32, k: u32)
                    -> Result<Dispatch, String> {
     use abi::exl3_fold_t::{BLOCK, LDS_BYTES};
-    if !(2..=5).contains(&k) || kts % 8 != 0 || nts % 8 != 0 || kts == 0 || nts == 0 {
-        return Err(format!("exl3_fold2t: K={k}, {kts} x {nts} tiles"));
+    if !exl3_dense_rate(k) || kts % 8 != 0 || nts % 8 != 0 || kts == 0 || nts == 0 {
+        return Err(format!("exl3_fold2t: K={k}, {kts} x {nts} tiles (K 2..=5 or 8, both multiples of 8)"));
     }
     let geom = Geom { grid: [nts / 8, kts / 8, 1], block: BLOCK, lds: LDS_BYTES };
+    if k == 8 {
+        let args = k::exl3_fold8::Args { trellis: In(trellis), suh: In(suh), svh: In(svh), w: Out(w.cast()), kts, nts };
+        return Dispatch::new(KernelId::exl3_fold8t, geom, &args, "exl3_fold8t");
+    }
     let args = k::exl3_fold::Args { trellis: In(trellis), suh: In(suh), svh: In(svh), w: Out(w.cast()), kts, nts, k };
     Dispatch::new(KernelId::exl3_fold2t, geom, &args, "exl3_fold2t")
 }

@@ -824,6 +824,32 @@ mod lk {
                    call: |b| unsafe { linear(b, 5, [32, 40, 24]) },
                    line: "exl3_linear p=- d=F32[640,5,1,1][4,2560,12800,12800] s0=x s1=trellis s2=suh s3=svh \
                           s4=counters s5=leaf:F32[18432,1,1,1] v=- n=exl3_linear" },
+            Case { what: "exl3_linear of K 8 at 1 row, 8192 outputs", run: Run::Defaults, lks: &[Lk::Exl3Linear],
+                   decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { linear(b, 1, [128, 512, 128]) },
+                   line: "exl3_linear p=- d=F32[8192,1,1,1][4,32768,32768,32768] s0=x s1=trellis s2=suh s3=svh \
+                          s4=counters s5=leaf:F32[65536,1,1,1] v=- n=exl3_linear" },
+            Case { what: "exl3_linear of K 8 at 2 rows, 4096 inputs", run: Run::Defaults, lks: &[Lk::Exl3Linear],
+                   decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { linear(b, 2, [128, 128, 256]) },
+                   line: "exl3_linear p=- d=F32[2048,2,1,1][4,8192,16384,16384] s0=x s1=trellis s2=suh s3=svh \
+                          s4=counters s5=leaf:F32[131072,1,1,1] v=- n=exl3_linear" },
+            Case { what: "exl3_linear of K 8 at 3 rows, a last group in part", run: Run::Defaults,
+                   lks: &[Lk::Exl3Linear],
+                   decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { linear(b, 3, [128, 40, 128]) },
+                   line: "exl3_linear p=- d=F32[640,3,1,1][4,2560,7680,7680] s0=x s1=trellis s2=suh s3=svh \
+                          s4=counters s5=leaf:F32[49152,1,1,1] v=- n=exl3_linear" },
+            Case { what: "exl3_linear of K 8 at 4 rows, one chunk", run: Run::Defaults, lks: &[Lk::Exl3Linear],
+                   decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { linear(b, 4, [128, 32, 128]) },
+                   line: "exl3_linear p=- d=F32[512,4,1,1][4,2048,8192,8192] s0=x s1=trellis s2=suh s3=svh \
+                          s4=counters s5=leaf:F32[32768,1,1,1] v=- n=exl3_linear" },
+            Case { what: "exl3_linear of K 8 at 7 rows, two uneven chunks", run: Run::Defaults, lks: &[Lk::Exl3Linear],
+                   decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { linear(b, 7, [128, 128, 32]) },
+                   line: "exl3_linear p=- d=F32[2048,7,1,1][4,8192,57344,57344] s0=x s1=trellis s2=suh s3=svh \
+                          s4=counters s5=leaf:F32[65536,1,1,1] v=- n=exl3_linear" },
             Case { what: "exl3_linear_ids, an input a token", run: Run::Defaults,
                    lks: &[Lk::Exl3LinearIds { x_div: 5 }],
                    decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
@@ -952,6 +978,22 @@ mod lk {
             Case { what: "exl3_fold_t", run: Run::Here, lks: &[Lk::Exl3FoldT], decl: NEW,
                    call: |b| unsafe {
                        let (trellis, suh, svh) = (b.t("trellis", I16, &[48, 40, 24]), b.t("suh", F32, &[384]),
+                                                  b.t("svh", F32, &[640]));
+                       exl3_fold_t(&b.r, Exl3Matrix::new(&b.r, trellis, suh, svh)?)
+                   },
+                   line: "exl3_fold_t p=- d=F16[640,384,1,1][2,1280,491520,491520] s0=trellis s1=suh s2=svh v=- \
+                          n=exl3_fold_t" },
+            Case { what: "exl3_fold of K 8", run: Run::Here, lks: &[Lk::Exl3Fold], decl: NEW,
+                   call: |b| unsafe {
+                       let (trellis, suh, svh) = (b.t("trellis", I16, &[128, 40, 24]), b.t("suh", F32, &[384]),
+                                                  b.t("svh", F32, &[640]));
+                       exl3_fold(&b.r, Exl3Matrix::new(&b.r, trellis, suh, svh)?)
+                   },
+                   line: "exl3_fold p=- d=F16[384,640,1,1][2,768,491520,491520] s0=trellis s1=suh s2=svh v=- \
+                          n=exl3_fold" },
+            Case { what: "exl3_fold_t of K 8", run: Run::Here, lks: &[Lk::Exl3FoldT], decl: NEW,
+                   call: |b| unsafe {
+                       let (trellis, suh, svh) = (b.t("trellis", I16, &[128, 40, 24]), b.t("suh", F32, &[384]),
                                                   b.t("svh", F32, &[640]));
                        exl3_fold_t(&b.r, Exl3Matrix::new(&b.r, trellis, suh, svh)?)
                    },
@@ -1850,7 +1892,7 @@ mod lk {
 
     /// exl3_moe_gemm over 7 experts' stacks of 192 inputs (12 k tiles), `nts` n tiles and `k16` 16K, 5 used of 3
     /// tokens, x of `per_token` rows a token (1 or the 5 used); ids padded as `linear_ids`'. exl3_moe_gemm2 (`v2`)
-    /// takes K 2 and 3 and n tiles in 16s, exl3_moe_gemm any K and n tiles in 8s
+    /// takes K 2 and 3 and n tiles in 16s, exl3_moe_gemm K 2 to 5 and n tiles in 8s
     unsafe fn moe(b: &mut Tensors, per_token: i64, k16: i64, nts: i64, v2: bool) -> Result<Tn, String> {
         let (x, ids) = (b.t("x", F32, &[192, per_token, 3]), b.t("ids", I32, &[5, 3, 4]));
         let (trellis, suh, svh) = (b.t("trellis", I16, &[k16, nts, 12, 7]), b.t("suh", F32, &[192, 7]),
@@ -2505,7 +2547,8 @@ mod lk {
         for (words, want) in [([32, 32, 32], true), ([48, 48, 32], true), ([32, 32, 48], true), ([32, 48, 32], false),
                               ([64, 64, 32], false), ([32, 32, 64], false), ([16, 16, 32], false),
                               ([40, 40, 32], false), ([32, 40, 32], false), ([40, 32, 32], false),
-                              ([32, 32, 40], false), ([32, 32, 56], false), ([56, 56, 56], false)] {
+                              ([32, 32, 40], false), ([32, 32, 56], false), ([56, 56, 56], false),
+                              ([128, 128, 32], false), ([32, 32, 128], false)] {
             assert_eq!(fits(words), want, "gate, up and down of {words:?} words a tile");
         }
     }
@@ -3413,6 +3456,98 @@ mod lk {
         assert!(attention(1 << 23).is_err_and(|e| e.ends_with("threads: more than a launch takes")));
         for k in (0..20_000).step_by(2) {
             assert!(kernels::mmv_block(k) <= inspiral_kernel_abi::mmv::MAX_BLOCK, "{k} columns");
+        }
+    }
+
+    /// The kernel an EXL3 launcher takes for each K. The kernels that take K do not check it, and run one they are not
+    /// for as 5; those of K 8 are not told it. So only the launcher keeps a trellis from the wrong one: 8 goes to its
+    /// own, at the geometry of the others and with their arguments but `k`, and a K without a kernel is refused.
+    #[test]
+    fn an_exl3_launch_is_of_its_rate() {
+        // addresses that nothing reads, each its own: two arguments changed for one another show
+        let f = |n: usize| without_provenance_mut::<f32>(n << 32);
+        let (h, w) = (without_provenance_mut::<u16>(8 << 32), without_provenance_mut::<u16>(9 << 32));
+        let (u, i) = (without_provenance_mut::<u32>(10 << 32), without_provenance_mut::<i32>(11 << 32));
+        // each launcher at K, with its kernel's name at K 2 to 5 and at 8; 32 x 40 tiles: a last group in part
+        let dense = |k| {
+            let rows = [1, 2, 3, 4, 3, 3, 4, 4];
+            let mut made: Vec<_> = (1..).zip(rows).map(|(rows, r)| {
+                let made = kernels::exl3_linear(rows, f(1), h, f(2), f(3), f(4), f(5), u, 32, 40, k);
+                (format!("exl3_linear_r{r}"), format!("exl3_linear8_r{r}"), made)
+            }).collect();
+            let split = kernels::exl3_linear_split(8, f(1), h, f(2), f(3), f(4), f(5), u, 32, 40, k, 1);
+            made.push(("exl3_linear_r4".into(), "exl3_linear8_r4".into(), split));
+            let fold = kernels::exl3_fold2(h, f(2), f(3), w, 32, 40, k);
+            made.push(("exl3_fold2".into(), "exl3_fold8".into(), fold));
+            let fold_t = kernels::exl3_fold2t(h, f(2), f(3), w, 32, 40, k);
+            made.push(("exl3_fold2t".into(), "exl3_fold8t".into(), fold_t));
+            made
+        };
+        let text = |made: Result<Dispatch, String>| Step::Kernel(made.expect("a launch")).text();
+        for k in 2..=5 {
+            for (name, _, made) in dense(k) {
+                let made = text(made);
+                assert!(made.starts_with(&format!("{name} grid ")) && made.contains(&format!(" k={k:#x}")), "{made}");
+            }
+        }
+        for ((name, own, four), (.., eight)) in dense(4).into_iter().zip(dense(8)) {
+            let four = text(four);
+            assert!(four.starts_with(&name) && four.matches(" k=0x4").count() == 1, "{four}");
+            assert_eq!(text(eight), four.replacen(&name, &own, 1).replacen(" k=0x4", "", 1));
+        }
+        for k in [0, 1, 6, 7, 9, 16, 40, 8 << 16, u32::MAX] {
+            for (name, _, made) in dense(k) {
+                assert!(made.as_ref().is_err_and(|e| e.contains(&format!(" K={k}, "))), "{name} at K {k}: {made:?}");
+            }
+        }
+        // the others have none for 8, and the routed FFN's two halves none past 3
+        for k in 0..=9 {
+            let (whole, half) = ((2..=5).contains(&k), (2..=3).contains(&k));
+            let ids = kernels::exl3_linear_ids(8, f(1), h, f(2), f(3), f(4), f(5), u, i, 32, 40, k, 8);
+            let gemm = |v2| kernels::exl3_moe_gemm(f(1), h, i, f(2), f(3), i, w, f(4), 8, 8, 32, 48, k, 8, v2).is_ok();
+            let (t, s) = ([h.cast_const(); 2], [f(2).cast_const(); 2]);
+            let gu = kernels::exl3_moe_gu(f(1), i, t, s, s, i, w, f(4), 8, 8, 32, 48, k, 8);
+            let down = kernels::exl3_moe_down(f(1), i, h, f(2), f(3), i, w, f(4), 8, 8, 32, 48, k, 1.0);
+            let made = [ids.is_ok(), kernels::exl3_dequant_t(h, w, 32, 40, k, 1).is_ok(), gemm(false), gemm(true)];
+            assert_eq!((made, gu.is_ok(), down.is_ok()), ([whole; 4], half, half), "K {k}");
+        }
+    }
+
+    /// An EXL3 builder refuses a K that its launcher has no kernel for, and no other: an Err of the recording, not of
+    /// the run. Of two lists of rates, one in the builder and one in the launcher, neither can change alone
+    #[test]
+    fn exl3_builders_refuse_a_rate_without_a_kernel() {
+        for k in 1..=17 {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let (x, ids) = (b.t("x", F32, &[512, 1]), b.t("ids", I32, &[1]));
+            let (trellis, suh, svh) = (b.t("trellis", I16, &[16 * k, 40, 32]), b.t("suh", F32, &[512]),
+                                       b.t("svh", F32, &[640]));
+            let counters = b.counters(2);
+            let one = Exl3Matrix::new(&b.r, trellis, suh, svh).expect("a matrix");
+            let stack = Exl3Stack::new(&b.r, trellis, suh, svh).expect("a stack of one");
+            let r = &b.r;
+            let made = unsafe {
+                [("exl3_linear", exl3_linear(r, x, one, &counters)), ("exl3_fold", exl3_fold(r, one)),
+                 ("exl3_fold_t", exl3_fold_t(r, one)), ("exl3_dequant", exl3_dequant(r, trellis)),
+                 ("exl3_linear_ids", exl3_linear_ids(r, x, ids, stack, &counters))]
+            };
+            for (name, made) in made {
+                let Ok(y) = made else {
+                    assert_eq!(made.err(), Some(format!("exl3::{name}: K {k}: it has kernels for {}", match name {
+                        "exl3_linear_ids" | "exl3_dequant" => "[2, 3, 4, 5]",
+                        _ => "[2, 3, 4, 5, 8]",
+                    })));
+                    assert!(!(2..=5).contains(&k) && (k != 8 || matches!(name, "exl3_linear_ids" | "exl3_dequant")));
+                    continue;
+                };
+                r.sink(y);
+            }
+            let mut p = Planned::default();
+            r.finish(None, &mut p).expect("a plan");
+            for op in 0..p.tape().ops.len() {
+                let steps = p.tape().step_lines(op);
+                assert!(steps.iter().all(|step| !step.starts_with("refused")), "K {k}: {steps:?}");
+            }
         }
     }
 
