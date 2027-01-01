@@ -113,11 +113,11 @@ the same way, holds it to the rules the kernels keep (no static LDS, no scratch,
 arguments of each kernel on the kernel list (`kernels-rs/abi`): their number, offsets, sizes and kinds.
 
 `kernels-rs/check` launches the kernels that decode EXL3 linear layers and compares the results with a model of them on
-the CPU, which decodes with `crates/exl3`. The folded weights must be equal bit for bit. It also runs three parts
+the CPU, which decodes with `crates/exl3`. The folded weights must be equal bit for bit. It also runs four parts
 of Qwen4 with random weights and compares them with `crates/qwen4`: a Gated DeltaNet layer, first over many rows at once
-and then over one to three at a time; the gated residual, over three blocks and the last mixer; and the sparse attention
-with its block indexer, also with blocks whose scores are equal. It needs a gfx1151 GPU and the HIP runtime of ROCm; its
-own tests need neither:
+and then over one to three at a time; the gated residual, over three blocks and the last mixer; the sparse attention
+with its block indexer, also with blocks whose scores are equal; and the mixture of experts, whose router is also held
+to the order of every kind of float. It needs a gfx1151 GPU and the HIP runtime of ROCm; its own tests need neither:
 
 ```sh
 cargo test --manifest-path kernels-rs/check/Cargo.toml

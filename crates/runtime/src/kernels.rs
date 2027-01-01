@@ -1254,6 +1254,33 @@ pub fn moe_combine(d: *const f32, w: *const f32, s: *const f32, y: *mut f32, n_e
     Dispatch::new(KernelId::moe_combine, geom, &args, "moe_combine")
 }
 
+/// Qwen4's choice of experts (see `abi::softmax_router`): of each of `rows` tokens' logits, `row` floats apart, the
+/// n_used largest, their ids and their weights, both [n_used, rows].
+pub fn softmax_router(logits: *const f32, ids: *mut i32, w: *mut f32, rows: u32, row: u32, n_used: u32)
+                      -> Result<Dispatch, String> {
+    use abi::softmax_router::{BLOCK, LDS_BYTES, MAX_USED};
+    if rows == 0 || n_used == 0 || n_used > MAX_USED {
+        return Err(format!("softmax_router: {rows} rows, {n_used} experts used (1 to {MAX_USED})"));
+    }
+    let geom = Geom { grid: [rows, 1, 1], block: BLOCK, lds: LDS_BYTES };
+    let args = k::softmax_router::Args { logits: In(logits), ids: Out(ids), w: Out(w), row, n_used };
+    Dispatch::new(KernelId::softmax_router, geom, &args, "softmax_router")
+}
+
+/// The combine with a gate on the shared expert (see `abi::moe_combine_gated`): y [n_embd, rows] from d [n_embd,
+/// n_used, rows], w [n_used, rows], s [n_embd, rows] and a gate for each row, `row` floats apart.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_combine_gated(d: *const f32, w: *const f32, s: *const f32, gate: *const f32, y: *mut f32, n_embd: u32,
+                         n_used: u32, rows: u32, row: u32) -> Result<Dispatch, String> {
+    use abi::moe_combine_gated::{grid, BLOCK, LDS_BYTES};
+    let n = count("moe_combine_gated", &[n_embd, rows])?;
+    if n == 0 || n_used == 0 { return Err(format!("moe_combine_gated: {rows} rows of {n_embd}, {n_used} experts")); }
+    let geom = Geom { grid: [grid(n), 1, 1], block: BLOCK, lds: LDS_BYTES };
+    let args = k::moe_combine_gated::Args { d: In(d), w: In(w), s: In(s), gate: In(gate), y: Out(y), n_embd, n_used, n,
+                                            row };
+    Dispatch::new(KernelId::moe_combine_gated, geom, &args, "moe_combine_gated")
+}
+
 /// swiglu_clamp (see `abi::swiglu`): `y[n]` from `g[n]` and `u[n]`, f16 (all three) or f32.
 pub fn swiglu(g: *const c_void, u: *const c_void, y: *mut c_void, n: u32, limit: f32, f16: bool)
               -> Result<Dispatch, String> {

@@ -76,6 +76,8 @@ pub enum Lk {
     HcPost,
     MoeRouter { n_used: u32, clamp: f32, scale: f32 },
     MoeCombine,
+    SoftmaxRouter,
+    MoeCombineGated,
     Swiglu { limit: f32 },
     DenseGemm,
     /// the weight [n, k] (NN), and f32 accumulation
@@ -178,6 +180,8 @@ impl Lk {
             Lk::HcPost => lower!(hc_post),
             Lk::MoeRouter { .. } => lower!(moe_router),
             Lk::MoeCombine => lower!(moe_combine),
+            Lk::SoftmaxRouter => lower!(softmax_router),
+            Lk::MoeCombineGated => lower!(moe_combine_gated),
             Lk::Swiglu { .. } => lower!(swiglu),
             Lk::DenseGemm => lower!(dense_gemm),
             Lk::DenseGemmRb { .. } => lower!(dense_gemm_rb),
@@ -234,7 +238,8 @@ impl Lk {
             | Lk::Mmv | Lk::Widen | Lk::Cont | Lk::ConcatRows | Lk::IndexerPool | Lk::KdaConvWin | Lk::KdaConv
             | Lk::HcPost | Lk::MoeCombine | Lk::DenseGemm | Lk::Spread | Lk::GatedResidualUp
             | Lk::GatedResidualWrite | Lk::GatedResidualWide | Lk::GatedResidualLow
-            | Lk::GatedResidualGates | Lk::RowsMean | Lk::SparseAttnKv => [0; PARAMS],
+            | Lk::GatedResidualGates | Lk::RowsMean | Lk::SparseAttnKv | Lk::SoftmaxRouter
+            | Lk::MoeCombineGated => [0; PARAMS],
         }
     }
 }
@@ -258,7 +263,7 @@ pub enum Eff {
     /// written and left as it was: exl3_linear's counters, which every launch leaves zero
     Restoring,
     /// not touched: orders the launch after the source's maker (kda_keep's `after`; kda_put's state and planes but
-    /// with `restore`)
+    /// with `restore`; moe_combine_gated's ids, whose maker writes its weights)
     Order,
 }
 
@@ -304,8 +309,9 @@ mod tests {
             Lk::GatedResidualScales { eps: 5e-6 }, Lk::GatedResidualWide, Lk::GatedResidualLow, Lk::GatedResidualGates,
             Lk::GdnScan { kslots: 3 }, Lk::IndexerPool,
             Lk::KdaConvWin, Lk::KdaConv, Lk::KdaKeep { end: 5 }, Lk::HcPost,
-            Lk::MoeRouter { n_used: 8, clamp: 30.0, scale: 2.5 }, Lk::MoeCombine, Lk::Swiglu { limit: 7.0 },
-            Lk::DenseGemm, Lk::DenseGemmRb { nn: true, f32acc: false }, Lk::DenseGemmRb { nn: false, f32acc: true },
+            Lk::MoeRouter { n_used: 8, clamp: 30.0, scale: 2.5 }, Lk::MoeCombine, Lk::SoftmaxRouter,
+            Lk::MoeCombineGated, Lk::Swiglu { limit: 7.0 }, Lk::DenseGemm,
+            Lk::DenseGemmRb { nn: true, f32acc: false }, Lk::DenseGemmRb { nn: false, f32acc: true },
             Lk::Exl3MoeGu { n_used: 6 }, Lk::Exl3MoeDown { limit: 10.0 }, Lk::SparseAttn { scale: 0.04, layer: 2 },
             Lk::SparseAttnWmma { scale: 0.05, layer: 3 }, Lk::RmsNormRope { eps: 6e-6 }, Lk::RowsMean,
             Lk::BlockChoice { k: 512, blocks: 8192, grouped: true },
@@ -366,7 +372,8 @@ mod tests {
             | Lk::Mmv | Lk::Widen | Lk::Cont | Lk::ConcatRows | Lk::IndexerPool | Lk::KdaConvWin | Lk::KdaConv
             | Lk::HcPost | Lk::MoeCombine | Lk::DenseGemm | Lk::Spread | Lk::GatedResidualUp
             | Lk::GatedResidualWrite | Lk::GatedResidualWide | Lk::GatedResidualLow
-            | Lk::GatedResidualGates | Lk::RowsMean | Lk::SparseAttnKv => (*lk, 0),
+            | Lk::GatedResidualGates | Lk::RowsMean | Lk::SparseAttnKv | Lk::SoftmaxRouter
+            | Lk::MoeCombineGated => (*lk, 0),
         }
     }
 

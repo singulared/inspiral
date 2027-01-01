@@ -457,6 +457,18 @@ pub fn moe_combine(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
                                           fits(x.ne[1])?, product(&x.ne[2..])?))
 }
 
+pub fn softmax_router(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let logits = &s[0];
+    lower_into(sink, kernels::softmax_router(logits.f32(), d.i32_mut(), s[1].f32_mut(), fits(d.ne[1])?,
+                                             step(logits, 1)?, fits(d.ne[0])?))
+}
+
+pub fn moe_combine_gated(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let (x, gate) = (&s[0], &s[3]);
+    lower_into(sink, kernels::moe_combine_gated(x.f32(), s[1].f32(), s[2].f32(), gate.f32(), d.f32_mut(),
+                                                fits(x.ne[0])?, fits(x.ne[1])?, fits(x.ne[2])?, step(gate, 1)?))
+}
+
 pub fn swiglu(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     lower_into(sink, kernels::swiglu(s[0].data, s[1].data, d.data, fits(d.nelements())?, real(p, 0),
                                      d.ty == Ty::F16))
@@ -662,12 +674,12 @@ mod tests {
 
     use super::readers::launches;
 
-    /// The launches of this file, each a `pub fn` over a sink, an output, its sources and its params: 65, no name twice
+    /// The launches of this file, each a `pub fn` over a sink, an output, its sources and its params: 67, no name twice
     /// (a tape names a launch by it)
     #[test]
     fn every_launch_is_named_once() {
         let all = launches();
-        assert_eq!((all.len(), all.iter().collect::<BTreeSet<_>>().len()), (65, 65));
+        assert_eq!((all.len(), all.iter().collect::<BTreeSet<_>>().len()), (67, 67));
     }
 }
 
@@ -715,7 +727,8 @@ mod lk {
     use super::hc::{hc_mean, hc_mix, hc_post};
     use super::kda::{gdn_gate, gdn_scan, kda_conv, kda_conv_win, kda_gate, kda_keep, kda_put, kda_scan, kda_win};
     use super::lid::{indexer_pool, lid, lid_wmma};
-    use super::moe::{exl3_moe_down, exl3_moe_ffn_fits, exl3_moe_gemm, exl3_moe_gu, moe_combine, moe_router, Gu};
+    use super::moe::{exl3_moe_down, exl3_moe_ffn_fits, exl3_moe_gemm, exl3_moe_gu, moe_combine, moe_combine_gated,
+                     moe_router, softmax_router, Gu, Routing};
     use super::norm::{l2_norm, l2_norm_add_eps, layer_norm, rms_norm, rms_norm_gate, rms_norm_pair};
     use super::residual::{gated_residual_mix, gated_residual_mix_blas, gated_residual_read, gated_residual_read_blas,
                           gated_residual_write, spread, Branches, GatedResidual, Mixer};
@@ -2207,6 +2220,40 @@ mod lk {
                    call: |b| unsafe { attend(b, 1027, 32768, 512, 1 << 20) },
                    line: "sparse_attn_kv p=- d=F32[256,16,1027,1][4,1024,16384,16826368] s0=q s1=gate s2=k s3=v \
                           s4=chosen s5=mask v=- n=sparse_attn_kv" },
+            Case { what: "softmax_router, one token", run: Run::Here, lks: &[Lk::SoftmaxRouter],
+                   decl: Decl { eff: &[(1, Eff::Out)], ..NEW },
+                   call: |b| {
+                       let logits = b.t("logits", F32, &[256]);
+                       softmax_router(&b.r, logits, 8).map(|routing| routing.ids())
+                   },
+                   line: "softmax_router p=- d=I32[8,1,1,1][4,32,32,32] s0=logits s1=leaf:F32[8,1,1,1] v=- \
+                          n=softmax_router" },
+            Case { what: "softmax_router, rows that have the shared expert's gate too, all a wave can write",
+                   run: Run::Here, lks: &[Lk::SoftmaxRouter], decl: Decl { eff: &[(1, Eff::Out)], ..NEW },
+                   call: |b| {
+                       let all = b.t("all", F32, &[257, 1027]);
+                       let logits = b.rows("logits", all, &[256, 1027], 1028, 0);
+                       softmax_router(&b.r, logits, 32).map(|routing| routing.ids())
+                   },
+                   line: "softmax_router p=- d=I32[32,1027,1,1][4,128,131456,131456] s0=logits \
+                          s1=leaf:F32[32,1027,1,1] v=- n=softmax_router" },
+            Case { what: "moe_combine_gated", run: Run::Here, lks: &[Lk::MoeCombineGated],
+                   decl: Decl { eff: &[(4, Eff::Order)], ..NEW },
+                   call: |b| {
+                       let gate = b.t("gate", F32, &[1, 6]);
+                       gated(b, 16, 4, 6, gate)
+                   },
+                   line: "moe_combine_gated p=- d=F32[16,6,1,1][4,64,384,384] s0=d s1=w s2=s s3=gate s4=ids v=- \
+                          n=moe_combine_gated" },
+            Case { what: "moe_combine_gated at the model's size, the gates in the router's rows", run: Run::Here,
+                   lks: &[Lk::MoeCombineGated], decl: Decl { eff: &[(4, Eff::Order)], ..NEW },
+                   call: |b| {
+                       let all = b.t("all", F32, &[257, 1027]);
+                       let gate = b.rows("gate", all, &[1, 1027], 1028, 1024);
+                       gated(b, 2048, 8, 1027, gate)
+                   },
+                   line: "moe_combine_gated p=- d=F32[2048,1027,1,1][4,8192,8413184,8413184] s0=d s1=w s2=s s3=gate \
+                          s4=ids v=- n=moe_combine_gated" },
         ]
     }
 
@@ -2329,6 +2376,16 @@ mod lk {
         b.label("gate", gate);
         let (k, v) = (b.t("k", F16, &[512, rows]), b.t("v", F16, &[512, rows]));
         sparse_attn_kv(&b.r, q, gate, k, v, &chosen)
+    }
+
+    /// The output of `used` experts for `rows` tokens, n_embd wide, with the weights of a routing that the case labels
+    fn gated(b: &mut Tensors, n_embd: i64, used: i64, rows: i64, gate: Tn) -> Result<Tn, String> {
+        let logits = b.t("logits", F32, &[256, rows]);
+        let routing = softmax_router(&b.r, logits, used)?;
+        b.label("ids", routing.ids());
+        b.label("w", b.r.src(routing.ids(), 1).expect("the weights"));
+        let (d, s) = (b.t("d", F32, &[n_embd, used, rows]), b.t("s", F32, &[n_embd, rows]));
+        moe_combine_gated(&b.r, d, &routing, s, gate)
     }
 
     /// A BLAS builder, `of`, over two whole tensors of `ty` shaped `a` and `x`
@@ -2553,6 +2610,14 @@ mod lk {
                 eff[3] = Eff::Scratch;
                 (Out::New, DstEff::Full)
             }
+            ("softmax_router", _) => {
+                eff[1] = Eff::Out;
+                (Out::New, DstEff::Full)
+            }
+            ("moe_combine_gated", _) => {
+                eff[4] = Eff::Order;
+                (Out::New, DstEff::Full)
+            }
             ("lid" | "lid_wmma", _) => {
                 eff[4] = Eff::Scratch;
                 (Out::New, DstEff::Full)
@@ -2678,9 +2743,9 @@ mod lk {
         ];
         let safe = ["add", "scale", "mmv", "softmax_rows", "swiglu", "rms_norm", "rms_norm_gate", "l2_norm",
                     "l2_norm_add_eps", "layer_norm", "rms_norm_pair", "to_f16", "copy", "cast", "widen", "cont",
-                    "concat_rows", "gdn_gate", "spread", "gated_residual_read", "gated_residual_mix",
-                    "gated_residual_read_blas", "gated_residual_mix_blas", "gated_residual_write", "rms_norm_rope",
-                    "chosen_cells"];
+                    "concat_rows", "softmax_router", "moe_combine_gated", "gdn_gate", "spread", "gated_residual_read",
+                    "gated_residual_mix", "gated_residual_read_blas", "gated_residual_mix_blas",
+                    "gated_residual_write", "rms_norm_rope", "chosen_cells"];
         let (mut found, mut builders, mut proved) = (Vec::new(), 0, Vec::new());
         for (f, text) in SOURCES.iter().filter(|(f, _)| f.starts_with("ops/")) {
             let mut doc: Vec<&str> = Vec::new();
@@ -2699,7 +2764,7 @@ mod lk {
                 doc.clear();
             }
         }
-        assert_eq!(builders, 65, "the builders read");
+        assert_eq!(builders, 67, "the builders read");
         assert_eq!(proved, safe, "the safe ones");
         assert_eq!(found.iter().map(|(f, _)| *f).collect::<Vec<_>>(), rules.map(|(f, _)| f), "who has a rule");
         for ((f, rule), (_, said)) in found.iter().zip(rules) {
@@ -3496,7 +3561,7 @@ mod lk {
         fn four(&self, f: &str) -> [u128; 4] { from_fn(|k| self.fields[format!("{f}{k}").as_str()]) }
 
         /// What the kernels of the safe builders reach, as their text has it (kernels-rs/gpu's elem.rs, norm.rs,
-        /// mmv.rs, kda.rs, residual.rs and sparse.rs): for each pointer the element past its last one; then the
+        /// mmv.rs, kda.rs, residual.rs, sparse.rs and moe.rs): for each pointer the element past its last one; then the
         /// elements written.
         /// Of hipBLASLt's product, whose text is not here, it is what the sizes given to it stand for
         fn reach(&self) -> (Vec<(&'static str, u128)>, u128) {
@@ -3633,6 +3698,18 @@ mod lk {
                                 ("tail_f", tail), ("pos", gy), ("out", gy * row)];
                     (read.into_iter().chain(base).collect(), gy * row)
                 }
+                "softmax_router" => {
+                    let used = v("n_used");
+                    assert!(self.block == 32 && self.lds == 0 && used <= 32 && gy * gz == 1, "a wave a token");
+                    (vec![("logits", apart(gx, "row") + 256), ("ids", gx * used), ("w", gx * used)], gx * used)
+                }
+                "moe_combine_gated" => {
+                    let (n_embd, used, n) = (v("n_embd"), v("n_used"), v("n"));
+                    assert!((gx - 1) * self.block < n && n <= gx * self.block && gy * gz == 1, "a thread an element");
+                    let rows = n / n_embd;
+                    assert_eq!(rows * n_embd, n, "whole rows");
+                    (vec![("d", n * used), ("w", rows * used), ("s", n), ("gate", apart(rows, "row") + 1), ("y", n)], n)
+                }
                 "Lt" => {
                     let (k, n, m) = (v("k"), v("n"), v("m"));
                     (vec![("a", k * n), ("b", k * m), ("c", n * m)], n * m)
@@ -3751,7 +3828,7 @@ mod lk {
         const BYTES: [usize; 16] = [0, 2, 4, 8, 12, 16, 32, 40, 64, 96, 4096, (1 << 34) - 8, (1 << 34) - 4, 1 << 34,
                                     (1 << 34) + 32, usize::MAX - 31];
         type Call = fn(&Rec, &[Tn], i64) -> Result<Tn, String>;
-        let builders: [(&str, Call); 26] = [
+        let builders: [(&str, Call); 28] = [
             ("add", |r, t, _| add(r, t[0], t[1])), ("scale", |r, t, _| scale(r, t[0], 2.0)),
             ("swiglu", |r, t, _| swiglu(r, t[0], t[1], 7.0)),
             ("softmax_rows", |r, t, n| softmax_rows(r, t[0], t[1], 1.0, n)), ("mmv", |r, t, _| mmv(r, t[0], t[1])),
@@ -3803,11 +3880,17 @@ mod lk {
                 r.sink(chosen.cells());
                 Ok(chosen.mask())
             }),
+            ("softmax_router", |r, t, n| softmax_router(r, t[0], 1 + n.rem_euclid(33)).map(|routing| routing.ids())),
+            ("moe_combine_gated", |r, t, _| {
+                let [_, used, rows, _] = r.d(t[0]).ne;
+                let routing = softmax_router(r, r.leaf(F32, &[256, rows])?, used)?;
+                moe_combine_gated(r, t[0], &routing, t[1], t[2])
+            }),
         ];
-        let mut launched = [0; 26];
-        for round in 0..156_000usize {
+        let mut launched = [0; 28];
+        for round in 0..168_000usize {
             let mut below = dice(round);
-            let (which, r) = (round % 26, Rec::new());
+            let (which, r) = (round % 28, Rec::new());
             let ne: [i64; 4] = from_fn(|k| match below(8) {
                 0 if k < 3 => DIMS[below(16)],
                 _ => [1, 2, 3, 4, 6, 8][below(6)],
@@ -3839,6 +3922,8 @@ mod lk {
                     let queries = 1 + ne[1].rem_euclid(256);
                     vec![(I32, [4, ne[0], 1, 1]), (F32, [4, ne[0], 1, 1]), (F32, [3, queries, 1, 1])]
                 }
+                26 => vec![(F32, [256, ne[1], 1, 1])],
+                27 => vec![(F32, [ne[0], ne[1], ne[2], 1]), (F32, [ne[0], ne[2], 1, 1]), (F32, [1, ne[2], 1, 1])],
                 _ => vec![(F32, [ne[0], ne[1], 1, 1]), (F32, [ne[0], ne[2], 1, 1])],
             };
             let mut made: Vec<Tn> = Vec::new();
@@ -4033,7 +4118,7 @@ mod lk {
         let square = |a, b| [a, 1, b, 1];
         let row = [1, 1, 1, 1];
         let set = |n| kernels::set_rows(f, any, false, f.cast(), true, n, [1; 3], [1; 2], [1; 3], [1; 3]);
-        let launchers: [(&str, &Launch); 9] = [
+        let launchers: [(&str, &Launch); 10] = [
             ("copy: ", &|a, b| kernels::copy(any, false, square(a, b), row, f.cast(), true, square(b, a), row)),
             // y's count alone, whose low word is x's
             ("copy: ", &|a, b| kernels::copy(any, false, [a.wrapping_mul(b).max(1), 1, 1, 1], row, f.cast(), true,
@@ -4044,6 +4129,7 @@ mod lk {
             ("hc_post: ", &|a, b| kernels::hc_post(any, f, f, f, f, a, b, 1, [1; 8], false)),
             ("hc_post: ", &|a, b| kernels::hc_post(any, f, f, f, f, a, 1, b, [1; 8], true)),
             ("moe_combine: ", &|a, b| kernels::moe_combine(f, f, f, f, a, 4, b)),
+            ("moe_combine_gated: ", &|a, b| kernels::moe_combine_gated(f, f, f, f, f, a, 4, b, 257)),
             ("kda_win: ", &|a, b| kernels::kda_win(f, f, f, i, a, b, 4, 1)),
         ];
         for (what, launch) in launchers {
@@ -4437,6 +4523,132 @@ mod lk {
         assert_eq!(attend(&a, &at), Err(refused("sparse_attn_kv")));
     }
 
+    /// A routing is of the recording it was made in, as a choice is
+    #[test]
+    fn a_routing_stays_in_its_recording() {
+        let leaf = |r: &Rec, ne: &[i64]| r.leaf(F32, ne).expect("a leaf");
+        let routing = |r: &Rec| softmax_router(r, leaf(r, &[256, 3]), 4).expect("a routing");
+        let combine = |r: &Rec, routing: &Routing| {
+            moe_combine_gated(r, leaf(r, &[16, 4, 3]), routing, leaf(r, &[16, 3]), leaf(r, &[1, 3])).map(|_| ())
+        };
+        let refused = Err("moe::moe_combine_gated: weights, a Gu, a stream or a choice of another recording, or of \
+                           this Rec before it was cleared".to_string());
+        let (a, b) = (Rec::new(), Rec::new());
+        assert_eq!(combine(&a, &routing(&a)), Ok(()));
+        assert_eq!(combine(&a, &routing(&b)), refused);
+        // after a clear, with as many tensors at the same places as before it
+        let before = routing(&a);
+        a.clear();
+        let _ = (routing(&a), routing(&a));
+        assert_eq!(combine(&a, &before), refused);
+        assert!(before.out(&a).is_err_and(|e| e.starts_with("moe::Routing::out: ")) && routing(&a).out(&b).is_err());
+    }
+
+    /// The weights are of the router's launch, which is the ids' node. So each that has them has the router before it,
+    /// where nothing else in the plan comes from the ids: the combine, and the routing's own outputs
+    #[test]
+    fn a_routings_weights_come_after_its_router() {
+        let plan = |of: &dyn Fn(&Rec, &Routing)| {
+            let r = Rec::new();
+            of(&r, &softmax_router(&r, r.leaf(F32, &[256, 3]).expect("a leaf"), 4).expect("a routing"));
+            let mut p = Planned::default();
+            r.finish(None, &mut p).expect("a plan");
+            p.tape().ops.iter().map(|op| op.lk.name()).collect::<Vec<_>>()
+        };
+        let combine = |r: &Rec, routing: &Routing| {
+            let leaf = |ne: &[i64]| r.leaf(F32, ne).expect("a leaf");
+            r.out(moe_combine_gated(r, leaf(&[16, 4, 3]), routing, leaf(&[16, 3]), leaf(&[1, 3])).expect("a combine"));
+        };
+        let out = |r: &Rec, routing: &Routing| routing.out(r).expect("its own recording");
+        assert_eq!(plan(&combine), ["softmax_router", "moe_combine_gated"]);
+        assert_eq!(plan(&out), ["softmax_router"]);
+        let r = Rec::new();
+        let routing = softmax_router(&r, r.leaf(F32, &[256, 3]).expect("a leaf"), 4).expect("a routing");
+        out(&r, &routing);
+        let weights = r.src(routing.ids(), 1).expect("the weights");
+        assert_eq!((&*r.outs_i32(), &*r.outs()), (&[routing.ids()][..], &[weights][..]));
+        let both = ["softmax_router", "moe_combine_gated"];
+        assert_eq!(plan(&|r, routing| { combine(r, routing); out(r, routing) }), both);
+        assert_eq!(plan(&|r, routing| { out(r, routing); combine(r, routing) }), both);
+    }
+
+    /// The router's launcher and the gated combine's at their sizes: a wave for each token, a block for each 256
+    /// values. They refuse a size of none and more experts than a wave writes
+    #[test]
+    fn a_routing_is_launched_by_its_tokens() {
+        let (f, i) = (without_provenance_mut::<f32>(64), without_provenance_mut::<i32>(256));
+        let text = |made: Result<Dispatch, String>| Step::Kernel(made.expect("a launch")).text();
+        let route = |rows, used| kernels::softmax_router(f, i, f, rows, 257, used);
+        for (rows, used) in [(1, 1), (1, 8), (1027, 32)] {
+            let made = text(route(rows, used));
+            assert!(made.starts_with(&format!("softmax_router grid {rows}x1x1 block 32 lds 0 ")), "{made}");
+        }
+        for (rows, used) in [(0, 8), (1, 0), (1, 33)] {
+            assert!(route(rows, used).is_err_and(|e| e.starts_with("softmax_router: ")), "{rows} {used}");
+        }
+        let combine = |n_embd, used, rows| kernels::moe_combine_gated(f, f, f, f, f, n_embd, used, rows, 257);
+        for (n_embd, rows, groups) in [(1, 1, 1), (256, 1, 1), (257, 1, 2), (2048, 1, 8), (2048, 512, 4096)] {
+            let made = text(combine(n_embd, 8, rows));
+            assert!(made.starts_with(&format!("moe_combine_gated grid {groups}x1x1 block 256 lds 0 ")), "{made}");
+        }
+        for (n_embd, used, rows) in [(0, 8, 1), (2048, 0, 1), (2048, 8, 0)] {
+            let made = combine(n_embd, used, rows);
+            assert!(made.is_err_and(|e| e.starts_with("moe_combine_gated: ")), "{n_embd} {used} {rows}");
+        }
+    }
+
+    /// Qwen4's experts from the router's product to the output, for 3 tokens: one product has the router's logits and
+    /// the shared expert's gate, the three stacks take the routing's ids, and the combine its weights, which the plan
+    /// keeps from the router's launch to it
+    #[test]
+    fn a_mixture_of_experts_goes_through_the_builders() {
+        let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+        let t = 3i64;
+        let (x, router) = (b.t("x", F32, &[2048, t]), b.t("router", F16, &[2048, 257]));
+        let counters = b.counters(96);
+        let all = mmv(&b.r, router, x).expect("the product");
+        let logits = b.r.view_2d(all, 256, t, 1028, 0).expect("a view");
+        let gate = b.r.view_2d(all, 1, t, 1028, 1024).expect("a view");
+        let routing = softmax_router(&b.r, logits, 8).expect("a routing");
+        let stacks = [("gate", [64, 32, 128, 256]), ("up", [64, 32, 128, 256]), ("down", [64, 128, 32, 256])]
+            .map(|(w, ne)| stack(&mut b, w, ne).expect("a stack"));
+        let [sg, su, sd] = [("sg", [128, 32, 128, 1]), ("su", [128, 32, 128, 1]), ("sd", [128, 128, 32, 1])]
+            .map(|(w, ne)| matrix(&mut b, w, ne).expect("a matrix"));
+        let [gates, ups, downs] = stacks;
+        let each = b.r.view_3d(x, [2048, 1, t], 8192, 8192, 0).expect("a view");
+        // SAFETY: nothing runs them
+        let (experts, shared) = unsafe {
+            let of = |x, w| exl3_linear_ids(&b.r, x, routing.ids(), w, &counters).expect("the experts");
+            let gu = swiglu(&b.r, of(each, gates), of(each, ups), f32::INFINITY).expect("the experts' product");
+            let one = |x, w| exl3_linear(&b.r, x, w, &counters).expect("the shared expert");
+            (of(gu, downs), one(swiglu(&b.r, one(x, sg), one(x, su), f32::INFINITY).expect("its product"), sd))
+        };
+        let y = moe_combine_gated(&b.r, experts, &routing, shared, gate).expect("the output");
+        b.r.sink(y);
+        let mut p = Planned::default();
+        b.r.finish(None, &mut p).expect("a plan");
+        let ops = &p.tape().ops;
+        let names: Vec<&str> = ops.iter().map(|op| op.lk.name()).collect();
+        assert_eq!(names, ["mmv", "softmax_router", "exl3_linear_ids", "exl3_linear_ids", "swiglu", "exl3_linear_ids",
+                           "exl3_linear", "exl3_linear", "swiglu", "exl3_linear", "moe_combine_gated"]);
+        let lines: Vec<String> = (0..ops.len()).flat_map(|op| p.tape().step_lines(op)).collect();
+        for (i, fields) in [(0, "257x1x1 k=0x800 ncols=0x3 stride_col_dst=0x101"), (1, "3x1x1 row=0x101 n_used=0x8"),
+                            (2, "1x16x24 kts=0x80 nts=0x20 k=0x4 x_div=0x8"), (4, "n=0x3000 limit=0x7f800000"),
+                            (5, "4x4x24 kts=0x20 nts=0x80 k=0x4 x_div=0x1"), (8, "n=0x600 limit=0x7f800000"),
+                            (10, "24x1x1 n_embd=0x800 n_used=0x8 n=0x1800 row=0x101")] {
+            let words: Vec<&str> = lines[i].split(' ').collect();
+            assert!(fields.split(' ').all(|f| words.contains(&f)), "{fields}: {}", lines[i]);
+        }
+        // each op's sources that a launch made, by the launch; those that are views of one, and the weights, which the
+        // router writes beside its output, are not seen here. The combine names the router by the ids
+        let maker = |j: u32| ops.iter().position(|op| op.dst == j);
+        let made: Vec<Vec<usize>> = ops.iter().map(|op| op.srcs.iter().filter_map(|&j| maker(j)).collect()).collect();
+        let want: [&[usize]; 11] = [&[], &[], &[1], &[1], &[2, 3], &[4, 1], &[], &[], &[6, 7], &[8], &[5, 9, 1]];
+        assert_eq!(made, want);
+        // the weights are one tensor in both launches
+        assert_eq!(ops[10].srcs[1], ops[1].srcs[1]);
+    }
+
     /// Qwen4's sparse attention from the projections to the output, over 9 tokens in a cache of two slots: each launch
     /// reads what the one before it made, the keys, the values and the blocks' keys out of the caches after they were
     /// written there, and the cells and the mask of one choice at the queries' positions
@@ -4579,6 +4791,10 @@ mod lk {
             let chosen = chosen_cells(r, &choice, t[4], t[5], Some(t[6]), t[7], t[8])?;
             sparse_attn_kv(r, t[9], t[10], t[11], t[12], &chosen)
         };
+        // the logits of 5 tokens in rows of 257, the outputs of 4 experts for each, the shared expert's and its gates
+        let routed = [(F32, [256, 5, 1, 1], Rows([1028, 5140, 5140])), plain(F32, [16, 4, 5, 1]),
+                      plain(F32, [16, 5, 1, 1]), (F32, [1, 5, 1, 1], Rows([1028, 5140, 5140]))];
+        let mixture: Call = |r, t| moe_combine_gated(r, t[1], &softmax_router(r, t[0], 4)?, t[2], t[3]);
         // one of `sparse`'s, of another type, more or fewer along each of its dims, and not contiguous
         let others = |k: usize, ty: Ty| {
             let (of, ne, _) = sparse[k];
@@ -4596,7 +4812,7 @@ mod lk {
             all.push((k, (of, ne, Steps([2 * size, 1 << 12, 1 << 18]))));
             all
         };
-        let tables: [Table; 38] = [
+        let tables: [Table; 40] = [
             ("copy::to_f16: ", |r, t| to_f16(r, t[0]), &[x],
              &[&[(0, plain(I32, x.1)), (0, half), (0, plain(F32, [8, 6, 2, 2]))][..], &cut(0)].concat()),
             ("copy::copy: ", |r, t| copy(r, t[0], t[1]), &[x, other],
@@ -4734,6 +4950,23 @@ mod lk {
                  // the gate may lie at any strides
                  .filter(|&(k, (ty, ne, how))| k != 10 || ty != F32 || ne != sparse[10].1 || matches!(how, Steps(_)))
                  .collect::<Vec<_>>()),
+            ("moe::softmax_router: ", |r, t| softmax_router(r, t[0], 4).map(|routing| routing.ids()), &[routed[0]],
+             &[(0, plain(F16, routed[0].1)), (0, plain(I32, routed[0].1)), (0, plain(F32, [255, 5, 1, 1])),
+               (0, plain(F32, [257, 5, 1, 1])), (0, plain(F32, [256, 0, 1, 1])), (0, plain(F32, [256, 5, 2, 1])),
+               (0, plain(F32, [256, 5, 1, 2])), (0, (F32, routed[0].1, Rows([1030, 5150, 5150]))),
+               (0, (F32, routed[0].1, Steps([8, 2048, 10240])))]),
+            ("moe::moe_combine_gated: ", mixture, &routed,
+             &[(1, plain(F16, routed[1].1)), (1, plain(I32, routed[1].1)), (1, plain(F32, [15, 4, 5, 1])),
+               (1, plain(F32, [16, 3, 5, 1])), (1, plain(F32, [16, 5, 5, 1])), (1, plain(F32, [16, 4, 4, 1])),
+               (1, plain(F32, [16, 4, 6, 1])), (1, plain(F32, [16, 4, 5, 2])), (1, plain(F32, [0, 4, 5, 1])),
+               (1, (F32, routed[1].1, Rows([68, 272, 1360]))), (1, (F32, routed[1].1, Steps([8, 128, 512]))),
+               (2, plain(F16, routed[2].1)), (2, plain(I32, routed[2].1)), (2, plain(F32, [15, 5, 1, 1])),
+               (2, plain(F32, [16, 4, 1, 1])), (2, plain(F32, [16, 6, 1, 1])), (2, plain(F32, [16, 5, 2, 1])),
+               (2, plain(F32, [16, 5, 1, 2])), (2, (F32, routed[2].1, Rows([68, 340, 340]))),
+               (2, (F32, routed[2].1, Steps([8, 128, 640]))), (3, plain(F16, [1, 5, 1, 1])),
+               (3, plain(I32, [1, 5, 1, 1])), (3, plain(F32, [1, 4, 1, 1])), (3, plain(F32, [1, 6, 1, 1])),
+               (3, plain(F32, [5, 1, 1, 1])), (3, plain(F32, [2, 5, 1, 1])), (3, plain(F32, [1, 5, 2, 1])),
+               (3, plain(F32, [1, 5, 1, 2])), (3, (F32, [1, 5, 1, 1], Rows([1030, 5150, 5150])))]),
         ];
         let tensor = |r: &Rec, (ty, ne, how): Tensor| match how {
             Packed => r.leaf(ty, &ne),
@@ -4775,6 +5008,16 @@ mod lk {
         for (head_dim, builds) in [(1, true), (128, true), (0, false), (-1, false), (-2, false), (i64::MAX, false),
                                    (i64::MIN, false)] {
             assert_eq!(gdn_gate(&r, x, w, w, x, head_dim).is_ok(), builds, "heads of {head_dim}");
+        }
+        // a router's experts for each token, and an output of 2^32 floats and of a row less
+        let leaf = |ne: &[i64]| r.leaf(F32, ne).expect("a leaf");
+        for (used, builds) in [(1, true), (32, true), (0, false), (33, false), (-1, false), (i64::MIN, false)] {
+            assert_eq!(softmax_router(&r, leaf(&[256, 3]), used).is_ok(), builds, "{used} experts for each token");
+        }
+        for (rows, builds) in [(4095, true), (4096, false)] {
+            let routing = softmax_router(&r, leaf(&[256, rows]), 1).expect("a routing");
+            let (d, s, gate) = (leaf(&[1 << 20, 1, rows]), leaf(&[1 << 20, rows]), leaf(&[1, rows]));
+            assert_eq!(moe_combine_gated(&r, d, &routing, s, gate).is_ok(), builds, "{rows} rows of 2^20");
         }
         for (per_mask, builds) in [(6, true), (12, true), (4, false), (5, false), (0, false), (-6, false)] {
             assert_eq!(softmax_rows(&r, x, m, 1.0, per_mask).is_ok(), builds, "12 rows, {per_mask} a row of 2 masks");

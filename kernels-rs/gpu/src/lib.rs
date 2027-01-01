@@ -632,6 +632,20 @@ moe_combine! {
     unsafe { moe::combine(d, w, s, y, n_embd, n_used, n) }
 } }
 
+softmax_router! {
+    /// Qwen4's choice of experts and their weights, `abi::softmax_router`.
+    (Args { logits: In(logits), ids: Out(ids), w: Out(w), row, n_used }) => {
+    gpu::guard(abi::softmax_router::BLOCK, abi::softmax_router::LDS_BYTES);
+    unsafe { moe::route_softmax::<{ abi::softmax_router::EPT }>(logits, ids, w, row, n_used) }
+} }
+
+moe_combine_gated! {
+    /// The experts' weighted sum and the shared expert times its gate, `abi::moe_combine_gated`.
+    (Args { d: In(d), w: In(w), s: In(s), gate: In(gate), y: Out(y), n_embd, n_used, n, row }) => {
+    gpu::guard(abi::moe_combine_gated::BLOCK, abi::moe_combine_gated::LDS_BYTES);
+    unsafe { moe::combine_gated(d, w, s, gate, y, n_embd, n_used, n, row) }
+} }
+
 swiglu_f32! {
     /// ggml's swiglu_clamp in f32, `abi::swiglu`.
     (Args { g: In(g), u: In(u), y: Out(y), n, limit }) => {

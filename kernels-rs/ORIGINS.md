@@ -48,7 +48,7 @@ A file name below without a directory is in `ggml/src/ggml-cuda/` for ggml and P
 | `kda.rs` | port and original | ggml: `scan` follows `gated_delta_net_cuda` (`gated_delta_net.cu`) line for line. Piotr Wilkin: `scan_tiled` follows `gated_delta_net_tiled_cuda`, with this project's KDA variant. `gdn_gate` is original. |
 | `lid.rs` | port and design | ggml: `scores8` ports `lightning_indexer_kernel_vec` (`lightning-indexer.cu`). ExLlamaV3: `wmma_plane` follows Kyojin's `_dsa_indexer_kernel` (`exllamav3/modules/attention_fn/dsa_triton.py`) with its operands swapped; Qwen4's `block_scores` is the same kernel with fewer heads. |
 | `mmv.rs` | port | ggml: `mul_mat_vec_f` (`mmvf.cu`). |
-| `moe.rs` | port and comparison | ggml: the router ports `topk_moe_cuda` (`topk-moe.cu`); the combine reproduces ggml's chain of operations. |
+| `moe.rs` | port, design and comparison | ggml: `route` ports `topk_moe_cuda` (`topk-moe.cu`), and `route_softmax` has its rounds, one winner each; the order of its keys and its softmax are our own. `combine` reproduces ggml's chain of operations, and `combine_gated` follows `combine`. |
 | `norm.rs` | port | ggml: `rms_norm_f32`, `l2_norm_f32` and `norm_f32` (`norm.cu`), `unary_gated_op_kernel` (`unary.cu`). `l2_norm_add_eps` is the loop of `l2_norm_f32` with the epsilon added to the sum, as Gated DeltaNet has it. |
 | `topk.rs` | port and comparison | ggml: the bitonic sort ports `k_argsort_f32_i32` (`argsort.cu`). `order_key` and `rank` reproduce the order of rocPRIM's radix sort (comparison). `compact` and `hist_add` are original. |
 | `elem.rs` | port and comparison, kernel by kernel | ggml: `unary.cu` (`swiglu_clamp`), `getrows.cu` (`k_get_rows`, Q8_0), `dsv4-hc.cu` (`dsv4_hc_post_f32`), `ssm-conv.cu` (`ssm_conv_f32`, then silu), `softmax.cu` (`soft_max_f32`), `cpy.cu`, `set-rows.cu` (`k_set_rows`), `scale.cu` and `convert.cu`. `kda_gate`, `add`, `hc_mean`, `indexer_pool` and `sel_expand` reproduce chains of ggml operations (comparison). `transpose`, `permute3` and `widen_h` are original. |
@@ -67,7 +67,7 @@ A file name below without a directory is in `ggml/src/ggml-cuda/` for ggml and P
 | `exl3.rs` | design | ExLlamaV3: the EXL3 tile and trellis format, the fold's geometry (`reconstruct_had_tile`), and `NAME2`'s tile sizes and unpadded swizzled LDS (`mpw2`, `exl3_moe_prefill.cu`). |
 | `kda.rs` | design | ggml and Piotr Wilkin: `gdn_scan`'s tile parameters are the tiled kernel's; `kda_conv` is `ssm_conv` then silu. `KdaEntry`, `kda_win`, `kda_put` and `gdn_gate` are original. |
 | `lid.rs` | design and comparison | ggml: the block shape of `lightning_indexer_kernel_vec`, and the bitonic sort of `argsort.cu` up to 1,024 keys. Above that, the order of rocPRIM's radix sort (comparison). |
-| `moe.rs` | design and comparison | ggml: the experts-per-thread layout of `topk_moe_cuda`; the combine reproduces ggml's chain. |
+| `moe.rs` | design and comparison | ggml: the experts-per-thread layout of `topk_moe_cuda`, which both routers have; `moe_combine` reproduces ggml's chain. |
 | `norm.rs` | design | ggml: the block sizes of `norm.cu`. |
 | `elem.rs` | design and comparison | ggml: the launch shapes of the kernels that `gpu/src/elem.rs` ports. |
 | `dsa.rs` | comparison and design | ggml: `sel_expand` and `indexer_pool` describe chains of ggml operations. The LDS offsets of `sparse_attn` follow this project's own operation; `sparse_attn_wmma` is original. |

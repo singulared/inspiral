@@ -1,7 +1,10 @@
-//! The moe builders: the router, the EXL3 expert stacks at prefill (one stack at a time, or the routed FFN in two
-//! halves) and the combine. Their launches are ops.rs's.
+//! The moe builders: the routers, the EXL3 expert stacks at prefill (one stack at a time, or the routed FFN in two
+//! halves) and the combines. Their launches are ops.rs's.
+//!
+//! Qwen4's are `softmax_router`, which makes a `Routing`, and `moe_combine_gated`, which takes the experts' outputs,
+//! one for each of the routing's ids, and its weights.
 
-use super::{fits, ins};
+use super::{fits, ins, product, strided};
 use super::weights::{same_recording, Exl3Dims, Exl3Stack};
 use crate::lk::{DstEff, Eff, Lk};
 use crate::rec::{Desc, Out, Rec, Recording, Tn};
@@ -63,6 +66,89 @@ pub unsafe fn moe_combine(ctx: &Rec, d: Tn, w: Tn, s: Tn) -> Result<Tn, String> 
         && f32_contig(s) && ds.nelements() == n_embd * rows;
     if !ok { return Err(format!("moe::moe_combine: d F32 [{n_embd}, {n_used}, {rows}], w F32 [{n_used}, {rows}], s F32 [{n_embd}, {rows}], contiguous")); }
     ctx.node(Lk::MoeCombine, Ty::F32, &[n_embd, rows, 1, 1], &ins(&[d, w, s]), Out::New, DstEff::Full, "moe_combine")
+}
+
+/// The experts that a router chose for each token of a recording, and their weights. `softmax_router` alone makes it.
+///
+/// One launch writes both, and it is the ids' node: the weights alone do not bring it into a plan, nor before their
+/// reader. So they are not given out alone. `moe_combine_gated` takes them, and `out` gives them back, each with the
+/// ids.
+pub struct Routing {
+    ids: Tn,
+    weights: Tn,
+    n_used: i64,
+    rows: i64,
+    of: Recording,
+}
+
+impl Routing {
+    /// The experts, I32 [n_used, rows], the largest logit first and of equal logits the lower expert. Each is at least
+    /// 0 and below 256, and a token's are all different, whatever its logits hold: the expert stacks take them as they
+    /// are, if they have 256 experts or more. That no other launch writes to them is the caller's.
+    pub fn ids(&self) -> Tn { self.ids }
+
+    /// Each run of the recording gives both back: the ids as its next output in i32, and as its next in f32 the
+    /// weights, F32 [n_used, rows], in the order of the ids.
+    pub fn out(&self, ctx: &Rec) -> Result<(), String> {
+        same_recording(ctx, self.of, "moe::Routing::out")?;
+        ctx.out_i32(self.ids);
+        ctx.out(self.weights);
+        Ok(())
+    }
+}
+
+/// Qwen4's router (`kernels::softmax_router`): of each row of `logits` F32 [256, rows] the `n_used` largest, 1 to 32,
+/// and the softmax over them alone. The rows may lie further apart than they are long, as they do where the router's
+/// matrix has the shared expert's gate for its last row. The order is that of `f32::total_cmp`, so a NaN is a logit
+/// like the others; only the two smallest NaNs of all count as equal. A token's weights sum to 1, or are all NaN, if a
+/// chosen logit is a NaN or +inf or if all are −inf. One launch writes both; the weights are its second source. Fewer
+/// than 2^27 rows: more are an Err, here or at the run.
+pub fn softmax_router(ctx: &Rec, logits: Tn, n_used: i64) -> Result<Routing, String> {
+    use inspiral_kernel_abi::softmax_router::{EXPERTS, MAX_USED};
+    let d = ctx.d(logits);
+    let rows = d.ne[1];
+    let ok = d.ty == Ty::F32 && d.nb[0] == 4 && d.ne == [EXPERTS as i64, rows, 1, 1] && rows > 0 && strided(&d)
+        && (1..=MAX_USED as i64).contains(&n_used);
+    if !ok {
+        return Err(format!("moe::softmax_router: logits F32 [{EXPERTS}, rows], the rows whole floats apart, and 1 to \
+                            {MAX_USED} used; got {d:?}, {n_used}"));
+    }
+    let weights = ctx.leaf(Ty::F32, &[n_used, rows])?;
+    // SAFETY: the launch reads the 256 floats of each row of the logits, at their own stride, whole floats that fit,
+    // and writes n_used numbers a row, contiguous, to each of the output and the weights, which hold as many
+    let ids = unsafe {
+        ctx.node(Lk::SoftmaxRouter, Ty::I32, &[n_used, rows], &[(logits, Eff::In), (weights, Eff::Out)], Out::New,
+                 DstEff::Full, "softmax_router")
+    }?;
+    Ok(Routing { ids, weights, n_used, rows, of: ctx.recording() })
+}
+
+/// The output of Qwen4's experts: d F32 [n_embd, n_used, rows], for each token the output of each of the routing's
+/// experts in the order of its ids, times their weights and summed in that order, plus the shared expert s F32 [n_embd,
+/// rows] times `sigmoid(gate)`, gate F32 [1, rows]. d and s are contiguous, and a token's gate may lie in a row of
+/// other values, the router's logits for one. y F32 [n_embd, rows], at most 2^32 − 256 floats: more are an Err, here or
+/// at the run.
+pub fn moe_combine_gated(ctx: &Rec, d: Tn, routing: &Routing, s: Tn, gate: Tn) -> Result<Tn, String> {
+    let what = "moe::moe_combine_gated";
+    same_recording(ctx, routing.of, what)?;
+    let [dd, ds, dg] = [d, s, gate].map(|t| ctx.d(t));
+    let (n_embd, rows) = (dd.ne[0], routing.rows);
+    let ok = dd.ty == Ty::F32 && dd.contiguous() && dd.ne == [n_embd, routing.n_used, rows, 1]
+        && ds.ty == Ty::F32 && ds.contiguous() && ds.ne == [n_embd, rows, 1, 1]
+        && dg.ty == Ty::F32 && dg.ne == [1, rows, 1, 1] && strided(&dg) && product::<u32>(&[n_embd, rows]).is_ok();
+    if !ok {
+        return Err(format!("{what}: d F32 [n_embd, {}, {rows}] and s F32 [n_embd, {rows}] contiguous, n_embd · rows a \
+                            u32, and gate F32 [1, {rows}], whole floats apart; got {dd:?}, {ds:?}, {dg:?}",
+                           routing.n_used));
+    }
+    // SAFETY: the launch goes over the n_embd · rows floats of the output, and for each reads one of s, which has as
+    // many, its column of the n_used outputs of its row in d, the row's n_used weights, which the routing holds for
+    // each of `rows`, and the row's gate, at the gates' own stride, whole floats that fit
+    unsafe {
+        // the ids are not touched: they bring the routing's launch, which writes the weights, into the plan before this
+        let src = [(d, Eff::In), (routing.weights, Eff::In), (s, Eff::In), (gate, Eff::In), (routing.ids, Eff::Order)];
+        ctx.node(Lk::MoeCombineGated, Ty::F32, &[n_embd, rows], &src, Out::New, DstEff::Full, "moe_combine_gated")
+    }
 }
 
 /// Whether a layer's routed experts are of the form that `exl3_moe_gu` and `exl3_moe_down` are for: the stacks' K 2 or

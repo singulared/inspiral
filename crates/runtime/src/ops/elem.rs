@@ -63,7 +63,8 @@ pub fn scale(ctx: &Rec, a: Tn, s: f32) -> Result<Tn, String> {
 /// ggml's `mul_mat(w, x)` for a small F16 or F32 weight where ggml takes `mul_mat_vec_f` (gfx1151: at most 8 columns),
 /// as a Rust kernel bit for bit (`kernels::mmv`). w [k, m, B] with contiguous rows, x F32 [k, n <= 8, B] with
 /// contiguous rows at any column and channel strides (even), no broadcast; y F32 [m, n, B] contiguous. The kernel reads
-/// an F16 weight two values at a time, so it begins at a multiple of 4 B.
+/// an F16 weight two values at a time, so it begins at a multiple of 4 B. With an F16 weight it also rounds x to f16
+/// and adds in f16 in each thread, as ggml does; with an F32 weight both stay in f32.
 pub fn mmv(ctx: &Rec, w: Tn, x: Tn) -> Result<Tn, String> {
     use inspiral_kernel_abi::mmv::MAX_COLS;
     let (tw, tx) = (ctx.d(w), ctx.d(x));

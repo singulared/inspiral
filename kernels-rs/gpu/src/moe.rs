@@ -2,11 +2,13 @@
 //! The MoE router and the expert combine, bit for bit with ggml's kernels: the router as topk-moe.cu's
 //! `topk_moe_cuda<n_experts, has_bias>` with sigmoid gating and normalization (ggml fuses the graph's sigmoid, bias,
 //! argsort, get_rows, sum_rows, clamp, div and scale into it), the combine as its mul by the weights, the fused add
-//! chain over the experts and the add of the shared expert.
+//! chain over the experts and the add of the shared expert. And Qwen4's: `route_softmax`, with the router's rounds over
+//! keys that order every float, and `combine_gated`.
 
 use core::arch::amdgpu::{workgroup_id_x, workitem_id_x};
+use core::array::from_fn;
 
-use crate::gpu::{fmaxf, sigmoid, swap16, warp_reduce_sum, xmask};
+use crate::gpu::{expf, fmaxf, sigmoid, swap16, warp_reduce_sum, xmask};
 use inspiral_kernel_abi as abi;
 
 /// Lane i's value from lane i xor M (M = 16, 8, 4, 2, 1), as raw bits.
@@ -75,6 +77,67 @@ pub unsafe fn route<const EPT: usize, const IDS: bool>(logits: *const f32, bias:
     }
 }
 
+/// The bits of a float as a number that orders like `f32::total_cmp`, and never 0: the one NaN that would be 0 has the
+/// place of the next.
+#[inline(always)]
+fn total_key(x: f32) -> u32 {
+    let b = x.to_bits();
+    (if b >> 31 != 0 { !b } else { b | 1 << 31 }).max(1)
+}
+
+/// The float of a key.
+#[inline(always)]
+fn of_key(key: u32) -> f32 {
+    f32::from_bits(if key >> 31 != 0 { key & !(1 << 31) } else { !key })
+}
+
+/// One butterfly step over (key, !expert), two words of one number: the partner's wins on a larger key, or an equal one
+/// and a lower expert.
+#[inline(always)]
+fn take_key<const M: u32>(best: (u32, u32)) -> (u32, u32) {
+    let of = |(key, e): (u32, u32)| (key as u64) << 32 | e as u64;
+    let other = (xor_bits::<M>(best.0), xor_bits::<M>(best.1));
+    let wins = of(other) > of(best);
+    (if wins { other.0 } else { best.0 }, if wins { other.1 } else { best.1 })
+}
+
+/// One token's choice in a wave of 32 lanes, lane l holding experts l + 32 i: n_used rounds, in each the best of each
+/// lane and then of the wave, which its lane gives the key 0, below every logit's: with n_used at most 32 and EPT at
+/// least 2 a round always has another. Every lane sees every winner, so each makes the softmax's sum itself, in the
+/// order of the rounds, and lane k writes the winner of round k.
+#[inline(always)]
+pub unsafe fn route_softmax<const EPT: usize>(logits: *const f32, ids: *mut i32, w: *mut f32, s_row: u32, n_used: u32) {
+    let (row, lane, n_used) = (workgroup_id_x() as usize, workitem_id_x() as usize, n_used as usize);
+    let logits = unsafe { logits.add(row * s_row as usize + lane) };
+    let mut keys: [u32; EPT] = from_fn(|i| total_key(unsafe { *logits.add(32 * i) }));
+    let (mut first, mut sum, mut mine) = (0f32, 0f32, (0f32, 0u32));
+    for k in 0..n_used {
+        let mut best = (keys[0], lane as u32);
+        for i in 1..EPT {
+            if keys[i] > best.0 { best = (keys[i], (lane + 32 * i) as u32); }
+        }
+        let best = take_key::<8>(take_key::<16>((best.0, !best.1)));
+        let (key, e) = take_key::<1>(take_key::<2>(take_key::<4>(best)));
+        let e = !e;
+        // a compare per slot, not keys[e / 32]: a runtime index sends the array to LDS
+        for (i, key) in keys.iter_mut().enumerate() {
+            if (lane + 32 * i) as u32 == e { *key = 0; }
+        }
+        let v = of_key(key);
+        if k == 0 { first = v; }
+        let p = expf(v - first);
+        sum += p;
+        if k == lane { mine = (p, e); }
+    }
+    if lane < n_used {
+        let at = row * n_used + lane;
+        unsafe {
+            *ids.add(at) = mine.1 as i32;
+            *w.add(at) = mine.0 / sum;
+        }
+    }
+}
+
 /// y[c, t] = (((d[c, 0, t] · w[0, t] + d[c, 1, t] · w[1, t]) + ...) + s[c, t]: ggml's mul of the experts' outputs by their
 /// weights, its add chain over them in order, then the shared expert's add (s null: none). One element per thread.
 #[inline(always)]
@@ -90,4 +153,21 @@ pub unsafe fn combine(d: *const f32, w: *const f32, s: *const f32, y: *mut f32, 
     }
     if !s.is_null() { acc = acc + unsafe { *s.add(i) }; }
     unsafe { *y.add(i) = acc };
+}
+
+/// y[c, t] = the experts' sum as `combine` makes it, then + s[c, t] · sigmoid(gate[t]). One element per thread.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn combine_gated(d: *const f32, w: *const f32, s: *const f32, gate: *const f32, y: *mut f32, n_embd: u32,
+                            n_used: u32, n: u32, s_row: u32) {
+    let i = (workgroup_id_x() * abi::moe_combine_gated::BLOCK + workitem_id_x()) as usize;
+    if i >= n as usize { return; }
+    let (e, u) = (n_embd as usize, n_used as usize);
+    let (t, c) = (i / e, i % e);
+    let (d, w) = unsafe { (d.add(t * u * e + c), w.add(t * u)) };
+    let mut acc = unsafe { *d * *w };
+    for k in 1..u {
+        acc += unsafe { *d.add(k * e) * *w.add(k) };
+    }
+    unsafe { *y.add(i) = acc + *s.add(i) * sigmoid(*gate.add(t * s_row as usize)) };
 }

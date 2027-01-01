@@ -181,6 +181,11 @@ macro_rules! for_each_kernel {
     moe_combine [moe_combine] {
         d: $crate::In<f32>, w: $crate::In<f32>, s: $crate::Maybe<f32>, y: $crate::Out<f32>, n_embd: u32, n_used: u32,
         n: u32 }
+    softmax_router [softmax_router] {
+        logits: $crate::In<f32>, ids: $crate::Out<i32>, w: $crate::Out<f32>, row: u32, n_used: u32 }
+    moe_combine_gated [moe_combine_gated] {
+        d: $crate::In<f32>, w: $crate::In<f32>, s: $crate::In<f32>, gate: $crate::In<f32>, y: $crate::Out<f32>,
+        n_embd: u32, n_used: u32, n: u32, row: u32 }
 
     // ---- DSA: the selection's expansion, the indexer's keys, the sparse attention ----
     // cbase: the queries' slot bases, null for none; tail_i and tail_f (a query's own kpool - 1 slots) read only when
