@@ -199,6 +199,19 @@ macro_rules! for_each_kernel {
         out: $crate::Out<f32>, q16: $crate::In<u16>, kv: $crate::In<u16>, cells: $crate::In<i32>,
         mask: $crate::In<f32>, n_sel: i32, scale: f32 }
 
+    // ---- Qwen4's sparse attention: queries and keys, the blocks' keys and scores, the attention ----
+    rms_norm_rope [rms_norm_rope] {
+        x: $crate::In<f32>, w: $crate::In<f32>, rates: $crate::In<f32>, pos: $crate::In<f32>, y: $crate::Out<f32>,
+        ncols: u32, nheads: u32, pairs: u32, s_head: u32, s_row: u32, eps: f32 }
+    rows_mean [rows_mean] {
+        x: $crate::In<$crate::F16>, cells: $crate::In<i32>, y: $crate::Out<f32>, row: u32, ncols: u32, n: u32 }
+    block_scores [block_scores] {
+        q: $crate::In<f32>, cache: $crate::In<u16>, pos: $crate::In<f32>, out: $crate::Out<f32>, p: u32, t: u32,
+        pbase: $crate::In<u32>, nq: u32 }
+    sparse_attn_kv [sparse_attn_kv] {
+        q: $crate::In<f32>, gate: $crate::In<f32>, k: $crate::In<$crate::F16>, v: $crate::In<$crate::F16>,
+        cells: $crate::In<i32>, mask: $crate::In<f32>, out: $crate::Out<f32>, n_sel: u32, s_head: u32, s_row: u32 }
+
     // ---- the lightning indexer and its top-k ----
     lid_scores [lid_scores] {
         q: $crate::In<f32>, cache: $crate::In<u16>, w: $crate::In<f32>, pos: $crate::In<f32>, out: $crate::Out<f32>,

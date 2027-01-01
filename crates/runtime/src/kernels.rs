@@ -406,11 +406,18 @@ pub fn lid_select(q: *const f32, cache: *const u16, w: *const f32, pos: *const f
 /// few rows — ggml's network up to 1,024 pools, the radix select past them.
 pub fn topk_rows(scores: *const f32, pos: *const f32, p: u32, t: u32, k: u32, sel: *mut i32)
                  -> Result<Dispatches<1>, String> {
-    use abi::topk_radix::{BLOCK, KEEP, LDS_BYTES};
     if p <= abi::topk_select::bitonic::MAX_P {
         return topk_select(scores, p, t, k, 1, sel, null_mut(), false);
     }
-    if k == 0 || k > KEEP || k > p { return Err(format!("topk_rows: k {k} for {p} pools")); }
+    topk_radix("topk_rows", scores, pos, p, t, k, sel)
+}
+
+/// The radix select of each of `t` rows of p scores [p, t], for any p (see `abi::topk_radix`): of equal scores the
+/// lower index comes first, where ggml's network has an order of its own. The caller's name is `what`.
+fn topk_radix(what: &str, scores: *const f32, pos: *const f32, p: u32, t: u32, k: u32, sel: *mut i32)
+              -> Result<Dispatches<1>, String> {
+    use abi::topk_radix::{BLOCK, KEEP, LDS_BYTES};
+    if k == 0 || k > KEEP || k > p { return Err(format!("{what}: k {k} for {p} pools")); }
     if t == 0 { return Ok(Dispatches::new()); }
     let geom = Geom { grid: [t, 1, 1], block: BLOCK, lds: LDS_BYTES };
     let args = k::topk_radix::Args { scores: In(scores), pos: In(pos), p, k, sel: Out(sel) };
@@ -1017,6 +1024,84 @@ pub fn gated_residual_gates(x: *const f32, norm: *const u16, gates: *const f32, 
     let args = k::gated_residual_gates::Args { x: In(x), norm: In(norm.cast()), gates: In(gates), reads: In(reads),
                                                y: Out(y), d, row };
     Dispatch::new(KernelId::gated_residual_gates, geom, &args, "gated_residual_gates")
+}
+
+/// Each of `heads` heads' vectors of `rows` rows, y [ncols, heads, rows], normed and its first 2 · pairs values rotated
+/// at the row's position (see `abi::rms_norm_rope`). `strides`, in floats, are x's from a head to the next and from a
+/// row to the next.
+#[allow(clippy::too_many_arguments)]
+pub fn rms_norm_rope(x: *const f32, w: *const f32, rates: *const f32, pos: *const f32, y: *mut f32, ncols: u32,
+                     heads: u32, rows: u32, pairs: u32, strides: [u32; 2], eps: f32) -> Result<Dispatch, String> {
+    use abi::rms_norm_rope::{BLOCK, LDS_BYTES};
+    if ncols == 0 || heads == 0 || rows == 0 || pairs > ncols / 2 {
+        return Err(format!("rms_norm_rope: {rows} rows of {heads} heads of {ncols}, {pairs} pairs"));
+    }
+    let geom = Geom { grid: [heads, rows, 1], block: BLOCK, lds: LDS_BYTES };
+    let [s_head, s_row] = strides;
+    let args = k::rms_norm_rope::Args { x: In(x), w: In(w), rates: In(rates), pos: In(pos), y: Out(y), ncols,
+                                        nheads: heads, pairs, s_head, s_row, eps };
+    Dispatch::new(KernelId::rms_norm_rope, geom, &args, "rms_norm_rope")
+}
+
+/// The mean of each four rows of x, f16 and `row` halves apart, that `cells` names: y [ncols, pools] (see
+/// `abi::rows_mean`).
+pub fn rows_mean(x: *const u16, cells: *const i32, y: *mut f32, row: u32, ncols: u32, pools: u32)
+                 -> Result<Dispatch, String> {
+    use abi::rows_mean::{grid, BLOCK, LDS_BYTES};
+    let n = count("rows_mean", &[ncols, pools])?;
+    if n == 0 || row < ncols { return Err(format!("rows_mean: {pools} pools of {ncols}, rows {row} apart")); }
+    let geom = Geom { grid: [grid(n), 1, 1], block: BLOCK, lds: LDS_BYTES };
+    let args = k::rows_mean::Args { x: In(x.cast()), cells: In(cells), y: Out(y), row, ncols, n };
+    Dispatch::new(KernelId::rows_mean, geom, &args, "rows_mean")
+}
+
+/// The choice of Qwen4's indexer: for each of `t` queries [HEAD_DIM, HEADS, t] the k best of p blocks, sel [k, t], the
+/// best first and of equal scores the lower block. As `lid_wmma_select`, in slabs of at most SLAB queries: the slab's
+/// scores (`abi::block_scores`) into `plane` (p × min(t, SLAB) f32), then the radix select, for every p.
+#[allow(clippy::too_many_arguments)]
+pub fn block_choice(q: *const f32, cache: *const u16, pos: *const f32, p: u32, t: u32, k: u32, plane: *mut f32,
+                    sel: *mut i32, pbase: *const u32, grouped: bool)
+                    -> impl Iterator<Item = Result<Dispatches<2>, String>> {
+    use abi::block_scores::{HEADS, HEAD_DIM, NQ, SLAB};
+    let nq = if grouped { NQ } else { 1 };
+    (0..t).step_by(SLAB as usize).map(move |s0| {
+        let (ts, s) = (SLAB.min(t - s0), s0 as usize);
+        let pos = pos.wrapping_add(s);
+        let mut ds = Dispatches::new();
+        let (q, pbase) = (q.wrapping_add(s * HEADS * HEAD_DIM), pbase.wrapping_add(s));
+        ds.push(block_scores(q, cache, pos, plane, p, ts, pbase, nq))?;
+        ds.push(topk_radix("block_choice", plane, pos, p, ts, k, sel.wrapping_add(s * k as usize)))?;
+        Ok(ds)
+    })
+}
+
+/// The scores of p blocks for each of `t` queries, out [p, t], in groups of nq, NQ or 1 (see `abi::block_scores`).
+#[allow(clippy::too_many_arguments)]
+pub fn block_scores(q: *const f32, cache: *const u16, pos: *const f32, out: *mut f32, p: u32, t: u32, pbase: *const u32,
+                    nq: u32) -> Result<Dispatch, String> {
+    use abi::block_scores::{BLOCK, LDS_BYTES, NQ, TILE};
+    if p == 0 || t == 0 || (nq != NQ && nq != 1) {
+        return Err(format!("block_scores: {p} blocks, {t} queries in groups of {nq} (NQ or 1)"));
+    }
+    let geom = Geom { grid: [p.div_ceil(TILE), t.div_ceil(nq), 1], block: BLOCK, lds: LDS_BYTES };
+    let args = k::block_scores::Args { q: In(q), cache: In(cache), pos: In(pos), out: Out(out), p, t, pbase: In(pbase),
+                                       nq };
+    Dispatch::new(KernelId::block_scores, geom, &args, "block_scores")
+}
+
+/// Qwen4's attention over the chosen cells, out [HEAD_DIM, HEADS, n_tok], the output gate in it (see
+/// `abi::sparse_attn_kv`). `strides`, in floats, are the gate's from a head to the next and from a token to the next.
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_attn_kv(q: *const f32, gate: *const f32, k: *const u16, v: *const u16, cells: *const i32,
+                      mask: *const f32, out: *mut f32, n_sel: u32, n_tok: u32, strides: [u32; 2])
+                      -> Result<Dispatch, String> {
+    use abi::sparse_attn_kv::{BLOCK, LDS_BYTES};
+    if n_sel == 0 || n_tok == 0 { return Err(format!("sparse_attn_kv: {n_tok} tokens over {n_sel} cells")); }
+    let geom = Geom { grid: [n_tok, 1, 1], block: BLOCK, lds: LDS_BYTES };
+    let [s_head, s_row] = strides;
+    let args = k::sparse_attn_kv::Args { q: In(q), gate: In(gate), k: In(k.cast()), v: In(v.cast()), cells: In(cells),
+                                         mask: In(mask), out: Out(out), n_sel, s_head, s_row };
+    Dispatch::new(KernelId::sparse_attn_kv, geom, &args, "sparse_attn_kv")
 }
 
 /// The masked softmax (see `abi::softmax_rows`): `rows` rows of `ncols`, row r with mask row r / per_mask.

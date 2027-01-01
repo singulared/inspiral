@@ -114,10 +114,11 @@ pub mod topk_select {
     }
 }
 
-/// `topk_radix(scores, pos, p, k, sel)`: the Rust indexer's top k (<= MAX_K) of each row
-/// of scores [p, t] past 1,024 pools, for the decode plans' few rows, over the pools the row's query
-/// sees (pos `[t]` f32): radix select on rocPRIM's key (8 bits a pass, histograms in LDS), the k winners
-/// collected (ties at the k-th key by lowest index) and sorted. One block per row.
+/// `topk_radix(scores, pos, p, k, sel)`: the Rust indexer's top k (<= MAX_K) of each row of scores [p, t], over the
+/// pools the row's query sees (pos `[t]` f32): radix select on rocPRIM's key (8 bits a pass, histograms in LDS), the k
+/// winners collected (ties at the k-th key by lowest index) and sorted. One block per row. It works for any p >= k: the
+/// lightning indexer's decode plans take it past 1,024 pools, for their few rows, and Qwen4's indexer for every p, as
+/// its equal scores go to the lower block.
 pub mod topk_radix {
     pub const NAME: &[u8] = b"topk_radix\0";
     pub const BLOCK: u32 = 1024;

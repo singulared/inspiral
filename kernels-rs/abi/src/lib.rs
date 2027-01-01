@@ -28,6 +28,7 @@ mod lid;
 mod moe;
 mod norm;
 mod residual;
+mod sparse;
 
 pub use kernels::{k, KernelId, ABI_HASH, ENTRIES, NAMES, N_KERNELS};
 pub use list::LEGACY;
@@ -46,6 +47,7 @@ pub use lid::{lid_scores, lid_select, lid_wmma, topk_radix, topk_select};
 pub use moe::{moe_combine, moe_router};
 pub use norm::{l2_norm, layer_norm, rms_norm};
 pub use residual::gated_residual;
+pub use sparse::{block_scores, rms_norm_rope, rows_mean, sparse_attn_kv};
 
 /// Kernels compiled with LLVM's launch bound `"amdgpu-flat-work-group-size"="1,<block>"` (the runtime's build.rs adds
 /// it to the IR and codegens through the toolchain's llc): Rust has no attribute for it, and without it LLVM plans

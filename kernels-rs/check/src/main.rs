@@ -1,6 +1,6 @@
 //! Launches kernels one at a time and holds their results to the CPU: the EXL3 kernels to a model of them, which
-//! decodes with `inspiral-exl3`, and those of Gated DeltaNet and of the gated residual to their formulas and to
-//! `inspiral-qwen4`.
+//! decodes with `inspiral-exl3`, and those of Gated DeltaNet, of the gated residual and of the sparse attention to
+//! their formulas and to `inspiral-qwen4`.
 //!
 //! ```text
 //! inspiral-kernel-check CODE_OBJECT [--hip LIBRARY] [--pack FILE LAYER...]
@@ -14,6 +14,7 @@ mod delta_net;
 mod gated_residual;
 mod hip;
 mod model;
+mod sparse_attention;
 
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -141,6 +142,7 @@ fn run(arguments: Vec<String>) -> Result<usize, Box<dyn Error>> {
     for (what, right, detail) in delta_net::check(&device)?
         .into_iter()
         .chain(gated_residual::check(&device)?)
+        .chain(sparse_attention::check(&device)?)
     {
         report(what, right, detail);
     }

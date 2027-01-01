@@ -510,6 +510,33 @@ pub fn sparse_attn_wmma(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), Stri
     lower_noted(sink, attn, NoteOp::SparseAttn, word(p, 1))
 }
 
+pub fn rms_norm_rope(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let (x, rates) = (&s[0], &s[2]);
+    lower_into(sink, kernels::rms_norm_rope(x.f32(), s[1].f32(), rates.f32(), s[3].f32(), d.f32_mut(), fits(x.ne[0])?,
+                                            fits(x.ne[1])?, fits(x.ne[2])?, fits(rates.ne[0])?,
+                                            [step(x, 1)?, step(x, 2)?], real(p, 0)))
+}
+
+pub fn rows_mean(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let x = &s[0];
+    lower_into(sink, kernels::rows_mean(x.u16(), s[1].i32(), d.f32_mut(), step(x, 1)?, fits(d.ne[0])?, fits(d.ne[1])?))
+}
+
+pub fn block_choice(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let (k, blocks, grouped) = (word(p, 0), word(p, 1), word(p, 2) != 0);
+    let slabs = kernels::block_choice(s[0].f32(), s[1].u16(), s[2].f32(), blocks, fits(d.ne[1])?, k, s[3].f32_mut(),
+                                      d.i32_mut(), s[4].data as *const u32, grouped);
+    for slab in slabs { lower_into(sink, slab)?; }
+    Ok(())
+}
+
+pub fn sparse_attn_kv(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let (gate, cells) = (&s[1], &s[4]);
+    lower_into(sink, kernels::sparse_attn_kv(s[0].f32(), gate.f32(), s[2].u16(), s[3].u16(), cells.i32(), s[5].f32(),
+                                             d.f32_mut(), fits(cells.ne[0])?, fits(cells.ne[1])?,
+                                             [step(gate, 1)?, step(gate, 2)?]))
+}
+
 pub fn kda_win(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     lower_into(sink, kernels::kda_win(d.f32_mut(), s[0].f32(), s[1].f32(), s[2].i32(), fits(d.ne[2])?, fits(d.ne[1])?,
                                       fits(d.ne[0])?, word(p, 0)))
@@ -626,6 +653,7 @@ pub mod lid;
 pub mod dsa;
 pub mod hc;
 pub mod residual;
+pub mod sparse;
 pub mod blas;
 
 #[cfg(test)]
@@ -634,12 +662,12 @@ mod tests {
 
     use super::readers::launches;
 
-    /// The launches of this file, each a `pub fn` over a sink, an output, its sources and its params: 61, no name twice
+    /// The launches of this file, each a `pub fn` over a sink, an output, its sources and its params: 65, no name twice
     /// (a tape names a launch by it)
     #[test]
     fn every_launch_is_named_once() {
         let all = launches();
-        assert_eq!((all.len(), all.iter().collect::<BTreeSet<_>>().len()), (61, 61));
+        assert_eq!((all.len(), all.iter().collect::<BTreeSet<_>>().len()), (65, 65));
     }
 }
 
@@ -691,6 +719,7 @@ mod lk {
     use super::norm::{l2_norm, l2_norm_add_eps, layer_norm, rms_norm, rms_norm_gate, rms_norm_pair};
     use super::residual::{gated_residual_mix, gated_residual_mix_blas, gated_residual_read, gated_residual_read_blas,
                           gated_residual_write, spread, Branches, GatedResidual, Mixer};
+    use super::sparse::{block_choice, chosen_cells, rms_norm_rope, rows_mean, sparse_attn_kv, Choice, Chosen, NormRope};
     use super::weights::{Exl3Dims, Exl3Matrix, Exl3Stack};
     use crate::SOURCES;
     use crate::exec::{Op as TapeOp, Step, NONE};
@@ -2095,6 +2124,89 @@ mod lk {
                    call: |b| unsafe { top(b, 1980, 1024, 512, &[1, 1980], &[1980], true) },
                    line: "lid_wmma p=00020000010000000b000000000000000004 d=I32[512,1980,1,1][4,2048,4055040,4055040] \
                           s0=q s1=cache s2=w s3=pos s4=leaf:F32[262144,1,1,1] s5=pbase v=- n=lid_wmma" },
+            Case { what: "rms_norm_rope, a query of each 512 of a row", run: Run::Here,
+                   lks: &[Lk::RmsNormRope { eps: 3e-6 }], decl: NEW,
+                   call: |b| {
+                       let qg = b.t("qg", F32, &[8192, 5]);
+                       let x = b.r.view_4d(qg, [256, 16, 5, 1], [2048, 32768, 5 * 32768], 0)?;
+                       b.label("x", x);
+                       roped(b, x, 256, 32, 3e-6)
+                   },
+                   line: "rms_norm_rope p=9c534936 d=F32[256,16,5,1][4,1024,16384,81920] s0=x s1=w s2=rates s3=pos v=- \
+                          n=rms_norm_rope" },
+            Case { what: "rms_norm_rope, one head of an odd length, all its pairs", run: Run::Here,
+                   lks: &[Lk::RmsNormRope { eps: 1e-6 }], decl: NEW,
+                   call: |b| {
+                       let x = b.t("x", F32, &[129, 1, 1027]);
+                       roped(b, x, 129, 64, 1e-6)
+                   },
+                   line: "rms_norm_rope p=bd378635 d=F32[129,1,1027,1][4,516,516,529932] s0=x s1=w s2=rates s3=pos v=- \
+                          n=rms_norm_rope" },
+            Case { what: "rows_mean", run: Run::Here, lks: &[Lk::RowsMean], decl: NEW,
+                   call: |b| {
+                       let cache = b.t("cache", F16, &[136, 40]);
+                       let x = b.rows("x", cache, &[128, 40], 272, 0);
+                       let cells = b.t("cells", I32, &[4, 9]);
+                       unsafe { rows_mean(&b.r, x, cells) }
+                   },
+                   line: "rows_mean p=- d=F32[128,9,1,1][4,512,4608,4608] s0=x s1=cells v=- n=rows_mean" },
+            Case { what: "rows_mean of a chunk of the model", run: Run::Here, lks: &[Lk::RowsMean], decl: NEW,
+                   call: |b| {
+                       let (x, cells) = (b.t("x", F16, &[128, 1 << 20]), b.t("cells", I32, &[2, 1024]));
+                       unsafe { rows_mean(&b.r, x, cells) }
+                   },
+                   line: "rows_mean p=- d=F32[128,512,1,1][4,512,262144,262144] s0=x s1=cells v=- n=rows_mean" },
+            Case { what: "block_choice, a query alone", run: Run::Here,
+                   lks: &[Lk::BlockChoice { k: 512, blocks: 600, grouped: false }],
+                   decl: Decl { eff: &[(3, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { choice(b, 1, 600, 512, &[1]) }.map(|c| c.tensor()),
+                   line: "block_choice p=000200005802 d=I32[512,1,1,1][4,2048,2048,2048] s0=q s1=cache s2=pos \
+                          s3=leaf:F32[600,1,1,1] s4=pbase v=- n=block_choice" },
+            Case { what: "block_choice, 15 queries", run: Run::Here,
+                   lks: &[Lk::BlockChoice { k: 24, blocks: 40, grouped: false }],
+                   decl: Decl { eff: &[(3, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { choice(b, 15, 40, 24, &[3, 5]) }.map(|c| c.tensor()),
+                   line: "block_choice p=1800000028 d=I32[24,15,1,1][4,96,1440,1440] s0=q s1=cache s2=pos \
+                          s3=leaf:F32[600,1,1,1] s4=pbase v=- n=block_choice" },
+            Case { what: "block_choice, 16 queries in a group", run: Run::Here,
+                   lks: &[Lk::BlockChoice { k: 24, blocks: 40, grouped: true }],
+                   decl: Decl { eff: &[(3, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { choice(b, 16, 40, 24, &[2, 8]) }.map(|c| c.tensor()),
+                   line: "block_choice p=180000002800000001 d=I32[24,16,1,1][4,96,1536,1536] s0=q s1=cache s2=pos \
+                          s3=leaf:F32[640,1,1,1] s4=pbase v=- n=block_choice" },
+            Case { what: "block_choice past a slab, two at the model's size", run: Run::Here,
+                   lks: &[Lk::BlockChoice { k: 512, blocks: 32768, grouped: true }],
+                   decl: Decl { eff: &[(3, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { choice(b, 513, 32768, 512, &[1, 513]) }.map(|c| c.tensor()),
+                   line: "block_choice p=000200000080000001 d=I32[512,513,1,1][4,2048,1050624,1050624] s0=q s1=cache \
+                          s2=pos s3=leaf:F32[8388608,1,1,1] s4=pbase v=- n=block_choice" },
+            Case { what: "chosen_cells", run: Run::Here, lks: &[Lk::SelExpand { mode: 0, kpool: 4 }], decl: NEW,
+                   call: |b| chosen(b, 3, 40, 24, false).map(|c| c.cells()),
+                   line: "sel_expand p=0000000004 d=I32[99,3,1,1][4,396,1188,1188] s0=sel s1=cells s2=ends s3=tail \
+                          s4=tail_pos s5=pos v=- n=sel_cells" },
+            Case { what: "chosen_cells, the mask, and a base for each query", run: Run::Here,
+                   lks: &[Lk::SelExpand { mode: 1, kpool: 4 }], decl: NEW,
+                   call: |b| chosen(b, 3, 40, 24, true).map(|c| c.mask()),
+                   line: "sel_expand p=0100000004 d=F32[99,3,1,1][4,396,1188,1188] s0=sel s1=cells s2=ends s3=tail \
+                          s4=tail_pos s5=pos s6=base v=- n=sel_mask" },
+            Case { what: "chosen_cells at the model's size, a base for each query", run: Run::Here,
+                   lks: &[Lk::SelExpand { mode: 0, kpool: 4 }], decl: NEW,
+                   call: |b| chosen(b, 1027, 32768, 512, true).map(|c| c.cells()),
+                   line: "sel_expand p=0000000004 d=I32[2051,1027,1,1][4,8204,8425508,8425508] s0=sel s1=cells s2=ends \
+                          s3=tail s4=tail_pos s5=pos s6=base v=- n=sel_cells" },
+            Case { what: "chosen_cells at the model's size, the mask", run: Run::Here,
+                   lks: &[Lk::SelExpand { mode: 1, kpool: 4 }], decl: NEW,
+                   call: |b| chosen(b, 1027, 32768, 512, false).map(|c| c.mask()),
+                   line: "sel_expand p=0100000004 d=F32[2051,1027,1,1][4,8204,8425508,8425508] s0=sel s1=cells s2=ends \
+                          s3=tail s4=tail_pos s5=pos v=- n=sel_mask" },
+            Case { what: "sparse_attn_kv", run: Run::Here, lks: &[Lk::SparseAttnKv], decl: NEW,
+                   call: |b| unsafe { attend(b, 3, 40, 24, 160) },
+                   line: "sparse_attn_kv p=- d=F32[256,16,3,1][4,1024,16384,49152] s0=q s1=gate s2=k s3=v s4=chosen \
+                          s5=mask v=- n=sparse_attn_kv" },
+            Case { what: "sparse_attn_kv at the model's size", run: Run::Here, lks: &[Lk::SparseAttnKv], decl: NEW,
+                   call: |b| unsafe { attend(b, 1027, 32768, 512, 1 << 20) },
+                   line: "sparse_attn_kv p=- d=F32[256,16,1027,1][4,1024,16384,16826368] s0=q s1=gate s2=k s3=v \
+                          s4=chosen s5=mask v=- n=sparse_attn_kv" },
         ]
     }
 
@@ -2177,6 +2289,46 @@ mod lk {
         let (tail_i, tail_f) = (b.t("tail_i", I32, &[3, 1027]), b.t("tail_f", F32, &[3, 1027]));
         let pos = b.t("pos", F32, &[1027]);
         sel_expand(&b.r, mode, sel, pc_i, cb, pc_f, tail_i, tail_f, pos, 4)
+    }
+
+    /// rms_norm_rope over x, `n` values a vector and `pairs` of them turned, at the positions of its rows
+    fn roped(b: &mut Tensors, x: Tn, n: i64, pairs: i64, eps: f32) -> Result<Tn, String> {
+        let (w, rates, rows) = (b.t("w", F32, &[n]), b.t("rates", F32, &[pairs]), b.r.d(x).ne[2]);
+        let w = NormRope::new(&b.r, w, rates, eps)?;
+        let pos = b.t("pos", F32, &[1, rows]);
+        rms_norm_rope(&b.r, x, &w, pos)
+    }
+
+    /// The best k of `blocks` for `t` queries, over a cache of three slots, pos and pbase shaped as `shape`
+    unsafe fn choice(b: &mut Tensors, t: i64, blocks: i64, k: u32, shape: &[i64]) -> Result<Choice, String> {
+        let (q, cache) = (b.t("q", F32, &[128, 4, t]), b.t("cache", F16, &[128, 3 * blocks]));
+        let (pos, pbase) = (b.t("pos", F32, shape), b.t("pbase", I32, shape));
+        block_choice(&b.r, q, cache, pos, pbase, blocks, k)
+    }
+
+    /// The cells of the best k of `blocks` for `t` queries, with a base for each or none; the choice is the case's
+    fn chosen(b: &mut Tensors, t: i64, blocks: i64, k: u32, based: bool) -> Result<Chosen, String> {
+        // SAFETY: nothing runs it
+        let choice = unsafe { choice(b, t, blocks, k, &[t]) }?;
+        b.label("sel", choice.tensor());
+        // two blocks more than the slot has
+        let (cells, ends) = (b.t("cells", I32, &[4, blocks + 2]), b.t("ends", F32, &[4 * (blocks + 2)]));
+        let base = if based { Some(b.t("base", F32, &[1, t])) } else { None };
+        let (tail, tail_pos) = (b.t("tail", I32, &[3, t]), b.t("tail_pos", F32, &[3, t]));
+        chosen_cells(&b.r, &choice, cells, ends, base, tail, tail_pos)
+    }
+
+    /// Qwen4's attention of `t` tokens over the cells of the best k of `blocks`, its caches of `rows`, q and its gate
+    /// side by side
+    unsafe fn attend(b: &mut Tensors, t: i64, blocks: i64, k: u32, rows: i64) -> Result<Tn, String> {
+        let chosen = chosen(b, t, blocks, k, false)?;
+        b.label("chosen", chosen.cells());
+        b.label("mask", chosen.mask());
+        let (q, qg) = (b.t("q", F32, &[256, 16, t]), b.t("qg", F32, &[512, 16, t]));
+        let gate = b.r.view_4d(qg, [256, 16, t, 1], [2048, 32768, 32768 * t as usize], 1024)?;
+        b.label("gate", gate);
+        let (k, v) = (b.t("k", F16, &[512, rows]), b.t("v", F16, &[512, rows]));
+        sparse_attn_kv(&b.r, q, gate, k, v, &chosen)
     }
 
     /// A BLAS builder, `of`, over two whole tensors of `ty` shaped `a` and `x`
@@ -2397,6 +2549,10 @@ mod lk {
                 (Out::New, DstEff::Part)
             }
             ("kda_win", _) => (Out::New, DstEff::Part),
+            (_, Lk::BlockChoice { .. }) => {
+                eff[3] = Eff::Scratch;
+                (Out::New, DstEff::Full)
+            }
             ("lid" | "lid_wmma", _) => {
                 eff[4] = Eff::Scratch;
                 (Out::New, DstEff::Full)
@@ -2488,7 +2644,7 @@ mod lk {
     /// shown to be enough, each of those listed here with its proof beside its launch
     #[test]
     fn the_unchecked_indices_have_their_rules() {
-        let rules: [(&str, &str); 13] = [
+        let rules: [(&str, &str); 16] = [
             ("embed_q8", "In every run, each of `ids` is a row of `table`: 0 <= id < vocab."),
             ("gather_rows", "In every run, each of `idx` is a row of `x`: 0 <= idx < n."),
             ("set_rows", "In every run, each of `idx` is a row of `a`: 0 <= idx < a's dim 1."),
@@ -2514,11 +2670,17 @@ mod lk {
                                `mask` is −inf."),
             ("sparse_attn_wmma", "In every run, each of `cells` is a row of `kv`: 0 <= cell < `kv`'s dim 1, also \
                                     where `mask` is −inf."),
+            ("rows_mean", "In every run, each of `cells` is a row of `x`: 0 <= cell < x's dim 1."),
+            ("block_choice", "In every run, each query's slot lies in `cache`: 0 <= `pbase` and `pbase` + `blocks` <= \
+                                the cache's rows."),
+            ("sparse_attn_kv", "In every run, each of the cells of `chosen` whose mask is not −inf is a row of `k` and \
+                                  `v`: 0 <= cell < their dim 1."),
         ];
         let safe = ["add", "scale", "mmv", "softmax_rows", "swiglu", "rms_norm", "rms_norm_gate", "l2_norm",
                     "l2_norm_add_eps", "layer_norm", "rms_norm_pair", "to_f16", "copy", "cast", "widen", "cont",
                     "concat_rows", "gdn_gate", "spread", "gated_residual_read", "gated_residual_mix",
-                    "gated_residual_read_blas", "gated_residual_mix_blas", "gated_residual_write"];
+                    "gated_residual_read_blas", "gated_residual_mix_blas", "gated_residual_write", "rms_norm_rope",
+                    "chosen_cells"];
         let (mut found, mut builders, mut proved) = (Vec::new(), 0, Vec::new());
         for (f, text) in SOURCES.iter().filter(|(f, _)| f.starts_with("ops/")) {
             let mut doc: Vec<&str> = Vec::new();
@@ -2537,7 +2699,7 @@ mod lk {
                 doc.clear();
             }
         }
-        assert_eq!(builders, 60, "the builders read");
+        assert_eq!(builders, 65, "the builders read");
         assert_eq!(proved, safe, "the safe ones");
         assert_eq!(found.iter().map(|(f, _)| *f).collect::<Vec<_>>(), rules.map(|(f, _)| f), "who has a rule");
         for ((f, rule), (_, said)) in found.iter().zip(rules) {
@@ -2718,8 +2880,8 @@ mod lk {
             let down = Exl3Stack::new(r, down[0], down[1], down[2]).expect("down");
             (unsafe { exl3_moe_gu(r, x, ids, w, w) }.expect("a Gu"), down)
         };
-        let refused = |what: &str| format!("{what}: weights, a Gu or a stream of another recording, or of this Rec \
-                                            before it was cleared");
+        let refused = |what: &str| format!("{what}: weights, a Gu, a stream or a choice of another recording, or of \
+                                            this Rec before it was cleared");
         for (what, call) in calls {
             let (a, b) = (Rec::new(), Rec::new());
             let (given, m, s) = checked(&a);
@@ -3334,7 +3496,8 @@ mod lk {
         fn four(&self, f: &str) -> [u128; 4] { from_fn(|k| self.fields[format!("{f}{k}").as_str()]) }
 
         /// What the kernels of the safe builders reach, as their text has it (kernels-rs/gpu's elem.rs, norm.rs,
-        /// mmv.rs, kda.rs and residual.rs): for each pointer the element past its last one; then the elements written.
+        /// mmv.rs, kda.rs, residual.rs and sparse.rs): for each pointer the element past its last one; then the
+        /// elements written.
         /// Of hipBLASLt's product, whose text is not here, it is what the sizes given to it stand for
         fn reach(&self) -> (Vec<(&'static str, u128)>, u128) {
             let v = |field: &str| self.fields[field];
@@ -3441,6 +3604,34 @@ mod lk {
                     assert!(self.block == 256 && (gx - 1) * 256 < d && d <= gx * 256 && gz == 1 && v("row") >= 4);
                     (vec![("x", 4 * all), ("norm", 4 * d), ("gates", 4 * all), ("reads", apart(gy, "row") + 4),
                           ("y", all)], all)
+                }
+                "rms_norm_rope" => {
+                    let (n, pairs, all) = (v("ncols"), v("pairs"), gx * gy * v("ncols"));
+                    assert!(self.block == 32 && self.lds == 0 && v("nheads") == gx && gz == 1 && 2 * pairs <= n);
+                    (vec![("x", apart(gx, "s_head") + apart(gy, "s_row") + n), ("w", n), ("rates", pairs),
+                          ("pos", gy), ("y", all)], all)
+                }
+                // of a choice's launches, what does not hang on a tensor's content: the cache is read from pbase on
+                "block_scores" => {
+                    let (p, t) = (v("p"), v("t"));
+                    assert!(self.block == 256 && (gx - 1) * 128 < p && p <= gx * 128 && gz == 1, "a tile of keys");
+                    assert!((gy - 1) * v("nq") < t && t <= gy * v("nq"));
+                    (vec![("q", t * 512), ("cache", p * 128), ("pos", t), ("pbase", t), ("out", p * t)], 0)
+                }
+                "topk_radix" => {
+                    let (p, k) = (v("p"), v("k"));
+                    assert!(self.block == 1024 && k <= 512 && k <= p && gy * gz == 1, "a block a query");
+                    (vec![("scores", gx * p), ("pos", gx), ("sel", gx * k)], gx * k)
+                }
+                // each number of sel is below the choice's blocks: here the k that there are at least
+                "sel_expand_cells" | "sel_expand_mask" => {
+                    let (k, kpool) = (v("select_k"), v("kpool"));
+                    let (row, tail) = (k * kpool + kpool - 1, gy * (kpool - 1));
+                    assert!(self.block == 256 && (gx - 1) * 256 < row && row <= gx * 256 && gz == 1, "a thread a slot");
+                    let base = (v("cbase") != 0).then_some(("cbase", gy));
+                    let read = [("sel", gy * k), ("pc_i", k * kpool), ("pc_f", k * kpool), ("tail_i", tail),
+                                ("tail_f", tail), ("pos", gy), ("out", gy * row)];
+                    (read.into_iter().chain(base).collect(), gy * row)
                 }
                 "Lt" => {
                     let (k, n, m) = (v("k"), v("n"), v("m"));
@@ -3560,7 +3751,7 @@ mod lk {
         const BYTES: [usize; 16] = [0, 2, 4, 8, 12, 16, 32, 40, 64, 96, 4096, (1 << 34) - 8, (1 << 34) - 4, 1 << 34,
                                     (1 << 34) + 32, usize::MAX - 31];
         type Call = fn(&Rec, &[Tn], i64) -> Result<Tn, String>;
-        let builders: [(&str, Call); 24] = [
+        let builders: [(&str, Call); 26] = [
             ("add", |r, t, _| add(r, t[0], t[1])), ("scale", |r, t, _| scale(r, t[0], 2.0)),
             ("swiglu", |r, t, _| swiglu(r, t[0], t[1], 7.0)),
             ("softmax_rows", |r, t, n| softmax_rows(r, t[0], t[1], 1.0, n)), ("mmv", |r, t, _| mmv(r, t[0], t[1])),
@@ -3596,11 +3787,27 @@ mod lk {
                 let w = mixer_of(r, r.d(t[0]).ne[0], 16 * (1 + n % 55))?;
                 gated_residual_mix_blas(r, Branches::new(r, t[0])?, &w)
             }),
+            ("rms_norm_rope", |r, t, n| {
+                let (ne, pairs) = (r.d(t[0]).ne, 1 + n.rem_euclid(5));
+                let w = NormRope::new(r, r.leaf(F32, &[ne[0]])?, r.leaf(F32, &[pairs])?, 1e-6)?;
+                rms_norm_rope(r, t[0], &w, t[1])
+            }),
+            ("chosen_cells", |r, t, n| {
+                let (blocks, queries) = (r.d(t[0]).ne[1], r.d(t[2]).ne[1]);
+                let (q, cache) = (r.leaf(F32, &[128, 4, queries])?, r.leaf(F16, &[128, blocks])?);
+                let (pos, pbase) = (r.leaf(F32, &[queries])?, r.leaf(I32, &[queries])?);
+                let k = blocks.min(1 + n.rem_euclid(600)) as u32;
+                let choice = unsafe { block_choice(r, q, cache, pos, pbase, blocks - n % 2, k) }?;
+                let (tail, base) = (r.leaf(I32, &[3, queries])?, r.leaf(F32, &[queries])?);
+                let chosen = chosen_cells(r, &choice, t[0], t[1], (n > 1).then_some(base), tail, t[2])?;
+                r.sink(chosen.cells());
+                Ok(chosen.mask())
+            }),
         ];
-        let mut launched = [0; 24];
-        for round in 0..144_000usize {
+        let mut launched = [0; 26];
+        for round in 0..156_000usize {
             let mut below = dice(round);
-            let (which, r) = (round % 24, Rec::new());
+            let (which, r) = (round % 26, Rec::new());
             let ne: [i64; 4] = from_fn(|k| match below(8) {
                 0 if k < 3 => DIMS[below(16)],
                 _ => [1, 2, 3, 4, 6, 8][below(6)],
@@ -3626,6 +3833,12 @@ mod lk {
                 19 | 20 | 22 | 23 => vec![(F32, [16 * ne[0], 4, ne[1], 1])],
                 21 => vec![(F32, [16 * ne[0], 4, ne[1].saturating_mul(ne[2]), 1]),
                            (F32, [16 * ne[0], ne[2], ne[1], 1])],
+                24 => vec![(F32, [ne[0], ne[1], ne[2], 1]), (F32, [1, ne[2], 1, 1])],
+                // at most a slab of queries: the launches past it start within their tensors
+                25 => {
+                    let queries = 1 + ne[1].rem_euclid(256);
+                    vec![(I32, [4, ne[0], 1, 1]), (F32, [4, ne[0], 1, 1]), (F32, [3, queries, 1, 1])]
+                }
                 _ => vec![(F32, [ne[0], ne[1], 1, 1]), (F32, [ne[0], ne[2], 1, 1])],
             };
             let mut made: Vec<Tn> = Vec::new();
@@ -4076,8 +4289,233 @@ mod lk {
         }
     }
 
+    /// The sparse attention's launchers at their sizes: a wave for each vector, a block for each 256 values, a group of
+    /// 64 queries or one alone for each 128 keys, and a block for each token. The top k is the radix select's, whose
+    /// equal scores are in the blocks' order, where ggml's network would be the indexer's choice, and a slab's launches
+    /// start at its queries. They refuse a size of none and what the kernels do not take
+    #[test]
+    fn a_sparse_attention_is_launched_by_its_sizes() {
+        let (f, h) = (without_provenance_mut::<f32>(64), without_provenance_mut::<u16>(128));
+        let (i, u) = (without_provenance_mut::<i32>(256), without_provenance_mut::<u32>(512));
+        let text = |made: Result<Dispatch, String>| Step::Kernel(made.expect("a launch")).text();
+        let rope = |n, heads, rows, pairs| {
+            kernels::rms_norm_rope(f, f, f, f, f, n, heads, rows, pairs, [512, 8192], 1e-6)
+        };
+        let made = text(rope(256, 16, 1027, 32));
+        assert!(made.starts_with("rms_norm_rope grid 16x1027x1 block 32 lds 0 "), "{made}");
+        assert!(rope(64, 1, 1, 32).is_ok() && rope(1, 1, 1, 0).is_ok(), "all of a vector turns, or none");
+        for (n, heads, rows, pairs) in [(0, 1, 1, 0), (64, 0, 1, 32), (64, 1, 0, 32), (64, 1, 1, 33), (65, 1, 1, 33)] {
+            let made = rope(n, heads, rows, pairs);
+            assert!(made.is_err_and(|e| e.starts_with("rms_norm_rope: ")), "{n} {heads} {rows} {pairs}");
+        }
+        let mean = |row, n, pools| kernels::rows_mean(h, i, f, row, n, pools);
+        for (pools, groups) in [(1, 1), (2, 1), (3, 2), (512, 256)] {
+            let made = text(mean(128, 128, pools));
+            assert!(made.starts_with(&format!("rows_mean grid {groups}x1x1 block 256 lds 0 ")), "{made}");
+        }
+        for (row, n, pools) in [(128, 0, 1), (128, 128, 0), (127, 128, 1), (1 << 20, 1 << 20, 1 << 12)] {
+            assert!(mean(row, n, pools).is_err_and(|e| e.starts_with("rows_mean: ")), "{row} {n} {pools}");
+        }
+        let scores = |p, t, nq| kernels::block_scores(f, h, f, f, p, t, u, nq);
+        let sizes = [(1, 1, 1, "1x1x1"), (129, 3, 1, "2x3x1"), (512, 64, 64, "4x1x1"), (512, 65, 64, "4x2x1")];
+        for (p, t, nq, grid) in sizes {
+            let made = text(scores(p, t, nq));
+            assert!(made.starts_with(&format!("block_scores grid {grid} block 256 lds 36864 ")), "{made}");
+        }
+        for (p, t, nq) in [(0, 1, 1), (1, 0, 1), (1, 1, 2), (1, 64, 16), (1, 1, 0)] {
+            assert!(scores(p, t, nq).is_err_and(|e| e.starts_with("block_scores: ")), "{p} {t} {nq}");
+        }
+        // queries, blocks and k of a choice, and the launches
+        let choice = |p, t, k| {
+            let slabs = kernels::block_choice(f, h, f, p, t, k, f, i, u, t >= 16);
+            slabs.collect::<Result<Vec<_>, _>>().map(|slabs| {
+                slabs.iter().flat_map(|ds| ds.as_ref().to_vec()).map(|d| text(Ok(d))).collect::<Vec<_>>()
+            })
+        };
+        for (p, t, k, slabs) in [(1, 1, 1, 1), (512, 256, 512, 1), (1024, 257, 512, 2), (32768, 2048, 512, 8)] {
+            let made = choice(p, t, k).expect("launches");
+            let names: Vec<&str> = made.iter().filter_map(|l| l.split(' ').next()).collect();
+            assert_eq!(names, ["block_scores", "topk_radix"].repeat(slabs), "{p} {t} {k}");
+            for (slab, of) in made.chunks(2).enumerate() {
+                let (at, block) = (|by: usize, from: usize| format!("={:#x} ", from + slab * 256 * by), " pos");
+                let (q, pos, sel) = (at(4 * 512, 64), at(4, 64), at(4 * k as usize, 256));
+                assert!(of[0].contains(&format!(" q{q}")) && of[0].contains(&format!("{block}{pos}")), "{}", of[0]);
+                assert!(of[0].contains(&format!(" pbase{}", at(4, 512))), "{}", of[0]);
+                let choice = format!("{} ", of[1]);
+                assert!(choice.contains(&format!("{block}{pos}")) && choice.contains(&format!(" sel{sel}")),
+                        "{}", of[1]);
+            }
+        }
+        for (p, t, k) in [(0, 1, 1), (512, 1, 0), (512, 1, 513), (100, 1, 101), (1 << 20, 1, 513)] {
+            assert!(choice(p, t, k).is_err(), "{p} {t} {k}");
+        }
+        let attention = |n_sel, n_tok| kernels::sparse_attn_kv(f, f, h, h, i, f, f, n_sel, n_tok, [512, 8192]);
+        for n_tok in [1, 1027] {
+            let made = text(attention(2051, n_tok));
+            assert!(made.starts_with(&format!("sparse_attn_kv grid {n_tok}x1x1 block 1024 lds 34816 ")), "{made}");
+        }
+        for (n_sel, n_tok) in [(0, 1), (2051, 0)] {
+            assert!(attention(n_sel, n_tok).is_err_and(|e| e.starts_with("sparse_attn_kv: ")), "{n_sel} {n_tok}");
+        }
+    }
+
+    /// The blocks that a choice is of are at least its k, which is at most 512, and no more than the cache has or the
+    /// cells have, and its cache begins where the kernel can read 16 values at once; the values of a mean are a u32;
+    /// and the epsilon and the pairs of a norm's rotation
+    #[test]
+    fn a_choice_holds_its_sizes() {
+        let r = Rec::new();
+        let [q, pos] = [[128, 4, 1], [1, 1, 1]].map(|ne| r.leaf(F32, &ne).expect("a leaf"));
+        let (cache, pbase) = (r.leaf(F16, &[128, 700]).expect("a leaf"), r.leaf(I32, &[1]).expect("a leaf"));
+        for (blocks, k, builds) in [(700, 512, true), (512, 512, true), (1, 1, true), (701, 512, false),
+                                    (700, 513, false), (511, 512, false), (700, 0, false), (0, 0, false),
+                                    (-1, 1, false)] {
+            let made = unsafe { block_choice(&r, q, cache, pos, pbase, blocks, k) };
+            assert_eq!(made.is_ok(), builds, "the best {k} of {blocks}");
+        }
+        for (offs, builds) in [(0, true), (32, true), (256, true), (2, false), (4, false), (16, false)] {
+            let keys = r.view_2d(cache, 128, 699, 256, offs).expect("a view");
+            let made = unsafe { block_choice(&r, q, keys, pos, pbase, 600, 512) };
+            assert_eq!(made.is_ok(), builds, "a cache from {offs} B on");
+        }
+        let x = r.leaf(F16, &[1 << 20, 4]).expect("a leaf");
+        for (blocks, builds) in [(4095, true), (4096, false)] {
+            let made = unsafe { rows_mean(&r, x, r.leaf(I32, &[4, blocks]).expect("a leaf")) };
+            assert_eq!(made.is_ok(), builds, "the means of {blocks} blocks");
+        }
+        let choice = unsafe { block_choice(&r, q, cache, pos, pbase, 600, 512) }.expect("a choice");
+        let [tail, tail_pos] = [I32, F32].map(|ty| r.leaf(ty, &[3]).expect("a leaf"));
+        for (blocks, builds) in [(600, true), (700, true), (599, false), (512, false)] {
+            let [cells, ends] = [I32, F32].map(|ty| r.leaf(ty, &[4, blocks]).expect("a leaf"));
+            let made = chosen_cells(&r, &choice, cells, ends, None, tail, tail_pos);
+            assert_eq!(made.is_ok(), builds, "cells of {blocks} blocks for a choice of 600");
+        }
+        let t = |n: i64| r.leaf(F32, &[n]).expect("a leaf");
+        for (n, pairs, builds) in [(64, 32, true), (65, 32, true), (2, 1, true), (63, 32, false), (1, 1, false),
+                                   (64, 0, false)] {
+            assert_eq!(NormRope::new(&r, t(n), t(pairs), 1e-6).is_ok(), builds, "{pairs} pairs of {n}");
+        }
+        for (eps, builds) in [(1e-6, true), (0.0, false), (-1e-6, false), (f32::NAN, false), (f32::INFINITY, false)] {
+            assert_eq!(NormRope::new(&r, t(64), t(32), eps).is_ok(), builds, "eps {eps}");
+        }
+    }
+
+    /// The weights of a norm's rotation, a choice and its cells are of the recording they were made in, as a stream is
+    #[test]
+    fn a_choice_stays_in_its_recording() {
+        let refused = |what: &str| format!("sparse::{what}: weights, a Gu, a stream or a choice of another recording, \
+                                            or of this Rec before it was cleared");
+        let leaf = |r: &Rec, ty: Ty, ne: &[i64]| r.leaf(ty, ne).expect("a leaf");
+        let w = |r: &Rec| NormRope::new(r, leaf(r, F32, &[8]), leaf(r, F32, &[4]), 1e-6).expect("weights");
+        let choice = |r: &Rec| {
+            let (q, cache) = (leaf(r, F32, &[128, 4]), leaf(r, F16, &[128, 9]));
+            unsafe { block_choice(r, q, cache, leaf(r, F32, &[1]), leaf(r, I32, &[1]), 9, 8) }.expect("a choice")
+        };
+        let turn = |r: &Rec, w: &NormRope| {
+            rms_norm_rope(r, leaf(r, F32, &[8]), w, leaf(r, F32, &[1])).map(|_| ())
+        };
+        let cells = |r: &Rec, c: &Choice| {
+            let (tail, tail_pos) = (leaf(r, I32, &[3]), leaf(r, F32, &[3]));
+            chosen_cells(r, c, leaf(r, I32, &[4, 9]), leaf(r, F32, &[4, 9]), None, tail, tail_pos)
+        };
+        let attend = |r: &Rec, c: &Chosen| {
+            let (q, k) = (leaf(r, F32, &[256, 16]), leaf(r, F16, &[512, 36]));
+            unsafe { sparse_attn_kv(r, q, q, k, k, c) }.map(|_| ())
+        };
+        let (a, b) = (Rec::new(), Rec::new());
+        let chosen = |r: &Rec| cells(r, &choice(r)).expect("cells");
+        assert_eq!((turn(&a, &w(&a)), attend(&a, &chosen(&a))), (Ok(()), Ok(())));
+        assert_eq!(turn(&a, &w(&b)), Err(refused("rms_norm_rope")));
+        assert_eq!(cells(&a, &choice(&b)).map(|_| ()), Err(refused("chosen_cells")));
+        assert_eq!(attend(&a, &chosen(&b)), Err(refused("sparse_attn_kv")));
+        // after a clear, with as many tensors at the same places as before it
+        let (before, of, at) = (w(&a), choice(&a), chosen(&a));
+        a.clear();
+        let _ = (w(&a), choice(&a), chosen(&a));
+        assert_eq!(turn(&a, &before), Err(refused("rms_norm_rope")));
+        assert_eq!(cells(&a, &of).map(|_| ()), Err(refused("chosen_cells")));
+        assert_eq!(attend(&a, &at), Err(refused("sparse_attn_kv")));
+    }
+
+    /// Qwen4's sparse attention from the projections to the output, over 9 tokens in a cache of two slots: each launch
+    /// reads what the one before it made, the keys, the values and the blocks' keys out of the caches after they were
+    /// written there, and the cells and the mask of one choice at the queries' positions
+    #[test]
+    fn a_sparse_attention_goes_through_the_builders() {
+        const ROW: usize = 8192 * 4;
+        let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+        let t = 9i64;
+        let (pos, rates) = (b.t("pos", F32, &[t]), b.t("rates", F32, &[32]));
+        let norms = ["q", "k", "index q", "index k"].map(|name| {
+            let w = b.t(name, F32, &[if name.len() == 1 { 256 } else { 128 }]);
+            NormRope::new(&b.r, w, rates, 1e-6).expect("weights")
+        });
+        let (qg, rows) = (b.t("qg", F32, &[8192, t]), b.t("rows", I32, &[t]));
+        let half = |offs| b.r.view_4d(qg, [256, 16, t, 1], [2048, ROW, 9 * ROW], offs).expect("a view");
+        let (q, gate) = (half(0), half(1024));
+        let q = rms_norm_rope(&b.r, q, &norms[0], pos).expect("the queries");
+        // the keys and the values go to the caches
+        let caches = ["keys", "values"].map(|name| b.t(name, F16, &[512, 8192]));
+        let proj = b.t("k's", F32, &[256, 2, t]);
+        let k = rms_norm_rope(&b.r, proj, &norms[1], pos).expect("the keys");
+        let k = b.r.view_2d(k, 512, t, 2048, 0).expect("a view");
+        let v = b.t("v's", F32, &[512, t]);
+        // SAFETY: nothing runs it
+        let [k, v] = [(caches[0], k), (caches[1], v)]
+            .map(|(to, x)| unsafe { set_rows(&b.r, to, x, rows) }.expect("rows"));
+        // the indexer's: 4 queries and a raw key a row, two blocks that end in the chunk
+        let qk = b.t("qk", F32, &[640, t]);
+        let iq = b.r.view_4d(qk, [128, 4, t, 1], [512, 2560, 9 * 2560], 0).expect("a view");
+        let iq = rms_norm_rope(&b.r, iq, &norms[2], pos).expect("the indexer's queries");
+        let raw = b.r.view_2d(qk, 128, t, 2560, 2048).expect("a view");
+        let (raw_cache, members) = (b.t("raw keys", F16, &[128, 8192]), b.t("members", I32, &[4, 2]));
+        let (starts, at) = (b.t("starts", F32, &[2]), b.t("at", I32, &[2]));
+        let (pools, pbase) = (b.t("blocks", F16, &[128, 2048]), b.t("pbase", I32, &[t]));
+        // SAFETY: nothing runs it
+        let choice = unsafe {
+            let raw = set_rows(&b.r, raw_cache, raw, rows).expect("rows");
+            let key = rows_mean(&b.r, raw, members).expect("the means");
+            let key = b.r.view_4d(key, [128, 1, 2, 1], [512, 512, 1024], 0).expect("a view");
+            let key = rms_norm_rope(&b.r, key, &norms[3], starts).expect("the blocks' keys");
+            let key = b.r.view_2d(key, 128, 2, 512, 0).expect("a view");
+            let pools = set_rows(&b.r, pools, key, at).expect("rows");
+            block_choice(&b.r, iq, pools, pos, pbase, 1024, 512)
+        }.expect("a choice");
+        let (cells, ends) = (b.t("cells", I32, &[4, 1024]), b.t("ends", F32, &[4, 1024]));
+        let (base, tail, tail_pos) = (b.t("base", F32, &[t]), b.t("tail", I32, &[3, t]), b.t("tail_pos", F32, &[3, t]));
+        let chosen = chosen_cells(&b.r, &choice, cells, ends, Some(base), tail, tail_pos).expect("the cells");
+        // SAFETY: nothing runs it
+        let y = unsafe { sparse_attn_kv(&b.r, q, gate, k, v, &chosen) }.expect("the attention");
+        b.r.sink(y);
+        let mut p = Planned::default();
+        b.r.finish(None, &mut p).expect("a plan");
+        let ops = &p.tape().ops;
+        let names: Vec<&str> = ops.iter().map(|op| op.lk.name()).collect();
+        assert_eq!(names, ["rms_norm_rope", "rms_norm_rope", "set_rows", "set_rows", "rms_norm_rope", "set_rows",
+                           "rows_mean", "rms_norm_rope", "set_rows", "block_choice", "sel_expand", "sel_expand",
+                           "sparse_attn_kv"]);
+        let lines: Vec<String> = (0..ops.len()).flat_map(|op| p.tape().step_lines(op)).collect();
+        for (i, fields) in [(0, "16x9x1 ncols=0x100 nheads=0x10 pairs=0x20 s_head=0x200 s_row=0x2000"),
+                            (1, "2x9x1 nheads=0x2 s_head=0x100 s_row=0x200"),
+                            (4, "4x9x1 ncols=0x80 nheads=0x4 s_head=0x80 s_row=0x280"), (6, "1x1x1 row=0x80 n=0x100"),
+                            (7, "1x2x1 nheads=0x1 s_row=0x80"), (9, "8x9x1 p=0x400 t=0x9 nq=0x1"),
+                            (10, "9x1x1 p=0x400 k=0x200"), (11, "9x9x1 select_k=0x200"), (12, "9x9x1 select_k=0x200"),
+                            (13, "9x1x1 n_sel=0x803 s_head=0x200 s_row=0x2000")] {
+            let words: Vec<&str> = lines[i].split(' ').collect();
+            assert!(fields.split(' ').all(|f| words.contains(&f)), "{fields}: {}", lines[i]);
+        }
+        // each op's sources that a launch made or wrote to, by the launch: a cache is its writer's from then on. Those
+        // that are views of one are not seen here
+        let maker = |j: u32| ops.iter().position(|op| op.dst == j);
+        let made: Vec<Vec<usize>> = ops.iter().map(|op| op.srcs.iter().filter_map(|&j| maker(j)).collect()).collect();
+        let want: [&[usize]; 13] = [&[], &[], &[], &[], &[], &[], &[5], &[], &[], &[4, 8], &[9], &[9],
+                                    &[0, 2, 3, 10, 11]];
+        assert_eq!(made, want);
+    }
+
     /// The conditions that a safe builder's proof rests on, each broken alone: the builder refuses it, and takes the
-    /// same tensors as they should be
+    /// same tensors as they should be. And those of the sparse attention's other builders, whose rules are on the
+    /// indices alone
     #[test]
     fn safe_builders_hold_each_condition() {
         // a builder's name and its call, over the tensors of `good` with one of them, `k`, as `bad` says
@@ -4126,7 +4564,39 @@ mod lk {
             let (_, site) = gated_residual_read_blas(r, x, &w)?;
             gated_residual_write(r, site, t[5]).map(|y| y.tensor())
         };
-        let tables: [Table; 31] = [
+        // a vector's 3 heads of 8 over 6 rows, w, 4 pairs' rates and the rows' positions
+        let turned = [plain(F32, [8, 3, 6, 1]), w, plain(F32, [4, 1, 1, 1]), plain(F32, [6, 1, 1, 1])];
+        let rope: Call = |r, t| rms_norm_rope(r, t[0], &NormRope::new(r, t[1], t[2], 1e-6)?, t[3]);
+        // 5 queries of the indexer, its cache of 50 blocks, pos and pbase; then the cells of 40 blocks and their ends,
+        // a base, tails and their positions; then q, its gate, k and v of 70 rows
+        let sparse = [plain(F32, [128, 4, 5, 1]), plain(F16, [128, 50, 1, 1]), plain(F32, [5, 1, 1, 1]),
+                      plain(I32, [5, 1, 1, 1]), plain(I32, [4, 40, 1, 1]), plain(F32, [4, 40, 1, 1]),
+                      plain(F32, [5, 1, 1, 1]), plain(I32, [3, 5, 1, 1]), plain(F32, [3, 5, 1, 1]),
+                      plain(F32, [256, 16, 5, 1]), (F32, [256, 16, 5, 1], Rows([2048, 32768, 163840])),
+                      plain(F16, [512, 70, 1, 1]), plain(F16, [512, 70, 1, 1])];
+        let attention: Call = |r, t| unsafe {
+            let choice = block_choice(r, t[0], t[1], t[2], t[3], 40, 24)?;
+            let chosen = chosen_cells(r, &choice, t[4], t[5], Some(t[6]), t[7], t[8])?;
+            sparse_attn_kv(r, t[9], t[10], t[11], t[12], &chosen)
+        };
+        // one of `sparse`'s, of another type, more or fewer along each of its dims, and not contiguous
+        let others = |k: usize, ty: Ty| {
+            let (of, ne, _) = sparse[k];
+            let mut all = vec![(k, plain(ty, ne)), (k, plain(I16, ne))];
+            for dim in 0..4 {
+                for by in [-1, 1] {
+                    let mut ne = ne;
+                    ne[dim] += by;
+                    if ne[dim] > 0 || dim < 2 { all.push((k, plain(of, ne))); }
+                }
+            }
+            let size = of.size();
+            let far = [ne[0] as usize * size + 4, (ne[0] as usize * size + 4) * ne[1] as usize, 1 << 18];
+            if ne[1] > 1 { all.push((k, (of, ne, Rows(far)))); }
+            all.push((k, (of, ne, Steps([2 * size, 1 << 12, 1 << 18]))));
+            all
+        };
+        let tables: [Table; 38] = [
             ("copy::to_f16: ", |r, t| to_f16(r, t[0]), &[x],
              &[&[(0, plain(I32, x.1)), (0, half), (0, plain(F32, [8, 6, 2, 2]))][..], &cut(0)].concat()),
             ("copy::copy: ", |r, t| copy(r, t[0], t[1]), &[x, other],
@@ -4227,6 +4697,43 @@ mod lk {
                (5, plain(F32, [16, 7, 1, 1])), (5, plain(F32, [17, 6, 1, 1])), (5, plain(F32, [32, 3, 1, 1])),
                (5, plain(F32, [8, 12, 1, 1])), (5, (F32, site[5].1, Rows([68, 408, 408]))),
                (5, (F32, site[5].1, Steps([8, 128, 768])))]),
+            ("sparse::NormRope: ", rope, &turned,
+             &[(1, plain(F16, w.1)), (1, plain(I32, w.1)), (1, plain(F32, [7, 1, 1, 1])), (1, plain(F32, [0, 1, 1, 1])),
+               (1, plain(F32, [8, 2, 1, 1])), (1, apart), (2, plain(F16, [4, 1, 1, 1])), (2, plain(I32, [4, 1, 1, 1])),
+               (2, plain(F32, [5, 1, 1, 1])), (2, plain(F32, [0, 1, 1, 1])), (2, plain(F32, [4, 2, 1, 1])),
+               (2, (F32, [4, 1, 1, 1], Steps([8, 32, 32])))]),
+            ("sparse::rms_norm_rope: ", rope, &turned,
+             &[(0, plain(F16, turned[0].1)), (0, plain(I32, turned[0].1)), (0, plain(F32, [7, 3, 6, 1])),
+               (0, plain(F32, [9, 3, 6, 1])), (0, plain(F32, [8, 3, 5, 1])), (0, plain(F32, [8, 3, 7, 1])),
+               (0, plain(F32, [8, 0, 6, 1])), (0, plain(F32, [8, 3, 0, 1])), (0, plain(F32, [8, 3, 6, 2])),
+               (0, (F32, turned[0].1, Rows([34, 102, 612]))), (0, (F32, turned[0].1, Rows([32, 98, 588]))),
+               (0, (F32, turned[0].1, Steps([8, 64, 192]))), (1, plain(F32, [9, 1, 1, 1])),
+               (3, plain(F16, [6, 1, 1, 1])), (3, plain(I32, [6, 1, 1, 1])), (3, plain(F32, [5, 1, 1, 1])),
+               (3, plain(F32, [7, 1, 1, 1])), (3, (F32, [6, 1, 1, 1], Steps([8, 48, 48])))]),
+            ("sparse::rms_norm_rope: ", |r, t| rms_norm_rope(r, t[0], &NormRope::new(r, t[1], t[2], 1e-6)?, t[3]),
+             &[plain(F32, [8, 1, 1, 1]), w, plain(F32, [1, 1, 1, 1]), plain(F32, [1, 1, 1, 1])],
+             &[(0, plain(F32, [8, 1, 0, 1])), (3, plain(F32, [0, 1, 1, 1]))]),
+            ("sparse::rows_mean: ", |r, t| unsafe { rows_mean(r, t[0], t[1]) },
+             &[plain(F16, [8, 9, 1, 1]), plain(I32, [4, 5, 1, 1])],
+             &[(0, plain(F32, [8, 9, 1, 1])), (0, plain(I16, [8, 9, 1, 1])), (0, plain(F16, [0, 9, 1, 1])),
+               (0, plain(F16, [8, 0, 1, 1])), (0, plain(F16, [8, 9, 2, 1])), (0, plain(F16, [8, 9, 1, 2])),
+               (0, (F16, [8, 9, 1, 1], Rows([17, 153, 153]))), (0, (F16, [8, 9, 1, 1], Rows([14, 126, 126]))),
+               (0, (F16, [8, 9, 1, 1], Steps([4, 32, 288]))), (1, plain(F32, [4, 5, 1, 1])),
+               (1, plain(I16, [4, 5, 1, 1])), (1, plain(I32, [3, 5, 1, 1])), (1, plain(I32, [4, 0, 1, 1])),
+               (1, (I32, [4, 5, 1, 1], Rows([20, 100, 100])))]),
+            ("sparse::block_choice: ", attention, &sparse,
+             &[others(0, F16), others(1, F32), others(2, I32), others(3, F32)].concat().into_iter()
+                 // a cache of other rows, and a pos or a pbase of other dims, are as good
+                 .filter(|&(k, (ty, ne, how))| !(k == 1 && ty == F16 && matches!(how, Packed) && ne[0] == 128
+                                                 && ne[1] >= 40 && ne[2] * ne[3] == 1)).collect::<Vec<_>>()),
+            ("sparse::chosen_cells: ", attention, &sparse,
+             &[others(4, F32), others(5, I32), others(6, I32), others(7, F32), others(8, I32),
+               vec![(4, plain(I32, [4, 39, 1, 1])), (4, plain(I32, [2, 79, 1, 1]))]].concat()),
+            ("sparse::sparse_attn_kv: ", attention, &sparse,
+             &[others(9, F16), others(10, F16), others(11, F32), others(12, F32)].concat().into_iter()
+                 // the gate may lie at any strides
+                 .filter(|&(k, (ty, ne, how))| k != 10 || ty != F32 || ne != sparse[10].1 || matches!(how, Steps(_)))
+                 .collect::<Vec<_>>()),
         ];
         let tensor = |r: &Rec, (ty, ne, how): Tensor| match how {
             Packed => r.leaf(ty, &ne),
@@ -4287,8 +4794,8 @@ mod lk {
     /// into another recording, nor into the same Rec cleared
     #[test]
     fn a_stream_stays_in_its_recording() {
-        let refused = |what: &str| format!("residual::{what}: weights, a Gu or a stream of another recording, or of \
-                                            this Rec before it was cleared");
+        let refused = |what: &str| format!("residual::{what}: weights, a Gu, a stream or a choice of another \
+                                            recording, or of this Rec before it was cleared");
         let (a, b) = (Rec::new(), Rec::new());
         let stream = |r: &Rec| Branches::new(r, r.leaf(F32, &[16, 4, 3]).expect("a leaf")).expect("a stream");
         let mixer = |r: &Rec| mixer_of(r, 16, 16).expect("a mixer");

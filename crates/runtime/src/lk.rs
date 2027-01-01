@@ -86,6 +86,11 @@ pub enum Lk {
     /// `layer` counts the launch (its note)
     SparseAttn { scale: f32, layer: u32 },
     SparseAttnWmma { scale: f32, layer: u32 },
+    RmsNormRope { eps: f32 },
+    RowsMean,
+    /// the best `k` of a slot's `blocks`, the queries scored in groups or each alone
+    BlockChoice { k: u32, blocks: u32, grouped: bool },
+    SparseAttnKv,
     KdaWin { entries: u32 },
     /// `variant` other than 0 is a test's mutant
     KdaScan { entries: u32, layer: u32, variant: u32 },
@@ -180,6 +185,10 @@ impl Lk {
             Lk::Exl3MoeDown { .. } => lower!(exl3_moe_down),
             Lk::SparseAttn { .. } => lower!(sparse_attn),
             Lk::SparseAttnWmma { .. } => lower!(sparse_attn_wmma),
+            Lk::RmsNormRope { .. } => lower!(rms_norm_rope),
+            Lk::RowsMean => lower!(rows_mean),
+            Lk::BlockChoice { .. } => lower!(block_choice),
+            Lk::SparseAttnKv => lower!(sparse_attn_kv),
             Lk::KdaWin { .. } => lower!(kda_win),
             Lk::KdaScan { .. } => lower!(kda_scan),
             Lk::KdaPut { .. } => lower!(kda_put),
@@ -202,7 +211,8 @@ impl Lk {
             }
             Lk::RmsNorm { eps } | Lk::L2Norm { eps } | Lk::L2NormAddEps { eps } | Lk::LayerNorm { eps }
             | Lk::RmsNormPair { eps } | Lk::GatedResidualDown { eps }
-            | Lk::GatedResidualScales { eps } => words(&[eps.to_bits()]),
+            | Lk::GatedResidualScales { eps } | Lk::RmsNormRope { eps } => words(&[eps.to_bits()]),
+            Lk::BlockChoice { k, blocks, grouped } => words(&[k, blocks, grouped as u32]),
             Lk::KdaGate { head_dim, lower } => words(&[head_dim, lower.to_bits()]),
             Lk::Scale { s } => words(&[s.to_bits()]),
             Lk::SoftmaxRows { scale, per_mask } => words(&[scale.to_bits(), per_mask]),
@@ -224,7 +234,7 @@ impl Lk {
             | Lk::Mmv | Lk::Widen | Lk::Cont | Lk::ConcatRows | Lk::IndexerPool | Lk::KdaConvWin | Lk::KdaConv
             | Lk::HcPost | Lk::MoeCombine | Lk::DenseGemm | Lk::Spread | Lk::GatedResidualUp
             | Lk::GatedResidualWrite | Lk::GatedResidualWide | Lk::GatedResidualLow
-            | Lk::GatedResidualGates => [0; PARAMS],
+            | Lk::GatedResidualGates | Lk::RowsMean | Lk::SparseAttnKv => [0; PARAMS],
         }
     }
 }
@@ -297,7 +307,9 @@ mod tests {
             Lk::MoeRouter { n_used: 8, clamp: 30.0, scale: 2.5 }, Lk::MoeCombine, Lk::Swiglu { limit: 7.0 },
             Lk::DenseGemm, Lk::DenseGemmRb { nn: true, f32acc: false }, Lk::DenseGemmRb { nn: false, f32acc: true },
             Lk::Exl3MoeGu { n_used: 6 }, Lk::Exl3MoeDown { limit: 10.0 }, Lk::SparseAttn { scale: 0.04, layer: 2 },
-            Lk::SparseAttnWmma { scale: 0.05, layer: 3 }, Lk::KdaWin { entries: 6 },
+            Lk::SparseAttnWmma { scale: 0.05, layer: 3 }, Lk::RmsNormRope { eps: 6e-6 }, Lk::RowsMean,
+            Lk::BlockChoice { k: 512, blocks: 8192, grouped: true },
+            Lk::BlockChoice { k: 1, blocks: 2, grouped: false }, Lk::SparseAttnKv, Lk::KdaWin { entries: 6 },
             Lk::KdaScan { entries: 3, layer: 44, variant: 2 },
             Lk::KdaPut { entries: 5, state_len: 16384, restore: true },
             Lk::KdaPut { entries: 1, state_len: 32768, restore: false }, Lk::LidWmma(lid(true)), Lk::Lid(lid(false)),
@@ -338,6 +350,10 @@ mod tests {
             Lk::Exl3MoeDown { .. } => (Lk::Exl3MoeDown { limit: real(p, 0) }, 4),
             Lk::SparseAttn { .. } => (Lk::SparseAttn { scale: real(p, 0), layer: word(p, 1) }, 8),
             Lk::SparseAttnWmma { .. } => (Lk::SparseAttnWmma { scale: real(p, 0), layer: word(p, 1) }, 8),
+            Lk::RmsNormRope { .. } => (Lk::RmsNormRope { eps: real(p, 0) }, 4),
+            Lk::BlockChoice { .. } => {
+                (Lk::BlockChoice { k: word(p, 0), blocks: word(p, 1), grouped: word(p, 2) != 0 }, 12)
+            }
             Lk::KdaWin { .. } => (Lk::KdaWin { entries: word(p, 0) }, 4),
             Lk::KdaScan { .. } => (Lk::KdaScan { entries: word(p, 0), layer: word(p, 1), variant: word(p, 2) }, 12),
             Lk::KdaPut { .. } => {
@@ -350,7 +366,7 @@ mod tests {
             | Lk::Mmv | Lk::Widen | Lk::Cont | Lk::ConcatRows | Lk::IndexerPool | Lk::KdaConvWin | Lk::KdaConv
             | Lk::HcPost | Lk::MoeCombine | Lk::DenseGemm | Lk::Spread | Lk::GatedResidualUp
             | Lk::GatedResidualWrite | Lk::GatedResidualWide | Lk::GatedResidualLow
-            | Lk::GatedResidualGates => (*lk, 0),
+            | Lk::GatedResidualGates | Lk::RowsMean | Lk::SparseAttnKv => (*lk, 0),
         }
     }
 

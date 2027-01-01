@@ -44,9 +44,9 @@ A file name below without a directory is in `ggml/src/ggml-cuda/` for ggml and P
 | File | Origin | Source |
 |---|---|---|
 | `exl3.rs` | port and design | ExLlamaV3. `codes` ports `mul1_pair` (`exl3_dec.cu`), its inline assembly nearly word for word. `MUL1`, `K_INV`, `K_BIAS` and `mul1` are the codebook's constants (`codebook.cuh`; `exllamav3/modules/quant/exl3_lib/quantize.py`). `state`, `window`, `place` and `position` read the format as `exl3_dec.cu` does. `pair`, `step`, `tile`, `step_r` and `tile_r` port `pair_dot` (`exl3_dec.cu`). `h4` and `h32` port `fwht128` (`exl3_dec.cu`): `h4` its first stage, `h32` its exchange across lanes, as `shuffle_had_fx32` (`hadamard_inner.cuh`) does it. `fold2` follows `reconstruct_had_tile` (`reconstruct.cu`) closely. `gemv_spike` and `linear` follow `gemv_kernel` (`exl3_dec.cu`). `moe_route`, `moe_gather`, `moe_act`, `moe_gemm` and `moe_gemm2` follow `mpw_metadata_kernel`, `mpw_gather_had_kernel`, `mpw_act_kernel`, `mpw_gemm_kernel` and `mpw2_gemm_kernel` (`exl3_moe_prefill.cu`). `moe_act`'s clamp is ggml's `swiglu_clamp` (comparison). |
-| `gpu.rs` | port, comparison and original | Piotr Wilkin: the DPP warp reductions (`gdn_permlanex16_swap`, `gdn_dpp_row_xmask`, `gdn_warp_reduce_sum32` in `gated_delta_net.cu`), which this project's fork also uses for ggml's `warp_reduce_sum` and `warp_reduce_max` (`common.cuh`); upstream's `__shfl_xor` loop pairs the same lanes. ggml: `block_reduce_sum` follows `block_reduce` (`common.cuh`), and `sigmoid` is `op_sigmoid` (`unary.cu`). `rsqrtf`, `expf` and `expf_fast` reproduce the code that hipcc and clang generate (comparison). `softplus` is original. |
+| `gpu.rs` | port, comparison and original | Piotr Wilkin: the DPP warp reductions (`gdn_permlanex16_swap`, `gdn_dpp_row_xmask`, `gdn_warp_reduce_sum32` in `gated_delta_net.cu`), which this project's fork also uses for ggml's `warp_reduce_sum` and `warp_reduce_max` (`common.cuh`); upstream's `__shfl_xor` loop pairs the same lanes. ggml: `block_reduce_sum` follows `block_reduce` (`common.cuh`), and `sigmoid` is `op_sigmoid` (`unary.cu`). `rsqrtf`, `expf` and `expf_fast` reproduce the code that hipcc and clang generate (comparison). `softplus` and `sincosf` are original. |
 | `kda.rs` | port and original | ggml: `scan` follows `gated_delta_net_cuda` (`gated_delta_net.cu`) line for line. Piotr Wilkin: `scan_tiled` follows `gated_delta_net_tiled_cuda`, with this project's KDA variant. `gdn_gate` is original. |
-| `lid.rs` | port and design | ggml: `scores8` ports `lightning_indexer_kernel_vec` (`lightning-indexer.cu`). ExLlamaV3: `wmma_plane` follows Kyojin's `_dsa_indexer_kernel` (`exllamav3/modules/attention_fn/dsa_triton.py`) with its operands swapped. |
+| `lid.rs` | port and design | ggml: `scores8` ports `lightning_indexer_kernel_vec` (`lightning-indexer.cu`). ExLlamaV3: `wmma_plane` follows Kyojin's `_dsa_indexer_kernel` (`exllamav3/modules/attention_fn/dsa_triton.py`) with its operands swapped; Qwen4's `block_scores` is the same kernel with fewer heads. |
 | `mmv.rs` | port | ggml: `mul_mat_vec_f` (`mmvf.cu`). |
 | `moe.rs` | port and comparison | ggml: the router ports `topk_moe_cuda` (`topk-moe.cu`); the combine reproduces ggml's chain of operations. |
 | `norm.rs` | port | ggml: `rms_norm_f32`, `l2_norm_f32` and `norm_f32` (`norm.cu`), `unary_gated_op_kernel` (`unary.cu`). `l2_norm_add_eps` is the loop of `l2_norm_f32` with the epsilon added to the sum, as Gated DeltaNet has it. |
@@ -55,6 +55,7 @@ A file name below without a directory is in `ggml/src/ggml-cuda/` for ggml and P
 | `sparse_attn.rs` | port of this project's own operation | The sparse attention that this project first wrote as a HIP operation in its fork of ggml. Its reductions are `gpu.rs`'s. |
 | `hc.rs` | design, comparison and original | ExLlamaV3: the design of Kyojin's mHC kernel (`exllamav3/exllamav3_ext/hc_mix.cu`): the Sinkhorn on 16 lanes of one wave, one lane per element of the comb, and partial sums before a finish. ggml: the arithmetic of the comb follows `dsv4_hc_comb_f32` (`dsv4-hc.cu`) in order (comparison), and the packed row is that of this project's own mix operation. The mix on the tensor cores is original. |
 | `residual.rs` | original | |
+| `sparse.rs` | original | |
 | `wmma.rs` | original | The `v_wmma` lane layout is AMD's, from its ISA documentation. |
 | `lib.rs` | original and port | The entry points; most bodies call their module's kernel. ggml: `lid_scores_v`, the body of `lid_scores`, follows the block of `lightning_indexer_kernel_vec` (`lightning-indexer.cu`): 8 waves of 8 keys, Q and w staged in LDS, each wave's scores written back together with the mask. |
 
@@ -72,6 +73,7 @@ A file name below without a directory is in `ggml/src/ggml-cuda/` for ggml and P
 | `dsa.rs` | comparison and design | ggml: `sel_expand` and `indexer_pool` describe chains of ggml operations. The LDS offsets of `sparse_attn` follow this project's own operation; `sparse_attn_wmma` is original. |
 | `hc.rs` | comparison | ggml: the semantics of `dsv4_hc_post_f32`, and the packed row of this project's own mix operation. |
 | `residual.rs` | original | |
+| `sparse.rs` | original | |
 | `legacy.rs` | design and comparison | ggml: the bitonic network of `argsort.cu`; rocPRIM's order; the EXL3 format. |
 
 ## `check/src`

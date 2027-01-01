@@ -125,6 +125,14 @@ pub fn opaque(x: f32) -> f32 {
     x
 }
 
+/// `n` as a number that the compiler does not know, the same in every lane.
+#[inline(always)]
+pub fn unknown(n: u32) -> u32 {
+    let mut n = n;
+    unsafe { asm!("; {0}", inout(sgpr32) n, options(pure, nomem, nostack)) };
+    n
+}
+
 /// ggml's `op_sigmoid` (unary.cu): `1 / (1 + expf(-x))`, the device's precise exp and a correctly rounded division.
 #[inline(always)]
 pub fn sigmoid(x: f32) -> f32 {
@@ -149,6 +157,26 @@ pub fn softplus(x: f32) -> f32 {
     p = fmaf32(p, q, 1.0 / 3.0);
     let twice = s + s;
     fmaxf(x, 0.0) + fmaf32(twice, q * p, twice)
+}
+
+/// The sine and the cosine of x, each to 2e-7, for |x| up to 2^20. The nearest multiple k of π/2 is taken off in two
+/// steps: π/2 in f32 has its last bit at 2^-23, as has x from 1 on, so that the first step is exact, and the second
+/// takes off what that f32 leaves of π/2. k itself may be one off where x · 2/π is near a half, as its product rounds;
+/// so the two series are good up to 0.9 and not just to π/4.
+#[inline(always)]
+pub fn sincosf(x: f32) -> (f32, f32) {
+    use core::f32::consts::{FRAC_2_PI, FRAC_PI_2};
+    use core::intrinsics::fmaf32;
+    const REST: f32 = f32::from_bits(0xb33b_bd2e); // π/2 less its f32
+    let k = unsafe { llvm_roundeven(x * FRAC_2_PI) };
+    let r = fmaf32(-k, REST, fmaf32(-k, FRAC_PI_2, x));
+    let z = r * r;
+    let sin = fmaf32(r * z, fmaf32(fmaf32(-1.938_857_2e-4, z, 8.331_005e-3), z, -0.166_666_3), r);
+    let last = fmaf32(fmaf32(2.432_579_6e-5, z, -1.388_627_3e-3), z, 4.166_662_3e-2);
+    let cos = fmaf32(z * z, last, fmaf32(-0.5, z, 1.0));
+    let quarter = k as i32;
+    let (s, c) = if quarter & 1 == 0 { (sin, cos) } else { (cos, sin) };
+    (if quarter & 2 == 0 { s } else { -s }, if (quarter + 1) & 2 == 0 { c } else { -c })
 }
 
 /// Piotr Wilkin's `gdn_permlanex16_swap` (`ggml_cuda_dpp_permlanex16_swap` in this project's ggml fork): lane i

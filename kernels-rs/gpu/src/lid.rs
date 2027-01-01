@@ -83,11 +83,16 @@ pub fn scores8<const V: u32>(kr: &[[f32; 4]; 8], qh: impl Fn(usize) -> [f32; 4],
 
 
 /// The body of `lid_wmma` for N_TILES 16-query tiles a block (4: prefill's NQ, 1: decode's single query); see
-/// `abi::lid_wmma`.
+/// `abi::lid_wmma`. And that of `block_scores`, whose HEADS are fewer and have no weights: it reads no `w`.
 #[inline(always)]
-pub unsafe fn wmma_plane<const N_TILES: usize>(q: *const f32, cache: *const u16, w: *const f32, pos: *const f32, out: *mut f32, p: u32,
-                                               t: u32, pbase: *const u32, nq: u32) {
-    use inspiral_kernel_abi::lid_wmma::{BLOCK, HEADS, HEAD_DIM, ROW, TILE, W_OFF};
+pub unsafe fn wmma_plane<const N_TILES: usize, const HEADS: usize>(q: *const f32, cache: *const u16, w: *const f32,
+                                                                   pos: *const f32, out: *mut f32, p: u32, t: u32,
+                                                                   pbase: *const u32, nq: u32) {
+    use inspiral_kernel_abi::lid_wmma::{self, BLOCK, HEAD_DIM, ROW, TILE, W_OFF};
+    const {
+        assert!(HEADS == lid_wmma::HEADS || HEADS == inspiral_kernel_abi::block_scores::HEADS);
+        assert!(align_of::<F16x16>() == inspiral_kernel_abi::block_scores::KEY_ALIGN);
+    }
     let (tid, tile, g) = (workitem_id_x() as usize, workgroup_id_x() as usize, workgroup_id_y() as usize);
     let (p_, t_, nq_) = (p as usize, t as usize, nq as usize);
     let q0 = g * nq_;
@@ -121,12 +126,16 @@ pub unsafe fn wmma_plane<const N_TILES: usize>(q: *const f32, cache: *const u16,
             unsafe { *qd.add(j * ROW + d) = if j < nqv { *q.add((q0 + j) * HEADS * HEAD_DIM + h * HEAD_DIM + d) as f16 } else { 0.0 } };
             i += BLOCK as usize;
         }
-        if tid < nq_ { unsafe { *wd.add(tid) = if tid < nqv { *w.add((q0 + tid) * HEADS + h) } else { 0.0 } } };
+        if HEADS == lid_wmma::HEADS && tid < nq_ {
+            unsafe { *wd.add(tid) = if tid < nqv { *w.add((q0 + tid) * HEADS + h) } else { 0.0 } }
+        };
     };
     stage(0);
     crate::gpu::sync_threads();
     let mut score = [[0f32; 8]; N_TILES];
-    for h in 0..HEADS {
+    // the compiler would unroll a loop of few heads, and then spill: it does not see the bound of one. Given as a local
+    // or a parameter of this function, the bound changes lid_wmma's code
+    for h in 0..(if HEADS == lid_wmma::HEADS { HEADS } else { crate::gpu::unknown(HEADS as u32) as usize }) {
         if h + 1 < HEADS { stage(h + 1); }
         let (qd, wd) = unsafe { (qb.add((h % 2) * nq_ * ROW), wb.add((h % 2) * nq_)) };
         for n in 0..N_TILES {
@@ -136,7 +145,8 @@ pub unsafe fn wmma_plane<const N_TILES: usize>(q: *const f32, cache: *const u16,
                 let b = unsafe { *qd.add(col * ROW + ks * 16).cast::<F16x16>() };
                 logit = unsafe { wmma_f32_16x16x16_f16(a[ks], b, logit) };
             }
-            let (l, wq) = (unsafe { transmute::<F32x8, [f32; 8]>(logit) }, unsafe { *wd.add(col) });
+            let l = unsafe { transmute::<F32x8, [f32; 8]>(logit) };
+            let wq = if HEADS == lid_wmma::HEADS { unsafe { *wd.add(col) } } else { 1.0 };
             for v in 0..8 {
                 let r = if l[v] > 0.0 { l[v] } else { 0.0 };
                 score[n][v] = unsafe { fmaf32(r, wq, score[n][v]) };

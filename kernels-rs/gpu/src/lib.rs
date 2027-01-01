@@ -78,6 +78,7 @@ mod mmv;
 mod moe;
 mod norm;
 mod residual;
+mod sparse;
 mod sparse_attn;
 mod topk;
 mod wmma;
@@ -1191,13 +1192,49 @@ unsafe fn lid_scores_v<const V: u32>(q: *const f32, cache: *const u16, w: *const
 lid_wmma! {
     /// `abi::lid_wmma`: the tensor-core indexer score plane, the inexact arm.
     (Args { q: In(q), cache: In(cache), w: In(w), pos: In(pos), out: Out(out), p, t, pbase: In(pbase), nq }) => {
-    use abi::lid_wmma::{BLOCK, LDS_BYTES, NQ};
+    use abi::lid_wmma::{BLOCK, HEADS, LDS_BYTES, NQ};
     gpu::guard(BLOCK, LDS_BYTES);
     match nq {
-        NQ => unsafe { lid::wmma_plane::<4>(q, cache, w, pos, out, p, t, pbase, nq) },
-        1 => unsafe { lid::wmma_plane::<1>(q, cache, w, pos, out, p, t, pbase, nq) },
+        NQ => unsafe { lid::wmma_plane::<4, HEADS>(q, cache, w, pos, out, p, t, pbase, nq) },
+        1 => unsafe { lid::wmma_plane::<1, HEADS>(q, cache, w, pos, out, p, t, pbase, nq) },
         _ => core::intrinsics::abort(),
     }
+} }
+
+block_scores! {
+    /// Qwen4's indexer: the blocks' scores of 4 heads without weights, `abi::block_scores`.
+    (Args { q: In(q), cache: In(cache), pos: In(pos), out: Out(out), p, t, pbase: In(pbase), nq }) => {
+    use abi::block_scores::{BLOCK, HEADS, LDS_BYTES, NQ};
+    gpu::guard(BLOCK, LDS_BYTES);
+    let w = core::ptr::null();
+    match nq {
+        NQ => unsafe { lid::wmma_plane::<4, HEADS>(q, cache, w, pos, out, p, t, pbase, nq) },
+        1 => unsafe { lid::wmma_plane::<1, HEADS>(q, cache, w, pos, out, p, t, pbase, nq) },
+        _ => core::intrinsics::abort(),
+    }
+} }
+
+rms_norm_rope! {
+    /// Qwen4's queries and keys, normed and rotated, `abi::rms_norm_rope`.
+    (Args { x: In(x), w: In(w), rates: In(rates), pos: In(pos), y: Out(y), ncols, nheads, pairs, s_head, s_row,
+            eps }) => {
+    gpu::guard(abi::rms_norm_rope::BLOCK, abi::rms_norm_rope::LDS_BYTES);
+    unsafe { sparse::rms_norm_rope(x, w, rates, pos, y, ncols, nheads, pairs, s_head, s_row, eps) }
+} }
+
+rows_mean! {
+    /// The mean of each four cached rows, `abi::rows_mean`.
+    (Args { x: In::<F16>(x), cells: In(cells), y: Out(y), row, ncols, n }) => {
+    gpu::guard(abi::rows_mean::BLOCK, abi::rows_mean::LDS_BYTES);
+    unsafe { sparse::rows_mean(x.cast(), cells, y, row, ncols, n) }
+} }
+
+sparse_attn_kv! {
+    /// Qwen4's attention over the chosen cells, `abi::sparse_attn_kv`.
+    (Args { q: In(q), gate: In(gate), k: In::<F16>(k), v: In::<F16>(v), cells: In(cells), mask: In(mask), out: Out(out),
+            n_sel, s_head, s_row }) => {
+    gpu::guard(abi::sparse_attn_kv::BLOCK, abi::sparse_attn_kv::LDS_BYTES);
+    unsafe { sparse::attention(q, gate, k.cast(), v.cast(), cells, mask, out, n_sel, s_head, s_row) }
 } }
 
 lid_select! {
@@ -1301,7 +1338,7 @@ lid_select! {
 } }
 
 topk_radix! {
-    /// `abi::topk_radix`: the exact top k of one row of p > 1,024 scores under `topk::rank`, for
+    /// `abi::topk_radix`: the exact top k of one row of scores, any p from k on, under `topk::rank`, for
     /// the decode plans' few rows, seeing only the pools the query at `pos` can. With fewer seen
     /// pools than picks the picks are pools 0..k — every seen one, then the unseen in index order (−inf
     /// ties) — and only their ranks are sorted. Otherwise the top k lie among the seen pools (finite

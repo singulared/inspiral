@@ -71,7 +71,7 @@ pub mod registry;
 
 /// The runtime's sources, this file first: the instruments' (capture.rs, corpus.rs, registry.rs) are read apart.
 #[cfg(test)]
-pub(crate) const SOURCES: [(&str, &str); 31] = [
+pub(crate) const SOURCES: [(&str, &str); 32] = [
     ("lib.rs", include_str!("lib.rs")), ("hip.rs", include_str!("hip.rs")), ("mem.rs", include_str!("mem.rs")),
     ("kernels.rs", include_str!("kernels.rs")),
     ("funnel.rs", include_str!("funnel.rs")), ("legacy.rs", include_str!("legacy.rs")),
@@ -89,6 +89,7 @@ pub(crate) const SOURCES: [(&str, &str); 31] = [
     ("ops/kda.rs", include_str!("ops/kda.rs")),
     ("ops/lid.rs", include_str!("ops/lid.rs")), ("ops/dsa.rs", include_str!("ops/dsa.rs")),
     ("ops/hc.rs", include_str!("ops/hc.rs")), ("ops/residual.rs", include_str!("ops/residual.rs")),
+    ("ops/sparse.rs", include_str!("ops/sparse.rs")),
     ("ops/blas.rs", include_str!("ops/blas.rs")),
 ];
 
@@ -437,7 +438,7 @@ pub(crate) mod tests {
         let lowered: Vec<&str> = ops.split("\npub fn ").skip(1)
             .filter(|f| f.split_once('(').is_some_and(|(_, args)| args.starts_with("sink: Sink, ")))
             .map(|f| f.split("\n}\n").next().unwrap_or(f)).collect();
-        assert_eq!(lowered.len(), 61, "ops.rs's launches");
+        assert_eq!(lowered.len(), 65, "ops.rs's launches");
         for f in &lowered {
             let lowers = ["lower_into(sink, ", "lower_noted(sink, ", "lower_blas(sink, "].iter().any(|l| f.contains(l));
             assert!(holding(f, "unsafe").is_empty() && lowers, "a lowered launch: {f}");
@@ -527,7 +528,8 @@ pub(crate) mod tests {
                            ("ops/residual.rs", "mixed"), ("ops/residual.rs", "mixed"),
                            ("ops/residual.rs", "mixed_blas"), ("ops/residual.rs", "mixed_blas"),
                            ("ops/residual.rs", "mixed_blas"), ("ops/residual.rs", "mixed_blas"),
-                           ("ops/residual.rs", "mixed_blas"), ("ops/residual.rs", "mixed_blas")],
+                           ("ops/residual.rs", "mixed_blas"), ("ops/residual.rs", "mixed_blas"),
+                           ("ops/sparse.rs", "rms_norm_rope"), ("ops/sparse.rs", "chosen_cells")],
                    "an unsafe block in ops/");
         // the reason above each: the comment lines that end where the block's line begins
         for (f, text) in crate_sources().iter().filter(|(f, _)| f.starts_with("ops/")) {
