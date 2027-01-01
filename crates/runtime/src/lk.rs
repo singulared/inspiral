@@ -61,6 +61,11 @@ pub enum Lk {
     GatedResidualDown { eps: f32 },
     GatedResidualUp,
     GatedResidualWrite,
+    /// a read whose products a library makes: the roots and the scales, then its three kernels around the products
+    GatedResidualScales { eps: f32 },
+    GatedResidualWide,
+    GatedResidualLow,
+    GatedResidualGates,
     GdnGate { head_dim: u32 },
     GdnScan { kslots: u32 },
     IndexerPool,
@@ -155,6 +160,10 @@ impl Lk {
             Lk::GatedResidualDown { .. } => lower!(gated_residual_down),
             Lk::GatedResidualUp => lower!(gated_residual_up),
             Lk::GatedResidualWrite => lower!(gated_residual_write),
+            Lk::GatedResidualScales { .. } => lower!(gated_residual_scales),
+            Lk::GatedResidualWide => lower!(gated_residual_wide),
+            Lk::GatedResidualLow => lower!(gated_residual_low),
+            Lk::GatedResidualGates => lower!(gated_residual_gates),
             Lk::GdnGate { .. } => lower!(gdn_gate),
             Lk::GdnScan { .. } => lower!(gdn_scan),
             Lk::IndexerPool => lower!(indexer_pool),
@@ -192,7 +201,8 @@ impl Lk {
                 words(&[rms_eps.to_bits(), eps.to_bits(), iters])
             }
             Lk::RmsNorm { eps } | Lk::L2Norm { eps } | Lk::L2NormAddEps { eps } | Lk::LayerNorm { eps }
-            | Lk::RmsNormPair { eps } | Lk::GatedResidualDown { eps } => words(&[eps.to_bits()]),
+            | Lk::RmsNormPair { eps } | Lk::GatedResidualDown { eps }
+            | Lk::GatedResidualScales { eps } => words(&[eps.to_bits()]),
             Lk::KdaGate { head_dim, lower } => words(&[head_dim, lower.to_bits()]),
             Lk::Scale { s } => words(&[s.to_bits()]),
             Lk::SoftmaxRows { scale, per_mask } => words(&[scale.to_bits(), per_mask]),
@@ -213,7 +223,8 @@ impl Lk {
             | Lk::HcMean | Lk::Add | Lk::GatherRows | Lk::Sgemm | Lk::ToF16 | Lk::Hgemm | Lk::Copy | Lk::SetRows
             | Lk::Mmv | Lk::Widen | Lk::Cont | Lk::ConcatRows | Lk::IndexerPool | Lk::KdaConvWin | Lk::KdaConv
             | Lk::HcPost | Lk::MoeCombine | Lk::DenseGemm | Lk::Spread | Lk::GatedResidualUp
-            | Lk::GatedResidualWrite => [0; PARAMS],
+            | Lk::GatedResidualWrite | Lk::GatedResidualWide | Lk::GatedResidualLow
+            | Lk::GatedResidualGates => [0; PARAMS],
         }
     }
 }
@@ -280,6 +291,7 @@ mod tests {
             Lk::Scale { s: 0.125 }, Lk::Mmv, Lk::Widen, Lk::SoftmaxRows { scale: 0.0625, per_mask: 64 }, Lk::Cont,
             Lk::ConcatRows, Lk::SelExpand { mode: 2, kpool: 4 }, Lk::GdnGate { head_dim: 128 },
             Lk::Spread, Lk::GatedResidualDown { eps: 4e-6 }, Lk::GatedResidualUp, Lk::GatedResidualWrite,
+            Lk::GatedResidualScales { eps: 5e-6 }, Lk::GatedResidualWide, Lk::GatedResidualLow, Lk::GatedResidualGates,
             Lk::GdnScan { kslots: 3 }, Lk::IndexerPool,
             Lk::KdaConvWin, Lk::KdaConv, Lk::KdaKeep { end: 5 }, Lk::HcPost,
             Lk::MoeRouter { n_used: 8, clamp: 30.0, scale: 2.5 }, Lk::MoeCombine, Lk::Swiglu { limit: 7.0 },
@@ -314,6 +326,7 @@ mod tests {
             Lk::SoftmaxRows { .. } => (Lk::SoftmaxRows { scale: real(p, 0), per_mask: word(p, 1) }, 8),
             Lk::SelExpand { .. } => (Lk::SelExpand { mode: word(p, 0), kpool: word(p, 1) }, 8),
             Lk::GatedResidualDown { .. } => (Lk::GatedResidualDown { eps: real(p, 0) }, 4),
+            Lk::GatedResidualScales { .. } => (Lk::GatedResidualScales { eps: real(p, 0) }, 4),
             Lk::GdnGate { .. } => (Lk::GdnGate { head_dim: word(p, 0) }, 4),
             Lk::GdnScan { .. } => (Lk::GdnScan { kslots: word(p, 0) }, 4),
             Lk::KdaKeep { .. } => (Lk::KdaKeep { end: word(p, 0) }, 4),
@@ -336,7 +349,8 @@ mod tests {
             | Lk::HcMean | Lk::Add | Lk::GatherRows | Lk::Sgemm | Lk::ToF16 | Lk::Hgemm | Lk::Copy | Lk::SetRows
             | Lk::Mmv | Lk::Widen | Lk::Cont | Lk::ConcatRows | Lk::IndexerPool | Lk::KdaConvWin | Lk::KdaConv
             | Lk::HcPost | Lk::MoeCombine | Lk::DenseGemm | Lk::Spread | Lk::GatedResidualUp
-            | Lk::GatedResidualWrite => (*lk, 0),
+            | Lk::GatedResidualWrite | Lk::GatedResidualWide | Lk::GatedResidualLow
+            | Lk::GatedResidualGates => (*lk, 0),
         }
     }
 

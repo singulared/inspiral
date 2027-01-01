@@ -574,6 +574,27 @@ gated_residual_write! {
     unsafe { residual::write(x, reads, out, y, d, row) }
 } }
 
+gated_residual_wide! {
+    /// A gated residual's norm for a library's product with `down`, `abi::gated_residual`.
+    (Args { x: In(x), norm: In::<F16>(norm), reads: In(reads), y: Out::<F16>(y), d, row }) => {
+    gpu::guard(abi::gated_residual::WRITE_BLOCK, abi::gated_residual::LDS_BYTES);
+    unsafe { residual::wide(x, norm.cast(), reads, y.cast(), d, row) }
+} }
+
+gated_residual_low! {
+    /// What a library's product with `up` takes from the one with `down`, `abi::gated_residual`.
+    (Args { x: In(x), y: Out::<F16>(y), rank }) => {
+    gpu::guard(abi::gated_residual::WRITE_BLOCK, abi::gated_residual::LDS_BYTES);
+    unsafe { residual::low(x, y.cast(), rank) }
+} }
+
+gated_residual_gates! {
+    /// The input of a gated residual's block from a library's product with `up`, `abi::gated_residual`.
+    (Args { x: In(x), norm: In::<F16>(norm), gates: In(gates), reads: In(reads), y: Out(y), d, row }) => {
+    gpu::guard(abi::gated_residual::WRITE_BLOCK, abi::gated_residual::LDS_BYTES);
+    unsafe { residual::gates(x, norm.cast(), gates, reads, y, d, row) }
+} }
+
 gdn_gate! {
     /// Gated DeltaNet's decay gate and beta, `abi::gdn_gate`.
     (Args { x: In(x), dt_bias: In(dt_bias), a: In(a), b: In(b), y: Out(y), heads, rows, head_dim, x_stride,

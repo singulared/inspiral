@@ -129,6 +129,13 @@ macro_rules! for_each_kernel {
         y: $crate::Out<f32>, d: u32, rank: u32, nt: u32, row: u32 }
     gated_residual_write [gated_residual_write] {
         x: $crate::In<f32>, reads: $crate::In<f32>, out: $crate::In<f32>, y: $crate::Out<f32>, d: u32, row: u32 }
+    gated_residual_wide [gated_residual_wide] {
+        x: $crate::In<f32>, norm: $crate::In<$crate::F16>, reads: $crate::In<f32>, y: $crate::Out<$crate::F16>, d: u32,
+        row: u32 }
+    gated_residual_low [gated_residual_low] { x: $crate::In<f32>, y: $crate::Out<$crate::F16>, rank: u32 }
+    gated_residual_gates [gated_residual_gates] {
+        x: $crate::In<f32>, norm: $crate::In<$crate::F16>, gates: $crate::In<f32>, reads: $crate::In<f32>,
+        y: $crate::Out<f32>, d: u32, row: u32 }
 
     // ---- KDA ----
     kda_conv_f32 [kda_conv_f32] {

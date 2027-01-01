@@ -437,7 +437,7 @@ pub(crate) mod tests {
         let lowered: Vec<&str> = ops.split("\npub fn ").skip(1)
             .filter(|f| f.split_once('(').is_some_and(|(_, args)| args.starts_with("sink: Sink, ")))
             .map(|f| f.split("\n}\n").next().unwrap_or(f)).collect();
-        assert_eq!(lowered.len(), 57, "ops.rs's launches");
+        assert_eq!(lowered.len(), 61, "ops.rs's launches");
         for f in &lowered {
             let lowers = ["lower_into(sink, ", "lower_noted(sink, ", "lower_blas(sink, "].iter().any(|l| f.contains(l));
             assert!(holding(f, "unsafe").is_empty() && lowers, "a lowered launch: {f}");
@@ -524,7 +524,11 @@ pub(crate) mod tests {
                            ("ops/norm.rs", "rms_norm_node"), ("ops/norm.rs", "l2_norm_node"),
                            ("ops/norm.rs", "layer_norm"), ("ops/norm.rs", "rms_norm_pair"),
                            ("ops/residual.rs", "spread"), ("ops/residual.rs", "gated_residual_write"),
-                           ("ops/residual.rs", "mixed"), ("ops/residual.rs", "mixed")], "an unsafe block in ops/");
+                           ("ops/residual.rs", "mixed"), ("ops/residual.rs", "mixed"),
+                           ("ops/residual.rs", "mixed_blas"), ("ops/residual.rs", "mixed_blas"),
+                           ("ops/residual.rs", "mixed_blas"), ("ops/residual.rs", "mixed_blas"),
+                           ("ops/residual.rs", "mixed_blas"), ("ops/residual.rs", "mixed_blas")],
+                   "an unsafe block in ops/");
         // the reason above each: the comment lines that end where the block's line begins
         for (f, text) in crate_sources().iter().filter(|(f, _)| f.starts_with("ops/")) {
             let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap_or_default();

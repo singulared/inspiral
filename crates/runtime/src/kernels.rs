@@ -968,6 +968,57 @@ pub fn gated_residual_write(x: *const f32, reads: *const f32, out: *const f32, y
     Dispatch::new(KernelId::gated_residual_write, geom, &args, "gated_residual_write")
 }
 
+/// What `gated_residual_down` gives beside its products with `down`, for `nt` tokens: y a row for each, the branches'
+/// roots and scales (see `abi::gated_residual`), with the same bits. It is the kernel for one token at rank 0.
+pub fn gated_residual_scales(x: *const f32, norm: *const u16, inject: *const u16, y: *mut f32, d: u32, nt: u32,
+                             eps: f32) -> Result<Dispatch, String> {
+    use abi::gated_residual::{CHUNK, DOWN_BLOCK, LDS_BYTES};
+    if d == 0 || nt == 0 || d % CHUNK != 0 { return Err(format!("gated_residual_scales: {nt} tokens of {d}")); }
+    let geom = Geom { grid: [1, nt, 1], block: DOWN_BLOCK, lds: LDS_BYTES };
+    // of rank 0 no row of down is read: any pointer does, and this one is refused if it is null
+    let args = k::gated_residual_down::Args { x: In(x), norm: In(norm.cast()), down: In(inject.cast()),
+                                              inject: Maybe(inject.cast()), y: Out(y), d, rank: 0, nt, eps };
+    Dispatch::new(KernelId::gated_residual_down_r1, geom, &args, "gated_residual_scales")
+}
+
+/// A gated residual's normed stream in f16, y [d, BRANCHES, nt], for a library's product with `down`; the roots from
+/// `reads`' rows of `row` floats (see `abi::gated_residual`).
+pub fn gated_residual_wide(x: *const f32, norm: *const u16, reads: *const f32, y: *mut u16, d: u32, nt: u32, row: u32)
+                           -> Result<Dispatch, String> {
+    use abi::gated_residual::{BRANCHES, LDS_BYTES, WRITE_BLOCK};
+    if d == 0 || nt == 0 || row < BRANCHES {
+        return Err(format!("gated_residual_wide: {nt} tokens of {d}, rows of {row}"));
+    }
+    let geom = Geom { grid: [d.div_ceil(WRITE_BLOCK), BRANCHES, nt], block: WRITE_BLOCK, lds: LDS_BYTES };
+    let args = k::gated_residual_wide::Args { x: In(x), norm: In(norm.cast()), reads: In(reads), y: Out(y.cast()), d,
+                                              row };
+    Dispatch::new(KernelId::gated_residual_wide, geom, &args, "gated_residual_wide")
+}
+
+/// What a library's product with `up` takes, y [rank, nt] in f16, from x, that with `down` (see `abi::gated_residual`).
+pub fn gated_residual_low(x: *const f32, y: *mut u16, rank: u32, nt: u32) -> Result<Dispatch, String> {
+    use abi::gated_residual::{LDS_BYTES, WRITE_BLOCK};
+    if rank == 0 || nt == 0 { return Err(format!("gated_residual_low: {nt} tokens, rank {rank}")); }
+    let geom = Geom { grid: [rank.div_ceil(WRITE_BLOCK), nt, 1], block: WRITE_BLOCK, lds: LDS_BYTES };
+    let args = k::gated_residual_low::Args { x: In(x), y: Out(y.cast()), rank };
+    Dispatch::new(KernelId::gated_residual_low, geom, &args, "gated_residual_low")
+}
+
+/// The input of a gated residual's block, y [d, nt], from `gates`, a library's product with `up` [d, BRANCHES, nt]; the
+/// roots from `reads`' rows of `row` floats (see `abi::gated_residual`).
+#[allow(clippy::too_many_arguments)]
+pub fn gated_residual_gates(x: *const f32, norm: *const u16, gates: *const f32, reads: *const f32, y: *mut f32, d: u32,
+                            nt: u32, row: u32) -> Result<Dispatch, String> {
+    use abi::gated_residual::{BRANCHES, LDS_BYTES, WRITE_BLOCK};
+    if d == 0 || nt == 0 || row < BRANCHES {
+        return Err(format!("gated_residual_gates: {nt} tokens of {d}, rows of {row}"));
+    }
+    let geom = Geom { grid: [d.div_ceil(WRITE_BLOCK), nt, 1], block: WRITE_BLOCK, lds: LDS_BYTES };
+    let args = k::gated_residual_gates::Args { x: In(x), norm: In(norm.cast()), gates: In(gates), reads: In(reads),
+                                               y: Out(y), d, row };
+    Dispatch::new(KernelId::gated_residual_gates, geom, &args, "gated_residual_gates")
+}
+
 /// The masked softmax (see `abi::softmax_rows`): `rows` rows of `ncols`, row r with mask row r / per_mask.
 #[allow(clippy::too_many_arguments)]
 pub fn softmax_rows(x: *const f32, mask: *const f32, y: *mut f32, rows: u32, ncols: u32, per_mask: u32,

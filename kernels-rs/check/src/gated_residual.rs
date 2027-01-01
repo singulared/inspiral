@@ -1,6 +1,8 @@
 //! Qwen4's gated residual: the stream between the layers, which the kernels read and write through a few blocks. It is
 //! held to the CPU reference (`inspiral-qwen4`), each read to its formula, and each write to the last bit.
 
+mod library;
+
 use std::error::Error;
 use std::ops::Range;
 
@@ -76,7 +78,8 @@ pub fn check(device: &Device) -> Result<Vec<Outcome>, Box<dyn Error>> {
         outcomes.push((format!("{name}, 1, 2 and 8 tokens"), wrong == 0, detail));
 
         // 2 bytes past what the allocator aligns to: a kernel reads 16 bytes of them at once.
-        let shifted = stream.run(device, &stream.weights(device, Fault::None, 1)?, &tokens)?;
+        let moved = stream.weights(device, Fault::None, 1)?;
+        let shifted = stream.run(device, &moved, &tokens)?;
         let wrong = run.different(&shifted);
         let detail = format!("{wrong} values differ from those with the weights at the start");
         outcomes.push((
@@ -84,6 +87,8 @@ pub fn check(device: &Device) -> Result<Vec<Outcome>, Box<dyn Error>> {
             wrong == 0,
             detail,
         ));
+
+        outcomes.extend(library::check(device, &name, &stream, &run, [&weights, &moved])?);
 
         let expected = stream.reference(&tokens);
         let worst = stream.furthest(&run, &expected);

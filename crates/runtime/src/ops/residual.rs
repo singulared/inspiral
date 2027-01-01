@@ -9,6 +9,7 @@
 
 use inspiral_kernel_abi::gated_residual::{row, BRANCHES, CHUNK};
 
+use super::blas::dense_gemm;
 use super::weights::same_recording;
 use super::{fits, ins, product, row_stride};
 use crate::lk::{DstEff, Lk};
@@ -85,7 +86,7 @@ impl Branches {
 #[must_use = "without gated_residual_write the block's output is not in the stream"]
 pub struct Site {
     x: Tn,
-    /// `gated_residual_down`'s packed rows, the scales their last values
+    /// a packed row for each token, the scales its last 4 values
     reads: Tn,
     of: Recording,
 }
@@ -178,6 +179,30 @@ pub fn gated_residual_mix(ctx: &Rec, x: Branches, w: &Mixer) -> Result<Tn, Strin
     mixed(ctx, "residual::gated_residual_mix", &x, w, None).map(|(input, _)| input)
 }
 
+/// `gated_residual_read` for many tokens: hipBLASLt makes the two products, as it does those of the other dense linears
+/// at prefill. It takes their inputs in f16, so the block's input differs from the other read's by about 2e-4 of
+/// itself; the scales are the same, bit for bit. A token's last bits depend on the tokens it is read with, as the
+/// library's do.
+///
+/// On a Radeon 8060S the 81 reads of Qwen4, with the writes, take 58 ms for 512 tokens in place of 146. That is with
+/// the library tuned for 512 rows; for other numbers of rows it is slower, and the other read is faster below about 64
+/// tokens.
+///
+/// The weights have to keep what the library takes within an f16, or the input is not finite where the other read's is.
+/// Those of Qwen4 do for every stream: `n` is below 640 and `silu(down · n / 4)` below 7,000.
+///
+/// `blaslt::tune_in_model` has to run at load, or the products are an Err at the run. As there, no size is past an i32.
+pub fn gated_residual_read_blas(ctx: &Rec, x: Branches, w: &GatedResidual) -> Result<(Tn, Site), String> {
+    let (input, reads) = mixed_blas(ctx, "residual::gated_residual_read_blas", &x, &w.mixer, w.inject)?;
+    Ok((input, Site { x: x.x, reads, of: x.of }))
+}
+
+/// `gated_residual_mix` for many tokens, as `gated_residual_read_blas` is of a block's read.
+pub fn gated_residual_mix_blas(ctx: &Rec, x: Branches, w: &Mixer) -> Result<Tn, String> {
+    // the kernel of the roots makes the scales with them: here of `down`'s first 4 rows, and nothing reads them
+    mixed_blas(ctx, "residual::gated_residual_mix_blas", &x, w, w.down).map(|(input, _)| input)
+}
+
 /// The stream after a block: each branch grows by its scale times the block's output, F32 [d, rows...] contiguous.
 pub fn gated_residual_write(ctx: &Rec, site: Site, out: Tn) -> Result<Branches, String> {
     let what = "residual::gated_residual_write";
@@ -189,8 +214,8 @@ pub fn gated_residual_write(ctx: &Rec, site: Site, out: Tn) -> Result<Branches, 
         return Err(format!("{what}: a block's output F32 [{}, {} rows] contiguous; got {dout:?}", d.ne[0], d.ne[2]));
     }
     // SAFETY: the launch reads each float of the stream, [d, 4, rows], and writes the output's of the same place; it
-    // reads the block's output, which has the same d and rows, and the last 4 floats of each of `reads`' rows, of which
-    // `mixed` made one for each of the stream's. Each of the three is contiguous
+    // reads the block's output, which has the same d and rows, and the last 4 floats of each of `reads`' rows, at least
+    // 8 long, of which `mixed` or `mixed_blas` made one for each of the stream's. Each of the three is contiguous
     let x = unsafe {
         ctx.node(Lk::GatedResidualWrite, Ty::F32, &d.ne, &ins(&[site.x, site.reads, out]), Out::New, DstEff::Full,
                  "gated_residual_write")
@@ -198,16 +223,21 @@ pub fn gated_residual_write(ctx: &Rec, site: Site, out: Tn) -> Result<Branches, 
     Branches::new(ctx, x)
 }
 
+/// The d and the rows of a stream that `w` reads, for the builder `what`.
+fn sizes(ctx: &Rec, what: &str, x: &Branches, w: &Mixer) -> Result<(i64, i64), String> {
+    same_recording(ctx, x.of, what)?;
+    same_recording(ctx, w.of, what)?;
+    let ne = ctx.d(x.x).ne;
+    if ne[0].checked_mul(B) != Some(w.width) || fits::<u32>(ne[2]).is_err() {
+        return Err(format!("{what}: a stream [{}, {B}, rows], rows a u32; got {ne:?}", w.width / B));
+    }
+    Ok((ne[0], ne[2]))
+}
+
 /// The two launches of a read, for the builder `what`: the input, then the packed rows it was made from, with the
 /// scales where there is an `inject`.
 fn mixed(ctx: &Rec, what: &str, x: &Branches, w: &Mixer, inject: Option<Tn>) -> Result<(Tn, Tn), String> {
-    same_recording(ctx, x.of, what)?;
-    same_recording(ctx, w.of, what)?;
-    let d = ctx.d(x.x);
-    let [n, _, rows, _] = d.ne;
-    if n.checked_mul(B) != Some(w.width) || fits::<u32>(rows).is_err() {
-        return Err(format!("{what}: a stream [{}, {B}, rows], rows a u32; got {:?}", w.width / B, d.ne));
-    }
+    let (n, rows) = sizes(ctx, what, x, w)?;
     let row = i64::from(row(fits(w.rank)?, inject.is_some()));
     let srcs = match inject {
         Some(inject) => ins(&[x.x, w.norm, w.down, inject]),
@@ -226,6 +256,46 @@ fn mixed(ctx: &Rec, what: &str, x: &Branches, w: &Mixer, inject: Option<Tn>) -> 
     let input = unsafe {
         ctx.node(Lk::GatedResidualUp, Ty::F32, &[n, rows], &ins(&[x.x, w.norm, w.up, reads]), Out::New, DstEff::Full,
                  "gated_residual_up")
+    }?;
+    Ok((input, reads))
+}
+
+/// The launches of a read whose products hipBLASLt makes, for the builder `what`: the input, then the rows of the roots
+/// and the scales, these from the first 4 rows of `inject`, F16 [4 d, 4 or more].
+fn mixed_blas(ctx: &Rec, what: &str, x: &Branches, w: &Mixer, inject: Tn) -> Result<(Tn, Tn), String> {
+    let (n, rows) = sizes(ctx, what, x, w)?;
+    if [w.width, w.rank, rows].iter().any(|&size| fits::<i32>(size).is_err()) {
+        return Err(format!("{what}: sizes that an i32 holds; got 4 d = {}, rank {}, {rows} rows", w.width, w.rank));
+    }
+    let row = i64::from(row(0, true));
+    // SAFETY: the launch reads each float of the stream, [d, 4, rows], all of norm, [4 d], and 4 rows of 4 d of inject,
+    // which is a `GatedResidual`'s or a `Mixer`'s down, whose rank is a multiple of 8. d is one that its kernel
+    // divides. It writes for each token the 8 floats of the output's row. All of them are contiguous
+    let reads = unsafe {
+        ctx.node(Lk::GatedResidualScales { eps: w.eps }, Ty::F32, &[row, rows], &ins(&[x.x, w.norm, inject]), Out::New,
+                 DstEff::Full, "gated_residual_scales")
+    }?;
+    // SAFETY: the launch reads the stream and norm as the one before it, and the first 4 floats of each of `reads`'
+    // rows, and writes the output's [4 d, rows]. All of them are contiguous
+    let wide = unsafe {
+        ctx.node(Lk::GatedResidualWide, Ty::F16, &[w.width, rows], &ins(&[x.x, w.norm, reads]), Out::New, DstEff::Full,
+                 "gated_residual_wide")
+    }?;
+    // SAFETY: the library reads all of down, [4 d, rank], and of `wide`, and writes the output's [rank, rows], sizes
+    // that the builder takes from the two; it does so in every run, or the run is an Err
+    let low = unsafe { dense_gemm(ctx, w.down, wide) }?;
+    // SAFETY: the launch reads the product and writes the output, both [rank, rows] and contiguous
+    let low = unsafe {
+        ctx.node(Lk::GatedResidualLow, Ty::F16, &[w.rank, rows], &ins(&[low]), Out::New, DstEff::Full,
+                 "gated_residual_low")
+    }?;
+    // SAFETY: as the first product, with up, [rank, 4 d], and `low`, into [4 d, rows]
+    let gates = unsafe { dense_gemm(ctx, w.up, low) }?;
+    // SAFETY: the launch reads the stream, norm and `reads` as `wide`'s does, and all of the product, [4 d, rows], and
+    // writes the output's [d, rows]. All of them are contiguous
+    let input = unsafe {
+        ctx.node(Lk::GatedResidualGates, Ty::F32, &[n, rows], &ins(&[x.x, w.norm, gates, reads]), Out::New,
+                 DstEff::Full, "gated_residual_gates")
     }?;
     Ok((input, reads))
 }

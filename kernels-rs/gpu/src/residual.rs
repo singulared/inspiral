@@ -1,5 +1,6 @@
 //! Qwen4's gated residual (`abi::gated_residual`): what a block reads from the stream between the layers, in two
-//! kernels, and what it adds to it, in one.
+//! kernels, and what it adds to it, in one. Three more are for a read whose products a library makes: with `down` for
+//! the roots and the scales, they do all but the products.
 //!
 //! The norm of a branch needs the branch's sum of squares, which is there only after a pass over it. `down` makes that
 //! pass and its products at once: a product with a branch is linear in the branch's scale, so the scale goes onto the
@@ -18,7 +19,7 @@ use core::intrinsics::{fmaf32, sqrtf32};
 
 use inspiral_kernel_abi::gated_residual::{row, BRANCHES, CHUNK, DOWN_ROWS, UP_ROWS, WRITE_BLOCK};
 
-use crate::gpu::{sigmoid, sync_threads, warp_reduce_sum};
+use crate::gpu::{opaque, sigmoid, sync_threads, warp_reduce_sum};
 
 const B: usize = BRANCHES as usize;
 const N: usize = DOWN_ROWS as usize;
@@ -181,4 +182,45 @@ pub unsafe fn write(x: *const f32, reads: *const f32, out: *const f32, y: *mut f
     let at = (t * B + b) * d + i;
     let scale = unsafe { *reads.add(t * row + row - B + b) };
     unsafe { *y.add(at) = *x.add(at) + scale * *out.add(t * d + i) };
+}
+
+/// The value of a thread: its place in a row of `len`, or None past the end.
+#[inline(always)]
+fn value(len: u32) -> Option<usize> {
+    let i = workgroup_id_x() as usize * WRITE_BLOCK as usize + workitem_id_x() as usize;
+    (i < len as usize).then_some(i)
+}
+
+/// The normed stream in f16, for a library's product with `down`.
+#[inline(always)]
+pub unsafe fn wide(x: *const f32, norm: *const f16, reads: *const f32, y: *mut f16, d: u32, row: u32) {
+    let Some(i) = value(d) else { return };
+    let (b, t, d) = (workgroup_id_y() as usize, workgroup_id_z() as usize, d as usize);
+    let at = (t * B + b) * d + i;
+    let n = unsafe { *x.add(at) * *reads.add(t * row as usize + b) * (*norm.add(b * d + i) as f32 + 1.0) };
+    unsafe { *y.add(at) = opaque(n) as f16 };
+}
+
+/// `down`'s products into what `up` multiplies, in f16.
+#[inline(always)]
+pub unsafe fn low(x: *const f32, y: *mut f16, rank: u32) {
+    let Some(i) = value(rank) else { return };
+    let at = workgroup_id_y() as usize * rank as usize + i;
+    let v = unsafe { *x.add(at) } / B as f32;
+    unsafe { *y.add(at) = opaque(v * sigmoid(v)) as f16 };
+}
+
+/// A block's input from `up`'s products: an output of one token for each thread, summed as `up` sums it.
+#[inline(always)]
+pub unsafe fn gates(x: *const f32, norm: *const f16, gates: *const f32, reads: *const f32, y: *mut f32, d: u32,
+                    row: u32) {
+    let Some(j) = value(d) else { return };
+    let (t, d) = (workgroup_id_y() as usize, d as usize);
+    let mut sum = 0f32;
+    for b in 0..B {
+        let (at, root) = ((t * B + b) * d + j, unsafe { *reads.add(t * row as usize + b) });
+        let n = unsafe { *x.add(at) * root * (*norm.add(b * d + j) as f32 + 1.0) };
+        sum += sigmoid(unsafe { *gates.add(at) }) * n;
+    }
+    unsafe { *y.add(t * d + j) = sum / B as f32 };
 }

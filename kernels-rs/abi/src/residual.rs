@@ -22,10 +22,28 @@
 /// `gated_residual_write(x, reads, out, y, d, row)`: the stream after the block, y = x + scale · out for each branch,
 /// the scales from `reads`, `down`'s packed rows; the product is rounded before the sum. Block (g, b, t) has the values
 /// from WRITE_BLOCK·g on of branch b of token t.
+///
+/// For many tokens a BLAS library makes the products with `down` and `up`, from f16 into f32. `down_r1` at rank 0 then
+/// gives the rows without `low`, `[roots | scales]`, for any nt: block (0, t) has token t. It needs an `inject` there,
+/// as its one block is that of `inject`'s rows. Three kernels do the rest:
+///
+/// `gated_residual_wide(x, norm, reads, y, d, row)`: `n = x · root · (1 + norm)` in f16, `[nt][BRANCHES·d]`, the roots
+/// from the start of `reads`' rows of `row` floats; each product rounded to f32. x · root is at most sqrt(d), however
+/// large x is, so that n fits an f16 unless 1 + norm is very large. Block (g, b, t) as `write`'s.
+///
+/// `gated_residual_low(x, y, rank)`: `silu(x / BRANCHES)` in f16, `[nt][rank]`, x the product with `down`; a value past
+/// an f16's is an infinity. Block (g, t) has the values from WRITE_BLOCK·g on of token t.
+///
+/// `gated_residual_gates(x, norm, gates, reads, y, d, row)`: the block's input, `[nt][d]`, as `up` gives it, from
+/// `gates`, the product with `up`, `[nt][BRANCHES·d]`; n is in f32, from x. Block (g, t) has the outputs from
+/// WRITE_BLOCK·g on of token t.
 pub mod gated_residual {
     pub const NAMES_DOWN: [&[u8]; 2] = [b"gated_residual_down_r1\0", b"gated_residual_down_r8\0"];
     pub const NAMES_UP: [&[u8]; 2] = [b"gated_residual_up_r1\0", b"gated_residual_up_r8\0"];
     pub const NAME_WRITE: &[u8] = b"gated_residual_write\0";
+    pub const NAME_WIDE: &[u8] = b"gated_residual_wide\0";
+    pub const NAME_LOW: &[u8] = b"gated_residual_low\0";
+    pub const NAME_GATES: &[u8] = b"gated_residual_gates\0";
     pub const BRANCHES: u32 = 4;
     /// the tokens a block of the batched kernels has
     pub const ROWS: u32 = 8;
@@ -36,8 +54,9 @@ pub mod gated_residual {
     pub const UP_BLOCK: u32 = 256;
     /// the outputs of a block of `up`
     pub const UP_ROWS: u32 = 64;
+    /// that of `write`, `wide`, `low` and `gates`, a value for each thread
     pub const WRITE_BLOCK: u32 = 256;
-    /// `down` and `write`: none
+    /// all but `up`: none
     pub const LDS_BYTES: u32 = 0;
     /// `up`: a sum for each branch, output and token
     pub const fn lds_up(rows: u32) -> u32 { BRANCHES * UP_ROWS * rows * 4 }
