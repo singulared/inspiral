@@ -93,7 +93,7 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::{c_int, CStr, CString};
     use std::fs;
     use std::mem::transmute;
@@ -102,10 +102,12 @@ mod tests {
     use std::path::Path;
     use std::process::{id, Command};
     use std::ptr::{null, null_mut};
+    use std::slice::from_ref;
     use std::thread;
 
     use super::*;
     use crate::backend::{Backend, ExecOpts};
+    use crate::blaslt::{Shape, Untuned};
     use crate::corpus::tests::corpus_dir;
     use crate::hip::tests::{cxx, SAID, WORKING};
     use crate::hip::{HIPBLAS, HIPBLASLT, ROCBLAS};
@@ -113,7 +115,8 @@ mod tests {
     use crate::ops::copy::widen;
     use crate::rec::Rec;
     use crate::tensor::Ty;
-    use crate::{blaslt, hipblas, rocblas};
+    use crate::tests::{engine_thread, mid_tally};
+    use crate::{blaslt, hipblas, registry, rocblas};
 
     /// The wait comes where the stream is another than the last product's, before the library is told of it, and only
     /// there; a wait that fails is made again; the host's calls and a library's refusal of a stream change nothing.
@@ -163,14 +166,18 @@ mod tests {
             assert_eq!(rocblas::tune_in_model(&[s], m, nowhere), Err(want));
         }
         for (k, n, m) in [(0, 1, 1), (1, 0, 1), (1, 1, 0), (1 << 33, 1 << 31, 1), (1, 1 << 31, 1), (1, 1, u64::MAX)] {
-            let s = blaslt::Shape { k, n, dequant: Box::new(|_, _| unreachable!()) };
+            let s = Shape { k, n, dequant: Box::new(|_, _| unreachable!()) };
             let want = format!("hipBLASLt: no product to tune, {k} -> {n} at {m} rows");
-            assert_eq!(blaslt::tune_in_model(&[s], m, nowhere), Err(want));
+            for rows in [&[m][..], &[1, m], &[m, 1]] {
+                assert_eq!(blaslt::tune_in_model(from_ref(&s), rows, Untuned::First, nowhere), Err(want.clone()));
+            }
         }
+        let no_rows = blaslt::tune_in_model(&[], &[], Untuned::First, nowhere);
+        assert_eq!(no_rows, Err("hipBLASLt: no number of rows to tune".into()));
         // the largest is one, for which the library is asked, and there is none here
         let most = i32::MAX as u64;
-        let s = blaslt::Shape { k: most, n: most, dequant: Box::new(|_, _| unreachable!()) };
-        let asked = blaslt::tune_in_model(&[s], most, nowhere).expect_err("no HIP");
+        let s = Shape { k: most, n: most, dequant: Box::new(|_, _| unreachable!()) };
+        let asked = blaslt::tune_in_model(&[s], &[most], Untuned::Nearest, nowhere).expect_err("no HIP");
         assert!(asked.starts_with("no HIP runtime in the process"), "{asked}");
     }
 
@@ -187,9 +194,10 @@ mod tests {
         static void *stream, *last;
         static void* workspace;
         static long memory;
-        static int waits, inside, twice, astray, shared, wrong, all;
+        static int waits, inside, calls, twice, astray, shared, wrong, all, algorithm, rows;
         struct In {
             In(void* handle) {
+                __sync_fetch_and_add(&calls, 1);
                 if (__sync_lock_test_and_set(&inside, 1)) __sync_fetch_and_add(&twice, 1);
                 if (handle != &stream) __sync_fetch_and_add(&wrong, 1);
                 usleep(20);
@@ -209,7 +217,8 @@ mod tests {
         static int make(void** h) { *h = &stream; return 0; }
         static int set(void* h, void* s) { In in(h); stream = s; return 0; }
         extern "C" int false_blas(int what) {
-            return what == 0 ? twice : what == 1 ? astray : what == 2 ? shared : what == 3 ? wrong : all;
+            int said[] = {twice, astray, shared, wrong, all, algorithm, rows, calls};
+            return said[what];
         }
 
         extern "C" int rocblas_get_version_string_size(long* n) { *n = 2; return 0; }
@@ -237,24 +246,40 @@ mod tests {
         extern "C" int hipblasLtGetVersion(void* h, int* v) { In in(h); *v = 1; return 0; }
         extern "C" int hipblasLtMatmulDescCreate(void** d) { *d = &last; return 0; }
         extern "C" int hipblasLtMatmulDescSetAttribute() { return 0; }
-        extern "C" int hipblasLtMatrixLayoutCreate(void** d) { *d = &last; return 0; }
+        struct Layout { long rows, columns; };
+        static Layout layout(void* d) { return {(long)d >> 32, (long)d & 0xffffffff}; }
+        extern "C" int hipblasLtMatrixLayoutCreate(void** d, int, long rows, long columns, long) {
+            *d = (void*)(rows << 32 | columns);
+            return 0;
+        }
         extern "C" int hipblasLtMatmulPreferenceCreate(void** d) { *d = &last; return 0; }
         extern "C" int hipblasLtMatmulPreferenceSetAttribute() { return 0; }
-        extern "C" int hipblasLtMatmulAlgoGetHeuristic(void* h, void*, void*, void*, void*, void*, void*, int, void*,
-                                                       int* n) {
+        // an algorithm: its number and the rows it is bound to. The first candidate is number 9
+        extern "C" int hipblasLtMatmulAlgoGetHeuristic(void* h, void*, void*, void* b, void*, void*, void*, int,
+                                                       int* algo, int* n) {
             In in(h);
+            algo[0] = 9;
+            algo[1] = layout(b).columns;
             *n = 1;
             return 0;
         }
-        extern "C" int hipblasLtMatmul(void* h, void*, void*, void*, void*, void*, void*, void*, void*, void*, void*,
-                                       void*, void*, void* w, long n, void* s) {
+        // right with the one workspace, operands that fit each other, and an algorithm bound to their rows. At 1,024
+        // rows number 2 is the fastest
+        extern "C" int hipblasLtMatmul(void* h, void*, void*, void*, void* a, void*, void* b, void*, void*, void* c,
+                                       void*, void* d, int* algo, void* w, long n, void* s) {
             void* first = __sync_val_compare_and_swap(&workspace, nullptr, w);
-            return product(h, s, w && n == 1 << 25 && (!first || first == w));
+            Layout A = layout(a), B = layout(b), D = layout(d);
+            bool fit = A.rows == B.rows && A.columns == D.rows && B.columns == D.columns && c == d;
+            algorithm = algo[0];
+            rows = D.columns;
+            if (rows == 1024 && algorithm != 2) usleep(5000);
+            return product(h, s, w && n == 1 << 25 && (!first || first == w) && fit && algo[1] == rows);
         }
     "#;
 
-    /// hipBLASLt's C++ extension, false: three algorithms, each of which runs any product. A call that takes the
-    /// handle asks the false library for its version, which counts it as one in the handle.
+    /// hipBLASLt's C++ extension, false: three algorithms. Each runs any product once it is bound to its rows. But the
+    /// second needs more than the workspace at 1,000 rows and does not run at 1,001, and none runs at 1,002. A call
+    /// that takes the handle asks the false library for its version, which counts it as one in the handle.
     const EXT: &str = r#"
         #include <hipblaslt/hipblaslt.h>
         #include <hipblaslt/hipblaslt-ext.hpp>
@@ -276,10 +301,14 @@ mod tests {
                 return in(h);
             }
             Status matmulIsAlgoSupported(hipblasLtHandle_t h, hipblasLtMatmulDesc_t, const void*,
-                                         hipblasLtMatrixLayout_t, hipblasLtMatrixLayout_t, const void*,
-                                         hipblasLtMatrixLayout_t, hipblasLtMatrixLayout_t, hipblasLtMatmulAlgo_t&,
+                                         hipblasLtMatrixLayout_t, hipblasLtMatrixLayout_t b, const void*,
+                                         hipblasLtMatrixLayout_t, hipblasLtMatrixLayout_t, hipblasLtMatmulAlgo_t& algo,
                                          size_t& workspace) {
-                workspace = 1;
+                int rows = (long)b & 0xffffffff;
+                bool second = algo.data[0] == 2;
+                workspace = second && rows == 1000 ? (1 << 25) + 1 : 1 << 25;
+                if ((second && rows == 1001) || rows == 1002) return HIPBLAS_STATUS_INVALID_VALUE;
+                ((int*)algo.data)[1] = rows;
                 return in(h);
             }
         }
@@ -291,8 +320,17 @@ mod tests {
     /// on its caller's stream with the memory it needs, and none begins while work of the last one's stream may be in
     /// that memory.
     #[test]
-    fn a_handle_is_one_threads_and_one_streams_at_a_time() {
-        let root = corpus_dir("shared", id());
+    fn a_handle_is_one_threads_and_one_streams_at_a_time() { with_false_libraries("shared", "child_shared") }
+
+    /// Which algorithm a product of hipBLASLt takes at rows that were not tuned, against a false library, in a process
+    /// of its own (`child_untuned`).
+    #[test]
+    fn untuned_rows_take_the_algorithm_that_was_asked_for() { with_false_libraries("untuned", "child_untuned") }
+
+    /// The ignored test `child` of this module in a process of its own, in a directory with HIP and the three BLAS
+    /// libraries, all false.
+    fn with_false_libraries(what: &str, child: &str) {
+        let root = corpus_dir(what, id());
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("a directory");
         let hip = "libamdhip64.so.7.2";
@@ -307,7 +345,7 @@ mod tests {
         }
         let tests = module_path!().split_once("::").map_or("", |(_, path)| path);
         let out = Command::new(fs::read_link("/proc/self/exe").expect("the test binary"))
-            .args(["--exact", &format!("{tests}::child_shared"), "--ignored", "--nocapture"]).current_dir(&root)
+            .args(["--exact", &format!("{tests}::{child}"), "--ignored", "--nocapture"]).current_dir(&root)
             .output().expect("a child");
         fs::remove_dir_all(&root).expect("the directory removed");
         let [said, err] = [&out.stdout, &out.stderr].map(|b| String::from_utf8_lossy(b));
@@ -344,15 +382,117 @@ mod tests {
         (HIPBLAS, |s| unsafe { hipblas::hgemm_like_ggml(s, 1, 1, 1, null(), 1, 1, null(), 1, 1, null_mut(), 2) }),
     ];
 
+    /// Whether this process is a test's child: its parent is the same program.
+    fn is_child() -> bool {
+        let parent = fs::read_link(format!("/proc/{}/exe", parent_id()));
+        matches!((fs::read_link("/proc/self/exe"), parent), (Ok(me), Ok(parent)) if me == parent)
+    }
+
+    /// untuned_rows_take_the_algorithm_that_was_asked_for's child; in a test run that is not its child, it returns at
+    /// once
+    #[test]
+    #[ignore = "a child of untuned_rows_take_the_algorithm_that_was_asked_for"]
+    fn child_untuned() {
+        if !is_child() { return; }
+        extern "C" fn nothing() {}
+        let hip = hip::open(Some(Path::new("."))).expect("the false HIP");
+        let start = of(&hip.path, c"false_start");
+        let start = unsafe { transmute::<*mut c_void, extern "C" fn(c_int, c_int, extern "C" fn())>(start) };
+        start(' ' as c_int, 0, nothing);
+        let mut stream = null_mut();
+        hip.check(unsafe { (hip.stream_create)(&mut stream) }, "a stream").expect("a stream");
+        blaslt::get().expect("hipBLASLt");
+        let of_blas = of(Path::new(&hip.path).with_file_name(HIPBLASLT).to_str().expect("a path"), c"false_blas");
+        let said = unsafe { transmute::<*mut c_void, extern "C" fn(c_int) -> c_int>(of_blas) };
+        // the algorithm of a product at these rows: 1 to 3, or 9, the library's first candidate
+        let taken = |k: u64, n: u64, m: u64| {
+            unsafe { blaslt::run(k, n, m, NO, NO, null_mut(), stream) }.expect("a product");
+            assert_eq!((said(6), said(3)), (m as c_int, 0), "{k} -> {n} at {m} rows: its rows, and wrong calls");
+            said(5)
+        };
+        // the cache has the choices, so nothing is timed; the library's version is 1, and another's are not read
+        let cache = ["1\t5\t2\t64\t1\t0.1", "1\t5\t2\t512\t2\t0.1", "1\t5\t2\t2048\t3\t0.1", "1\t5\t2\t128\t3\t0.1",
+                     "2\t5\t2\t64\t3\t0.1", "1\t5\t7\t512\t3\t0.1"];
+        fs::write("choices", cache.join("\n")).expect("the cache");
+        let tune = |ns: &[u64], rows: &[u64], untuned: Untuned| {
+            let shape = |&n: &u64| Shape { k: 5, n, dequant: Box::new(|_, _| Ok(())) };
+            blaslt::tune_in_model(&ns.iter().map(shape).collect::<Vec<_>>(), rows, untuned, Path::new("choices"))
+        };
+        let cached = |ns: &[u64], rows: &[u64], untuned: Untuned| {
+            let lines = tune(ns, rows, untuned).expect("a tuning");
+            assert!(lines.len() == ns.len() * rows.len() && lines.iter().all(|l| l.ends_with("(cached)")), "{lines:?}");
+        };
+
+        const ROWS: [u64; 11] = [1, 64, 100, 181, 182, 512, 1000, 1001, 1023, 1024, 5000];
+        let all = |n: u64| ROWS.map(|m| taken(5, n, m));
+        let first = [9, 1, 9, 9, 9, 2, 9, 9, 9, 9, 9];
+        cached(&[2], &[2048, 64, 512], Untuned::First);
+        assert_eq!(all(2), first, "the first candidate but where it was tuned");
+        // the same rows again: what was chosen before does not stay
+        cached(&[2], &[2048, 64, 512], Untuned::Nearest);
+        // at 1,000 and 1,001 rows the algorithm of 512 does not run
+        let near = [1, 1, 1, 1, 2, 2, 9, 9, 2, 3, 3];
+        assert_eq!(all(2), near, "the nearest, and the first candidate where that does not run");
+        let before = said(7);
+        assert_eq!((all(2), said(7) - before), (near, 11), "and again, with no call but the products");
+        assert_eq!(all(7), [9; 11], "another shape, which was not tuned");
+        cached(&[7], &[512], Untuned::Nearest);
+        assert_eq!((all(7), all(2)), ([3; 11], near), "tuned at one number of rows, and the other shape as it was");
+        // a tuning that fails at its last number of rows, or its last shape, changes nothing
+        for (ns, rows) in [(&[2][..], &[128, 1002][..]), (&[2, 7], &[1002]), (&[7, 2], &[512, 1002])] {
+            let none = tune(ns, rows, Untuned::First).expect_err("no algorithm runs");
+            assert!(none.ends_with("at 1002 rows"), "{none}");
+            assert_eq!((all(7), all(2)), ([3; 11], near), "after an Err");
+        }
+        // one more number of rows, in a tuning of its own
+        cached(&[2], &[128], Untuned::Nearest);
+        assert_eq!(all(2), [1, 1, 3, 3, 3, 2, 9, 9, 2, 3, 3], "nearer to what was tuned last");
+        // a shape's last tuning has the say, for each of its shapes
+        cached(&[2, 7], &[512], Untuned::First);
+        assert_eq!((all(2), all(7)), (first, [9, 9, 9, 9, 9, 3, 9, 9, 9, 9, 9]));
+        cached(&[7, 2], &[512], Untuned::Nearest);
+        assert_eq!((all(2), all(7)), ([1, 1, 3, 3, 3, 2, 9, 9, 2, 3, 3], [3; 11]));
+        // as many plans as there are rows, and no block of 64 KiB or more on the host
+        engine_thread();
+        let before = mid_tally();
+        for m in 1..=2048 { taken(5, 7, m); }
+        assert_eq!(mid_tally() - before, 0, "large blocks");
+
+        // a tuning that is timed: its buffers hold the most rows, whichever come first, and the fastest is taken, kept
+        // and written to the cache
+        registry::set_on(true);
+        for rows in [[8, 1024], [1024, 8]] {
+            let looked = Cell::new(false);
+            let dequant = Box::new(|w: *mut c_void, _| {
+                if looked.replace(true) { return Ok(()); }
+                // the false HIP gives out one room from its start on, whole pages of 4 KiB: x, y and the next lie
+                // behind w. 64 x 128 and 64 x 1,024 halves, 128 x 1,024 floats
+                let end = hip::alloc(1, "what comes next").expect("a page").ptr() as usize;
+                let named = registry::global();
+                let at = |page: usize| named.find(w as usize + page * 4096).map(|(name, at)| (name.to_string(), at));
+                let want = |name: &str| Some((format!("region:blaslt.tune.{name}"), 0));
+                assert_eq!([at(0), at(4), at(36), at(164)], [want("w"), want("x"), want("y"), None]);
+                assert_eq!(end - w as usize, 164 * 4096, "the memory they have");
+                Ok(())
+            });
+            let _ = fs::remove_file("timed");
+            let shape = Shape { k: 64, n: 128, dequant };
+            let lines = blaslt::tune_in_model(&[shape], &rows, Untuned::Nearest, Path::new("timed")).expect("a tuning");
+            let slow = lines.iter().find(|l| l.contains("at 1024 rows")).expect("its line");
+            assert!(slow.contains("algorithm 2 of 3 that run (3 in the library)"), "{slow}");
+            let kept = fs::read_to_string("timed").expect("the cache");
+            assert!(kept.lines().count() == 2 && kept.contains("1\t64\t128\t1024\t2\t"), "{kept}");
+            assert_eq!(taken(64, 128, 1024), 2);
+        }
+        println!("{SAID}{}", said(4));
+    }
+
     /// a_handle_is_one_threads_and_one_streams_at_a_time's child; in a test run that is not its child, it returns at
     /// once
     #[test]
     #[ignore = "a child of a_handle_is_one_threads_and_one_streams_at_a_time"]
     fn child_shared() {
-        let parent = fs::read_link(format!("/proc/{}/exe", parent_id()));
-        if !matches!((fs::read_link("/proc/self/exe"), parent), (Ok(me), Ok(parent)) if me == parent) {
-            return;
-        }
+        if !is_child() { return; }
         extern "C" fn nothing() {}
         let hip = hip::open(Some(Path::new("."))).expect("the false HIP");
         let (calls, start, own) = unsafe {
@@ -445,21 +585,29 @@ mod tests {
         assert_eq!([0, 1, 2].map(|i| after[i] - before[i]), all, "every product launched");
 
         // hipBLASLt's tunings, which keep its products waiting: first all algorithms, then the choice from the cache
-        for (cached, runs) in [(false, 3 + 3 * 5), (true, 0)] {
+        for (cached, runs) in [(false, 2 * (3 + 3 * 5)), (true, 0)] {
             let before = made("before a tuning")[1];
             thread::scope(|all| {
                 for k in [2, 3] {
                     all.spawn(move || {
                         let dequant = Box::new(|_, s| { own(s); Ok(()) });
-                        let shape = blaslt::Shape { k, n: 2, dequant };
-                        let lines = blaslt::tune_in_model(&[shape], 2, Path::new("tuned")).expect("a tuning");
-                        let right = lines[0].starts_with(&format!("{k} -> 2: ")) && lines[0].contains("algorithm ");
-                        assert!(right && lines.len() == 1 && lines[0].ends_with("(cached)") == cached, "{lines:?}");
+                        let shape = Shape { k, n: 2, dequant };
+                        let lines = blaslt::tune_in_model(&[shape], &[2, 9], Untuned::Nearest, Path::new("tuned"));
+                        let lines = lines.expect("a tuning");
+                        assert_eq!(lines.len(), 2, "{lines:?}");
+                        for (line, m) in lines.iter().zip([2, 9]) {
+                            let right = line.starts_with(&format!("{k} -> 2 at {m} rows: "));
+                            assert!(right && line.contains("algorithm "), "{lines:?}");
+                            assert_eq!(line.ends_with("(cached)"), cached, "{lines:?}");
+                        }
                     });
-                    all.spawn(|| {
+                    all.spawn(move || {
                         let s = stream();
                         own(s);
-                        for _ in 0..ROUNDS { unsafe { PRODUCTS[1].1(s) }.expect("a product"); }
+                        // the shape that is tuned, at its rows and at others
+                        for m in 1..=ROUNDS as u64 {
+                            unsafe { blaslt::run(k, 2, m, NO, NO, null_mut(), s) }.expect("a product");
+                        }
                     });
                 }
             });

@@ -184,9 +184,10 @@ pub fn gated_residual_mix(ctx: &Rec, x: Branches, w: &Mixer) -> Result<Tn, Strin
 /// itself; the scales are the same, bit for bit. A token's last bits depend on the tokens it is read with, as the
 /// library's do.
 ///
-/// On a Radeon 8060S the 81 reads of Qwen4, with the writes, take 58 ms for 512 tokens in place of 146. That is with
-/// the library tuned for 512 rows; for other numbers of rows it is slower, and the other read is faster below about 64
-/// tokens.
+/// On a Radeon 8060S the 81 reads of Qwen4, with the writes, take 58 ms for 512 tokens in place of 146, and 17 for 96
+/// in place of 30. That is with the library tuned at the powers of two from 64 to 2,048 rows, by a `dequant` that does
+/// nothing, and with `blaslt::Untuned::Nearest`; with `First`, numbers of rows that were not tuned take up to twice as
+/// long. The other read is faster below about 40 tokens.
 ///
 /// The weights have to keep what the library takes within an f16, or the input is not finite where the other read's is.
 /// Those of Qwen4 do for every stream: `n` is below 640 and `silu(down · n / 4)` below 7,000.

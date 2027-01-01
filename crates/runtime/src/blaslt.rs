@@ -5,7 +5,7 @@
 //! alone, private (lib.rs's test `one_funnel` holds it). The threads and streams of the process take in turn the
 //! library's one handle and the workspace of all its GEMMs (src/shared.rs).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_void, CString};
 use std::mem::ManuallyDrop;
 use std::os::raw::{c_char, c_int};
@@ -182,14 +182,25 @@ impl Gemm {
         Ok(out.into_iter().filter(|h| h.state == 0).collect())
     }
 
+    /// `algo`, the library's or one bound to this shape at other rows, bound to this product, as the library requires
+    /// before it runs; None if it does not run it within the workspace.
+    fn bind(&self, lt: &BlasLt, ex: &Ext, mut algo: Algo) -> Option<Algo> {
+        let (alpha, beta, mut need) = (1f32, 0f32, 0usize);
+        let st = unsafe {
+            (ex.supported)(lt.handle.lock().host(), self.desc, &alpha as *const f32 as *const c_void, self.a, self.b,
+                           &beta as *const f32 as *const c_void, self.d, self.d, &mut algo, &mut need)
+        };
+        (st == 0 && need <= WORKSPACE).then_some(algo)
+    }
+
     /// y = x · W on `stream` with `algo`. Returns once the product is launched. Where hipBLASLt's last product here
     /// went to another stream, the device's work is waited for first.
     ///
     /// # Safety
     /// `w`, `x`, `y` and the `ws_bytes` of `workspace` are device memory of these sizes, `y` and `workspace` apart from
     /// each other and the others. Until the product is done they stay allocated, nothing writes `w` or `x`, nothing
-    /// else reads or writes `y`, and nothing but this library's products uses `workspace`. `algo` is one the library
-    /// gave for this shape.
+    /// else reads or writes `y`, and nothing but this library's products uses `workspace`. `algo` is one of
+    /// `candidates`, or one that `bind` gave.
     /// `stream` is null or a stream that HIP made on the calling thread's current device (not `hipStreamPerThread`,
     /// which is another stream on each thread), and it is destroyed only after its work is done.
     pub unsafe fn run(&self, lt: &BlasLt, algo: &Algo, w: *const c_void, x: *const c_void, y: *mut c_void, workspace: *mut c_void,
@@ -224,8 +235,7 @@ impl Gemm {
     }
 }
 
-/// A shape's GEMM with its algorithm: tuned at load (`tune_in_model`) for the ubatch's rows, else the library's first
-/// candidate.
+/// A shape's GEMM at one number of rows, with its algorithm.
 struct Plan {
     gemm: Gemm,
     algo: Algo,
@@ -236,6 +246,39 @@ struct Plan {
 unsafe impl Send for Plan {}
 unsafe impl Sync for Plan {}
 
+/// The algorithm of a product at a number of rows that `tune_in_model` did not tune. Neither choice times anything: it
+/// depends on the product's sizes and on the algorithms of the tuned rows, and those are the same in every run that
+/// tunes the same rows from a cache that holds them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Untuned {
+    /// The library's first candidate, whatever was tuned. On a Radeon 8060S, with the weight in the cache, it takes 3
+    /// times as long as the fastest algorithm on average, and up to 6 times.
+    #[default]
+    First,
+    /// The algorithm of the shape's nearest tuned number of rows, by their ratio. If two are equally near, the larger
+    /// one's. The library's first candidate if that algorithm does not run the product.
+    Nearest,
+}
+
+/// A shape's plans, by the number of rows.
+#[derive(Default)]
+struct Plans {
+    /// the algorithm timed there, or its cached choice
+    tuned: BTreeMap<u64, Arc<Plan>>,
+    /// the algorithm chosen as `untuned` has it, on first use
+    other: BTreeMap<u64, Arc<Plan>>,
+    untuned: Untuned,
+}
+
+/// What was tuned nearest to `m` rows, by the ratio of the two numbers. If two are equally near, the larger one's.
+fn nearest<T>(tuned: &BTreeMap<u64, T>, m: u64) -> Option<&T> {
+    let (below, above) = (tuned.range(..=m).next_back(), tuned.range(m..).next());
+    let (Some((&b, _)), Some((&a, _))) = (below, above) else { return below.or(above).map(|(_, t)| t) };
+    // a / m <= m / b
+    let is_above = u128::from(a) * u128::from(b) <= u128::from(m) * u128::from(m);
+    if is_above { above } else { below }.map(|(_, t)| t)
+}
+
 /// Workspace the plans may use: allocated once, at load (static memory: nothing on the device after startup).
 pub const WORKSPACE: usize = 32 << 20;
 
@@ -243,7 +286,7 @@ pub const WORKSPACE: usize = 32 << 20;
 pub const FLUSH: usize = 64 << 20;
 
 struct State {
-    plans: HashMap<(u64, u64, u64), Arc<Plan>>,
+    plans: HashMap<(u64, u64), Plans>,
     workspace: usize, // device pointer, 0 until `tune_in_model`
 }
 
@@ -258,6 +301,28 @@ impl State {
         }
         Ok(self.workspace as *mut c_void)
     }
+
+    /// The plan of k -> n at `m` rows, made on first use where it was not tuned.
+    fn plan(&mut self, lt: &BlasLt, k: u64, n: u64, m: u64) -> Result<Arc<Plan>, String> {
+        let plans = self.plans.entry((k, n)).or_default();
+        if let Some(p) = plans.tuned.get(&m).or_else(|| plans.other.get(&m)) { return Ok(p.clone()); }
+        let gemm = Gemm::new(lt, k, n, m)?;
+        let near = match plans.untuned {
+            Untuned::First => None,
+            Untuned::Nearest => match nearest(&plans.tuned, m) {
+                Some(p) => gemm.bind(lt, ext()?, p.algo),
+                None => None,
+            },
+        };
+        let algo = match near {
+            Some(algo) => algo,
+            None => gemm.candidates(lt, WORKSPACE, 1)?.first().map(|h| h.algo)
+                .ok_or_else(|| format!("hipBLASLt: no candidate for {k} -> {n} at {m} rows"))?,
+        };
+        let p = Arc::new(Plan { gemm, algo });
+        plans.other.insert(m, p.clone());
+        Ok(p)
+    }
 }
 
 fn state() -> &'static Mutex<State> {
@@ -266,7 +331,7 @@ fn state() -> &'static Mutex<State> {
 }
 
 /// y `[n][m]` f32 = x `[m][k]` f16 · w (ggml `[k, n]` f16) on `stream`, with the shape's plan (made on first use if
-/// `tune_in_model` did not tune it: the library's first candidate; host-side only, no allocation).
+/// `tune_in_model` did not tune these rows, with the algorithm its `Untuned` names; host-side only, no allocation).
 ///
 /// # Safety
 /// As `Gemm::run`'s, but for the workspace and the algorithm, which are this module's.
@@ -275,19 +340,7 @@ pub unsafe fn run(k: u64, n: u64, m: u64, w: *const c_void, x: *const c_void, y:
     let (plan, ws) = {
         let mut st = state().lock().map_err(|e| e.to_string())?;
         if st.workspace == 0 { return Err("hipBLASLt: no workspace (blaslt::tune_in_model runs at load)".into()); }
-        let ws = st.workspace;
-        let plan = match st.plans.get(&(k, n, m)) {
-            Some(p) => p.clone(),
-            None => {
-                let gemm = Gemm::new(lt, k, n, m)?;
-                let algo = gemm.candidates(lt, WORKSPACE, 1)?.first().map(|h| h.algo)
-                    .ok_or_else(|| format!("hipBLASLt: no candidate for {k} -> {n} at {m} rows"))?;
-                let p = Arc::new(Plan { gemm, algo });
-                st.plans.insert((k, n, m), p.clone());
-                p
-            }
-        };
-        (plan, ws)
+        (st.plan(lt, k, n, m)?, st.workspace)
     };
     plan.gemm.run(lt, &plan.algo, w, x, y, ws as *mut c_void, WORKSPACE, stream)
 }
@@ -347,16 +400,31 @@ pub struct Shape<'a> {
     pub dequant: Box<dyn Fn(*mut c_void, *mut c_void) -> Result<(), String> + 'a>,
 }
 
-/// At load: each shape's GEMM at `m` rows over EVERY algorithm the library has (the extension), timed as the
-/// model runs it -- the weight dequantized right before (the graph dequantizes each weight just before its GEMM, so it
-/// is partly still in cache). One run each, then the 8
-/// fastest the median of 5. The choices are cached in `cache` (library version, k, n, m, algorithm index, ms), so a
-/// later start only binds them. Returns one line per shape. A size below 1 or past an i32 is an Err. A `dequant`
-/// must launch kernels alone: a product there may wait for ever.
-pub fn tune_in_model(shapes: &[Shape], m: u64, cache: &Path) -> Result<Vec<String>, String> {
+/// At load: each shape's GEMM at each number of rows in `rows` over EVERY algorithm the library has (the extension),
+/// timed as the model runs it -- the weight dequantized right before (the graph dequantizes each weight just before its
+/// GEMM, so it is partly still in cache). One run each, then the 8 fastest the median of 5. The choices are cached in
+/// `cache` (library version, k, n, m, algorithm index, ms), so a later start only binds them. Returns one line per
+/// shape and number of rows. No rows, or a size below 1 or past an i32, is an Err. A `dequant` must launch kernels
+/// alone: a product there may wait for ever.
+///
+/// `untuned` says what the shapes' products take at all numbers of rows that were not tuned. A shape's last tuning has
+/// the say, and a shape that was never tuned takes the library's first candidate. An Err leaves all choices as they
+/// were.
+///
+/// With `Nearest`, the powers of two from 64 to a chunk's 2,048 rows are enough for 64 rows and more on a Radeon 8060S.
+/// Measured on 10 shapes of Qwen4, each weight written right before its product: at 15 other numbers of rows the
+/// products take 1.4 % longer on average than if each had been tuned, and none takes longer than with `First`. With
+/// fewer than 64 rows most of the time goes into reading the weight, and `Nearest` can be the slower one: by up to 27 %
+/// for weights of 64 MiB and more, and by up to 30 % for the 81 reads of Qwen4's gated residual, whose weights were not
+/// in the cache. Where the weight lies changes which algorithm is the fastest there, so `dequant` has to leave it where
+/// the model does.
+pub fn tune_in_model(shapes: &[Shape], rows: &[u64], untuned: Untuned, cache: &Path) -> Result<Vec<String>, String> {
+    let most = *rows.iter().max().ok_or("hipBLASLt: no number of rows to tune")?;
     // past an i32 a buffer's bytes below could wrap around
-    if let Some(s) = shapes.iter().find(|s| [s.k, s.n, m].iter().any(|v| !(1..=i32::MAX as u64).contains(v))) {
-        return Err(format!("hipBLASLt: no product to tune, {} -> {} at {m} rows", s.k, s.n));
+    for (s, m) in shapes.iter().flat_map(|s| rows.iter().map(move |m| (s, m))) {
+        if [s.k, s.n, *m].iter().any(|v| !(1..=i32::MAX as u64).contains(v)) {
+            return Err(format!("hipBLASLt: no product to tune, {} -> {} at {m} rows", s.k, s.n));
+        }
     }
     let lt = get()?;
     let ex = ext()?;
@@ -370,7 +438,8 @@ pub fn tune_in_model(shapes: &[Shape], m: u64, cache: &Path) -> Result<Vec<Strin
     }).collect();
     let mut st = state().lock().map_err(|e| e.to_string())?;
     let ws = st.workspace()?;
-    let (mw, mx, my) = shapes.iter().fold((0, 0, 0), |a, s| (a.0.max(s.k * s.n), a.1.max(s.k * m), a.2.max(s.n * m)));
+    let (mw, mx, my) = shapes.iter()
+        .fold((0, 0, 0), |a, s| (a.0.max(s.k * s.n), a.1.max(s.k * most), a.2.max(s.n * most)));
     if shapes.is_empty() { return Ok(Vec::new()); }
     let alloc = |bytes: u64| -> Result<DevBuf, String> {
         let b = hip::alloc(bytes as usize, "hipMalloc (tuning)")?;
@@ -385,21 +454,12 @@ pub fn tune_in_model(shapes: &[Shape], m: u64, cache: &Path) -> Result<Vec<Strin
     }
     let mut stream = std::ptr::null_mut();
     hip.check(unsafe { (hip.stream_create)(&mut stream) }, "hipStreamCreate")?;
-    let (alpha, beta) = (1f32, 0f32);
     let mut lines = Vec::new();
     let mut fresh = Vec::new();
+    let mut made = Vec::new();
     let result = (|| -> Result<(), String> {
-        for s in shapes {
+        for (s, &m) in shapes.iter().flat_map(|s| rows.iter().map(move |m| (s, m))) {
             let gemm = Gemm::new(lt, s.k, s.n, m)?;
-            // bind an algorithm to this problem; None if it does not run it within the workspace
-            let bind = |mut algo: Algo| -> Option<Algo> {
-                let mut need = 0usize;
-                let st = unsafe {
-                    (ex.supported)(lt.handle.lock().host(), gemm.desc, &alpha as *const f32 as *const c_void, gemm.a,
-                                   gemm.b, &beta as *const f32 as *const c_void, gemm.d, gemm.d, &mut algo, &mut need)
-                };
-                (st == 0 && need <= WORKSPACE).then_some(algo)
-            };
             let time = |algo: &Algo| -> Result<f64, String> {
                 (s.dequant)(w, stream)?;
                 hip.check(unsafe { (hip.stream_synchronize)(stream) }, "sync")?;
@@ -411,9 +471,9 @@ pub fn tune_in_model(shapes: &[Shape], m: u64, cache: &Path) -> Result<Vec<Strin
             if let Some(&idx) = cached.get(&(s.k, s.n, m)) {
                 let mut h = Heuristic::default();
                 if unsafe { (ex.from_index)(lt.handle.lock().host(), idx, &mut h) } == 0 {
-                    if let Some(algo) = bind(h.algo) {
-                        lines.push(format!("{} -> {}: algorithm {idx} (cached)", s.k, s.n));
-                        st.plans.insert((s.k, s.n, m), Arc::new(Plan { gemm, algo }));
+                    if let Some(algo) = gemm.bind(lt, ex, h.algo) {
+                        lines.push(format!("{} -> {} at {m} rows: algorithm {idx} (cached)", s.k, s.n));
+                        made.push(((s.k, s.n), m, Plan { gemm, algo }));
                         continue;
                     }
                 }
@@ -423,7 +483,7 @@ pub fn tune_in_model(shapes: &[Shape], m: u64, cache: &Path) -> Result<Vec<Strin
                                                  COMPUTE_32F, all.as_mut_ptr(), all.len() as c_int) };
             if total < 0 { return Err(format!("hipBLASLt getAllAlgos: status {}", -total - 1)); }
             all.truncate((total as usize).min(all.len()));
-            let algos: Vec<Algo> = all.iter().filter_map(|h| bind(h.algo)).collect();
+            let algos: Vec<Algo> = all.iter().filter_map(|h| gemm.bind(lt, ex, h.algo)).collect();
             // stage 1: one run each (a failing algorithm is skipped)
             let mut first: Vec<(f64, usize)> = algos.iter().enumerate().filter_map(|(i, a)| time(a).ok().map(|ms| (ms, i))).collect();
             first.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -437,9 +497,10 @@ pub fn tune_in_model(shapes: &[Shape], m: u64, cache: &Path) -> Result<Vec<Strin
             let (ms, i) = best.ok_or_else(|| format!("hipBLASLt: no algorithm runs {} -> {} at {m} rows", s.k, s.n))?;
             let mut algo = algos[i];
             let idx = unsafe { (ex.index)(&mut algo) };
-            lines.push(format!("{} -> {}: {ms:.3} ms, algorithm {idx} of {} that run ({} in the library)", s.k, s.n, algos.len(), total));
+            lines.push(format!("{} -> {} at {m} rows: {ms:.3} ms, algorithm {idx} of {} that run ({total} in the \
+                                library)", s.k, s.n, algos.len()));
             fresh.push(format!("{version}\t{}\t{}\t{m}\t{idx}\t{ms:.4}", s.k, s.n));
-            st.plans.insert((s.k, s.n, m), Arc::new(Plan { gemm, algo }));
+            made.push(((s.k, s.n), m, Plan { gemm, algo }));
         }
         Ok(())
     })();
@@ -448,8 +509,9 @@ pub fn tune_in_model(shapes: &[Shape], m: u64, cache: &Path) -> Result<Vec<Strin
         registry::remove(b.ptr() as usize, 1);
     }
     if !fresh.is_empty() && capture::on() {
-        eprintln!("{}: {} shapes timed at load, so this capture's tuning differs from run to run: pin \
-                   the tuning cache to a file that holds every shape", capture::LAUNCH_DUMP, fresh.len());
+        eprintln!("{}: {} products timed at load, so this capture's tuning differs from run to run: pin \
+                   the tuning cache to a file that holds every shape at every tuned number of rows",
+                  capture::LAUNCH_DUMP, fresh.len());
     }
     if !fresh.is_empty() {
         use std::io::Write;
@@ -459,9 +521,49 @@ pub fn tune_in_model(shapes: &[Shape], m: u64, cache: &Path) -> Result<Vec<Strin
             Err(e) => lines.push(format!("(the choices not cached: {}: {e})", cache.display())),
         }
     }
-    result.map(|_| lines)
+    result?;
+    for (shape, m, plan) in made {
+        let plans = st.plans.entry(shape).or_default();
+        plans.untuned = untuned;
+        plans.other.clear(); // chosen from what was tuned before
+        plans.tuned.insert(m, Arc::new(plan));
+    }
+    Ok(lines)
 }
 
 /// The workspace allocated, as `tune_in_model` does, which needs the library's C++ extension.
 #[cfg(test)]
 pub(super) fn ready() -> Result<(), String> { state().lock().map_err(|e| e.to_string())?.workspace().map(drop) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The nearest by ratio of every set of some numbers of rows, against a search through all of them
+    #[test]
+    fn the_nearest_rows_are_by_ratio() {
+        const ROWS: [u64; 7] = [1, 3, 64, 128, 512, 2048, i32::MAX as u64];
+        // how many times the one is the other, as a fraction
+        let times = |a: u64, m: u64| (u128::from(a.max(m)), u128::from(a.min(m)));
+        for set in 0..1u32 << ROWS.len() {
+            let tuned: BTreeMap<u64, u64> = ROWS.iter().enumerate().filter(|(i, _)| set >> i & 1 == 1)
+                .map(|(_, &r)| (r, r)).collect();
+            for m in (1..3000).chain([4095, 4096, 2_097_151, 2_097_152, i32::MAX as u64 - 1, i32::MAX as u64]) {
+                let mut best: Option<u64> = None;
+                for &r in tuned.keys() {
+                    // as near as the best so far, which is smaller, or nearer
+                    let nearer = best.is_none_or(|b| {
+                        let ((p, q), (s, t)) = (times(r, m), times(b, m));
+                        p * t <= s * q
+                    });
+                    if nearer { best = Some(r); }
+                }
+                assert_eq!(nearest(&tuned, m).copied(), best, "{m} rows, of {:?}", tuned.keys());
+            }
+        }
+        // between two powers of two, from their geometric mean on the larger
+        let tuned = BTreeMap::from([(64, 'a'), (128, 'b'), (512, 'c')]);
+        let near = [1, 90, 91, 255, 256, 9999].map(|m| nearest(&tuned, m).copied());
+        assert_eq!(near, ['a', 'a', 'b', 'b', 'c', 'c'].map(Some));
+    }
+}
