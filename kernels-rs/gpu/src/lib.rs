@@ -76,6 +76,7 @@ mod kda;
 mod lid;
 mod mmv;
 mod moe;
+mod ngram;
 mod norm;
 mod residual;
 mod sparse;
@@ -594,6 +595,24 @@ gated_residual_gates! {
     (Args { x: In(x), norm: In::<F16>(norm), gates: In(gates), reads: In(reads), y: Out(y), d, row }) => {
     gpu::guard(abi::gated_residual::WRITE_BLOCK, abi::gated_residual::LDS_BYTES);
     unsafe { residual::gates(x, norm.cast(), gates, reads, y, d, row) }
+} }
+
+ngram_gates! {
+    /// The n-gram embedding's gates, in packed rows with the values, `abi::ngram_embedding`.
+    (Args { x: In(x), key: In(key), value: In(value), query_norm: In(query_norm), key_norm: In(key_norm), y: Out(y), d,
+            s_key, s_value, eps }) => {
+    use abi::ngram_embedding::{CHUNK, GATES_BLOCK, LDS_BYTES};
+    gpu::guard(GATES_BLOCK, LDS_BYTES);
+    if d % CHUNK != 0 { core::intrinsics::abort() }
+    unsafe { ngram::gates(x, key, value, query_norm, key_norm, y, d, s_key, s_value, eps) }
+} }
+
+ngram_conv! {
+    /// The n-gram embedding's convolution and the stream after the layer, `abi::ngram_embedding`.
+    (Args { x: In(x), win: In(win), conv: In::<F16>(conv), norm: In(norm), y: Out(y), d, s_position, s_value,
+            s_token }) => {
+    gpu::guard(abi::ngram_embedding::CONV_BLOCK, abi::ngram_embedding::LDS_BYTES);
+    unsafe { ngram::conv(x, win, conv.cast(), norm, y, d, s_position, s_value, s_token) }
 } }
 
 gdn_gate! {

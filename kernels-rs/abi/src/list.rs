@@ -137,6 +137,14 @@ macro_rules! for_each_kernel {
         x: $crate::In<f32>, norm: $crate::In<$crate::F16>, gates: $crate::In<f32>, reads: $crate::In<f32>,
         y: $crate::Out<f32>, d: u32, row: u32 }
 
+    // ---- n-gram embedding ----
+    ngram_gates [ngram_gates] {
+        x: $crate::In<f32>, key: $crate::In<f32>, value: $crate::In<f32>, query_norm: $crate::In<f32>,
+        key_norm: $crate::In<f32>, y: $crate::Out<f32>, d: u32, s_key: u32, s_value: u32, eps: f32 }
+    ngram_conv [ngram_conv] {
+        x: $crate::In<f32>, win: $crate::In<f32>, conv: $crate::In<$crate::F16>, norm: $crate::In<f32>,
+        y: $crate::Out<f32>, d: u32, s_position: u32, s_value: u32, s_token: u32 }
+
     // ---- KDA ----
     kda_conv_f32 [kda_conv_f32] {
         qkv: $crate::In<f32>, state: $crate::In<f32>, w: $crate::In<f32>, y: $crate::Out<f32>, ch: u32 }

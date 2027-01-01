@@ -444,6 +444,22 @@ pub fn gated_residual_gates(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), 
                                                    fits(d.ne[0])?, fits(d.ne[1])?, fits(reads.ne[0])?))
 }
 
+pub fn ngram_gates(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let (x, key, value) = (&s[0], &s[1], &s[2]);
+    lower_into(sink, kernels::ngram_gates(x.f32(), key.f32(), value.f32(), [s[3].f32(), s[4].f32()], d.f32_mut(),
+                                          fits(x.ne[0])?, fits(x.ne[2])?, [stride_of(key)?, stride_of(value)?],
+                                          real(p, 0)))
+}
+
+/// The tokens' windows gathered, [positions, row, rows], or one row of them all, [row, positions - 1 + rows].
+pub fn ngram_conv(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let win = &s[1];
+    let [inner, outer] = [step(win, 0)?, step(win, 1)?];
+    let strides = if word(p, 0) != 0 { [inner, outer, step(win, 2)?] } else { [outer, inner, outer] };
+    lower_into(sink, kernels::ngram_conv(s[0].f32(), win.f32(), s[2].u16(), s[3].f32(), d.f32_mut(), fits(d.ne[0])?,
+                                         fits(d.ne[2])?, strides))
+}
+
 pub fn moe_router(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let x = &s[0];
     let rows = product(&x.ne[1..])?;
@@ -665,6 +681,7 @@ pub mod lid;
 pub mod dsa;
 pub mod hc;
 pub mod residual;
+pub mod ngram;
 pub mod sparse;
 pub mod blas;
 
@@ -674,12 +691,12 @@ mod tests {
 
     use super::readers::launches;
 
-    /// The launches of this file, each a `pub fn` over a sink, an output, its sources and its params: 67, no name twice
+    /// The launches of this file, each a `pub fn` over a sink, an output, its sources and its params: 69, no name twice
     /// (a tape names a launch by it)
     #[test]
     fn every_launch_is_named_once() {
         let all = launches();
-        assert_eq!((all.len(), all.iter().collect::<BTreeSet<_>>().len()), (67, 67));
+        assert_eq!((all.len(), all.iter().collect::<BTreeSet<_>>().len()), (69, 69));
     }
 }
 
@@ -729,6 +746,7 @@ mod lk {
     use super::lid::{indexer_pool, lid, lid_wmma};
     use super::moe::{exl3_moe_down, exl3_moe_ffn_fits, exl3_moe_gemm, exl3_moe_gu, moe_combine, moe_combine_gated,
                      moe_router, softmax_router, Gu, Routing};
+    use super::ngram::{ngram_embedding, ngram_embedding_lanes, ngram_keep, ngram_put, NgramEmbedding, NgramRows};
     use super::norm::{l2_norm, l2_norm_add_eps, layer_norm, rms_norm, rms_norm_gate, rms_norm_pair};
     use super::residual::{gated_residual_mix, gated_residual_mix_blas, gated_residual_read, gated_residual_read_blas,
                           gated_residual_write, spread, Branches, GatedResidual, Mixer};
@@ -803,6 +821,11 @@ mod lk {
         fn strided(&mut self, label: &str, of: Tn, ne: [i64; 4], nb: [usize; 3]) -> Tn {
             let t = self.r.view_4d(of, ne, nb, 8).expect("a view");
             self.label(label, t)
+        }
+
+        /// The tensor that `label` was given to
+        fn labelled(&self, label: &str) -> Tn {
+            *self.labels.iter().find(|(_, l)| *l == label).expect("a label").0
         }
 
         /// `of`'s first two dims swapped: a view whose dim 0 is not at its type's size
@@ -2254,6 +2277,87 @@ mod lk {
                    },
                    line: "moe_combine_gated p=- d=F32[2048,1027,1,1][4,8192,8413184,8413184] s0=d s1=w s2=s s3=gate \
                           s4=ids v=- n=moe_combine_gated" },
+            Case { what: "ngram_embedding", run: Run::Here,
+                   lks: &[Lk::NgramGates { eps: 3e-6 }, Lk::ConcatRows, Lk::NgramConv { gathered: false }], decl: NEW,
+                   call: |b| {
+                       let (x, w) = ngram(b, 272, 11, 3e-6)?;
+                       let (key, value) = (b.t("key", F32, &[1088, 11]), b.t("value", F32, &[272, 11]));
+                       let window = b.t("window", F32, &[9, 280]);
+                       ngram_embedding(&b.r, x, key, value, &w, window).map(|(x, _)| x.tensor())
+                   },
+                   line: "ngram_conv p=- d=F32[272,4,11,1][4,1088,4352,47872] s0=x s1=(concat_rows p=- \
+                          d=F32[280,20,1,1][4,1120,22400,22400] s0=View(Permute) s1=(ngram_gates p=9c534936 \
+                          d=F32[280,11,1,1][4,1120,12320,12320] s0=x s1=key s2=value s3=query_norm s4=key_norm v=- \
+                          n=ngram_gates) v=- n=concat_rows) s2=conv s3=conv_norm v=- n=ngram_conv" },
+            Case { what: "ngram_embedding of one token of Qwen4", run: Run::Here,
+                   lks: &[Lk::NgramGates { eps: 1e-6 }, Lk::ConcatRows, Lk::NgramConv { gathered: false }], decl: NEW,
+                   call: |b| ngram_model(b, 1).map(|(x, _)| x.tensor()),
+                   line: "ngram_conv p=- d=F32[2048,4,1,1][4,8192,32768,32768] s0=x s1=(concat_rows p=- \
+                          d=F32[2056,10,1,1][4,8224,82240,82240] s0=View(Permute) s1=(ngram_gates p=bd378635 \
+                          d=F32[2056,1,1,1][4,8224,8224,8224] s0=x s1=key s2=value s3=query_norm s4=key_norm v=- \
+                          n=ngram_gates) v=- n=concat_rows) s2=conv s3=conv_norm v=- n=ngram_conv" },
+            Case { what: "ngram_embedding of a chunk of Qwen4", run: Run::Here,
+                   lks: &[Lk::NgramGates { eps: 1e-6 }, Lk::ConcatRows, Lk::NgramConv { gathered: false }], decl: NEW,
+                   call: |b| ngram_model(b, 1027).map(|(x, _)| x.tensor()),
+                   line: "ngram_conv p=- d=F32[2048,4,1027,1][4,8192,32768,33652736] s0=x s1=(concat_rows p=- \
+                          d=F32[2056,1036,1,1][4,8224,8520064,8520064] s0=View(Permute) s1=(ngram_gates p=bd378635 \
+                          d=F32[2056,1027,1,1][4,8224,8446048,8446048] s0=x s1=key s2=value s3=query_norm s4=key_norm \
+                          v=- n=ngram_gates) v=- n=concat_rows) s2=conv s3=conv_norm v=- n=ngram_conv" },
+            Case { what: "ngram_keep, after some of the tokens", run: Run::Here,
+                   lks: &[Lk::Copy],
+                   decl: Decl { eff: &[(1, Eff::Out)], out: Out::Alias(1), dst: DstEff::Full },
+                   call: |b| {
+                       let (_, rows) = ngram_model(b, 11)?;
+                       let window = b.t("after", F32, &[9, 2056]);
+                       ngram_keep(&b.r, &rows, window, 4)
+                   },
+                   line: "copy p=- d=F32[9,2056,1,1][4,36,74016,74016] s0=View(Permute) s1=after v=after+0 n=copy" },
+            Case { what: "ngram_keep, in the window that was read", run: Run::Here,
+                   lks: &[Lk::Copy],
+                   decl: Decl { eff: &[(1, Eff::Out)], out: Out::Alias(1), dst: DstEff::Full },
+                   call: |b| {
+                       let (_, rows) = ngram_model(b, 1027)?;
+                       let window = b.labelled("window");
+                       ngram_keep(&b.r, &rows, window, 1027)
+                   },
+                   line: "copy p=- d=F32[9,2056,1,1][4,36,74016,74016] s0=View(Permute) s1=window v=window+0 n=copy" },
+            Case { what: "ngram_embedding_lanes", run: Run::Here,
+                   lks: &[Lk::NgramGates { eps: 3e-6 }, Lk::KdaWin { entries: 8 }, Lk::NgramConv { gathered: true }],
+                   decl: NEW,
+                   call: |b| unsafe { ngram_lanes(b, 272, 7, 3, 3e-6, 8) },
+                   line: "ngram_conv p=01 d=F32[272,4,7,1][4,1088,4352,30464] s0=x s1=(kda_win p=08 \
+                          d=F32[10,280,7,1][4,40,11200,78400] s0=(ngram_gates p=9c534936 \
+                          d=F32[280,7,1,1][4,1120,7840,7840] s0=x s1=key s2=value s3=query_norm s4=key_norm v=- \
+                          n=ngram_gates) s1=windows s2=desc v=- n=kda_win) s2=conv s3=conv_norm v=- n=ngram_conv" },
+            Case { what: "ngram_embedding_lanes of two lanes of Qwen4", run: Run::Here,
+                   lks: &[Lk::NgramGates { eps: 1e-6 }, Lk::KdaWin { entries: 2 }, Lk::NgramConv { gathered: true }],
+                   decl: NEW,
+                   call: |b| unsafe { ngram_lanes(b, 2048, 8, 2, 1e-6, 2) },
+                   line: "ngram_conv p=01 d=F32[2048,4,8,1][4,8192,32768,262144] s0=x s1=(kda_win p=02 \
+                          d=F32[10,2056,8,1][4,40,82240,657920] s0=(ngram_gates p=bd378635 \
+                          d=F32[2056,8,1,1][4,8224,65792,65792] s0=x s1=key s2=value s3=query_norm s4=key_norm v=- \
+                          n=ngram_gates) s1=windows s2=desc v=- n=kda_win) s2=conv s3=conv_norm v=- n=ngram_conv" },
+            Case { what: "ngram_put", run: Run::Here, lks: &[Lk::KdaPut { entries: 8, state_len: 1, restore: false }],
+                   decl: Decl { eff: &[(0, Eff::OutPart), (1, Eff::Order), (2, Eff::Order)], out: Out::New,
+                                dst: DstEff::Unwritten },
+                   call: |b| unsafe {
+                       let (windows, win) = (b.t("windows", F32, &[9, 24, 3]), b.t("win", F32, &[10, 24, 7]));
+                       let desc = b.t("desc", I32, &[4, 8]);
+                       ngram_put(&b.r, windows, win, desc, 8, None)
+                   },
+                   line: "kda_put p=0800000001 d=F32[1,1,1,1][4,4,4,4] s0=windows s1=win s2=win s3=win s4=desc v=- \
+                          n=ngram_put" },
+            Case { what: "ngram_put of two lanes of Qwen4", run: Run::Here,
+                   lks: &[Lk::KdaPut { entries: 2, state_len: 1, restore: false }],
+                   decl: Decl { eff: &[(0, Eff::OutPart), (1, Eff::Order), (2, Eff::Order)], out: Out::New,
+                                dst: DstEff::Unwritten },
+                   call: |b| unsafe {
+                       let (windows, win) = (b.t("windows", F32, &[9, 2056, 2]), b.t("win", F32, &[10, 2056, 8]));
+                       let desc = b.t("desc", I32, &[4, 8]);
+                       ngram_put(&b.r, windows, win, desc, 2, None)
+                   },
+                   line: "kda_put p=0200000001 d=F32[1,1,1,1][4,4,4,4] s0=windows s1=win s2=win s3=win s4=desc v=- \
+                          n=ngram_put" },
         ]
     }
 
@@ -2376,6 +2480,34 @@ mod lk {
         b.label("gate", gate);
         let (k, v) = (b.t("k", F16, &[512, rows]), b.t("v", F16, &[512, rows]));
         sparse_attn_kv(&b.r, q, gate, k, v, &chosen)
+    }
+
+    /// A stream of `rows` tokens of 4 branches of `d`, and the n-gram embedding's weights
+    fn ngram(b: &mut Tensors, d: i64, rows: i64, eps: f32) -> Result<(Branches, NgramEmbedding), String> {
+        let x = b.t("x", F32, &[d, 4, rows]);
+        let [query_norm, key_norm, conv_norm] =
+            ["query_norm", "key_norm", "conv_norm"].map(|label| b.t(label, F32, &[4 * d]));
+        let conv = b.t("conv", F16, &[4, 4 * d]);
+        Ok((Branches::new(&b.r, x)?, NgramEmbedding::new(&b.r, query_norm, key_norm, conv_norm, conv, eps)?))
+    }
+
+    /// The n-gram embedding of Qwen4 for `rows` tokens of a text, the keys and the values the columns of one product
+    fn ngram_model(b: &mut Tensors, rows: i64) -> Result<(Branches, NgramRows), String> {
+        let (x, w) = ngram(b, 2048, rows, 1e-6)?;
+        let all = b.t("all", F32, &[10240, rows]);
+        let key = b.rows("key", all, &[8192, rows], 40960, 0);
+        let value = b.rows("value", all, &[2048, rows], 40960, 32768);
+        let window = b.t("window", F32, &[9, 2056]);
+        ngram_embedding(&b.r, x, key, value, &w, window)
+    }
+
+    /// The n-gram embedding for `rows` rows of some of `lanes` lanes
+    unsafe fn ngram_lanes(b: &mut Tensors, d: i64, rows: i64, lanes: i64, eps: f32, entries: u32)
+                          -> Result<Tn, String> {
+        let (x, w) = ngram(b, d, rows, eps)?;
+        let (key, value) = (b.t("key", F32, &[4 * d, rows]), b.t("value", F32, &[d, rows]));
+        let (windows, desc) = (b.t("windows", F32, &[9, d + 8, lanes]), b.t("desc", I32, &[4, 8]));
+        ngram_embedding_lanes(&b.r, x, key, value, &w, windows, desc, entries).map(|(x, _)| x.tensor())
     }
 
     /// The output of `used` experts for `rows` tokens, n_embd wide, with the weights of a routing that the case labels
@@ -2568,7 +2700,7 @@ mod lk {
     fn effects_table(builder: &str, lk: &Lk, n: usize) -> (Vec<Eff>, Out<'static>, DstEff) {
         let mut eff = vec![Eff::In; n];
         let out = match (builder, lk) {
-            ("copy", _) => {
+            ("copy", _) | ("ngram_keep", Lk::Copy) => {
                 eff[1] = Eff::Out;
                 (Out::Alias(1), DstEff::Full)
             }
@@ -2576,7 +2708,7 @@ mod lk {
                 eff[0] = Eff::OutPart;
                 (Out::Alias(0), DstEff::Part)
             }
-            ("kda_put", &Lk::KdaPut { restore, .. }) => {
+            ("kda_put" | "ngram_put", &Lk::KdaPut { restore, .. }) => {
                 eff[0] = Eff::OutPart;
                 (eff[1], eff[2]) = if restore { (Eff::OutPart, Eff::In) } else { (Eff::Order, Eff::Order) };
                 (Out::New, DstEff::Unwritten)
@@ -2605,7 +2737,7 @@ mod lk {
                 (eff[5], eff[6]) = (Eff::InOut, Eff::OutPart);
                 (Out::New, DstEff::Part)
             }
-            ("kda_win", _) => (Out::New, DstEff::Part),
+            (_, Lk::KdaWin { .. }) => (Out::New, DstEff::Part),
             (_, Lk::BlockChoice { .. }) => {
                 eff[3] = Eff::Scratch;
                 (Out::New, DstEff::Full)
@@ -2672,8 +2804,10 @@ mod lk {
             if b.r.recorded(node).op != Op::Launch(lk) {
                 wrong.push(format!("not as its Lk: {on}"));
             }
-            // the node the builder returns declares the case's, one it reads first (hc_mix's part, a cast) NEW's
-            let decl = if node == t { case.decl } else { NEW };
+            // the node the builder returns declares the case's, one it reads first (hc_mix's part, a cast) NEW's, but
+            // for the lanes' windows, of which a launch writes the rows that its descriptor names
+            let part = Decl { dst: DstEff::Part, ..NEW };
+            let decl = if node == t { case.decl } else if matches!(lk, Lk::KdaWin { .. }) { part } else { NEW };
             let n = (0..MAX_SRC).rposition(|k| b.r.src(node, k).is_some()).map_or(0, |k| k + 1);
             let mut eff = vec![Eff::In; n];
             for &(k, e) in decl.eff {
@@ -2686,8 +2820,28 @@ mod lk {
             if let Err(e) = recorded_as(&b.r, node, &eff, decl) {
                 wrong.push(format!("{on}, as recorded: {e}"));
             }
+            if let Err(e) = left_apart(&b.r, node, &eff) { wrong.push(format!("{on}: {e}")); }
         }
         if wrong.is_empty() { Ok(()) } else { Err(wrong.join("\n  ")) }
+    }
+
+    /// No source that a launch leaves as it was has a byte of one that it writes: the audit of the effects hashes the
+    /// first before and after the launch, and would call it changed
+    fn left_apart(r: &Rec, node: Tn, eff: &[Eff]) -> Result<(), String> {
+        let span = |k: usize| {
+            let t = r.src(node, k)?;
+            let (root, offs) = match r.mem(t) { Mem::View { root, offs } => (root, offs), _ => (t, 0) };
+            Some((root, offs, offs + r.d(t).checked_nbytes()?))
+        };
+        for (k, _) in eff.iter().enumerate().filter(|(_, e)| !matches!(e, Eff::In | Eff::Order)) {
+            for (j, e) in eff.iter().enumerate().filter(|(_, e)| matches!(e, Eff::In | Eff::Order)) {
+                let (Some(a), Some(b)) = (span(k), span(j)) else { continue };
+                if a.0 == b.0 && a.1 < b.2 && b.1 < a.2 {
+                    return Err(format!("source {j}, {e:?}, has bytes of source {k}, which the launch writes"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The builder a case's name begins with
@@ -2709,7 +2863,7 @@ mod lk {
     /// shown to be enough, each of those listed here with its proof beside its launch
     #[test]
     fn the_unchecked_indices_have_their_rules() {
-        let rules: [(&str, &str); 16] = [
+        let rules: [(&str, &str); 18] = [
             ("embed_q8", "In every run, each of `ids` is a row of `table`: 0 <= id < vocab."),
             ("gather_rows", "In every run, each of `idx` is a row of `x`: 0 <= idx < n."),
             ("set_rows", "In every run, each of `idx` is a row of `a`: 0 <= idx < a's dim 1."),
@@ -2735,6 +2889,11 @@ mod lk {
                                `mask` is −inf."),
             ("sparse_attn_wmma", "In every run, each of `cells` is a row of `kv`: 0 <= cell < `kv`'s dim 1, also \
                                     where `mask` is −inf."),
+            ("ngram_embedding_lanes", "In every run, each of the first `entries` entries of `desc` whose row count is \
+                                         not 0 names a lane of `windows`: 0 <= lane < lanes."),
+            ("ngram_put", "In every run, for each of the first `entries` entries of `desc`, (lane, row0, n, plane0), \
+                             either n = 0 or: - 0 <= lane < the lanes in `windows`; - 0 <= row0 + n − 1 < the rows of \
+                             `win`."),
             ("rows_mean", "In every run, each of `cells` is a row of `x`: 0 <= cell < x's dim 1."),
             ("block_choice", "In every run, each query's slot lies in `cache`: 0 <= `pbase` and `pbase` + `blocks` <= \
                                 the cache's rows."),
@@ -2745,7 +2904,7 @@ mod lk {
                     "l2_norm_add_eps", "layer_norm", "rms_norm_pair", "to_f16", "copy", "cast", "widen", "cont",
                     "concat_rows", "softmax_router", "moe_combine_gated", "gdn_gate", "spread", "gated_residual_read",
                     "gated_residual_mix", "gated_residual_read_blas", "gated_residual_mix_blas",
-                    "gated_residual_write", "rms_norm_rope", "chosen_cells"];
+                    "gated_residual_write", "ngram_embedding", "ngram_keep", "rms_norm_rope", "chosen_cells"];
         let (mut found, mut builders, mut proved) = (Vec::new(), 0, Vec::new());
         for (f, text) in SOURCES.iter().filter(|(f, _)| f.starts_with("ops/")) {
             let mut doc: Vec<&str> = Vec::new();
@@ -2764,7 +2923,7 @@ mod lk {
                 doc.clear();
             }
         }
-        assert_eq!(builders, 67, "the builders read");
+        assert_eq!(builders, 71, "the builders read");
         assert_eq!(proved, safe, "the safe ones");
         assert_eq!(found.iter().map(|(f, _)| *f).collect::<Vec<_>>(), rules.map(|(f, _)| f), "who has a rule");
         for ((f, rule), (_, said)) in found.iter().zip(rules) {
@@ -3327,7 +3486,20 @@ mod lk {
             nb[dim - 1] = n as usize * ty.size();
             b.strided("rows", all, ne, nb)
         }
-        let calls: [(&str, Call); 54] = [
+        // the n-gram embedding of `rows` tokens of `d`, its key's and its value's rows `far` floats apart, 0 where they
+        // are contiguous, the tokens those of one text or of lanes
+        fn embed(b: &mut Tensors, d: i64, rows: i64, far: [i64; 2], lanes: bool) -> Result<Tn, String> {
+            let (x, w) = ngram(b, d, rows, 1e-6)?;
+            let [key, value] = [(4 * d, far[0]), (d, far[1])].map(|(ne, n)| {
+                if n == 0 { b.t("product", F32, &[ne, rows]) } else { apart(b, F32, [ne, rows, 1, 1], 1, n) }
+            });
+            let windows = b.t("windows", F32, &[9, d + 8]);
+            if !lanes { return ngram_embedding(&b.r, x, key, value, &w, windows).map(|(x, _)| x.tensor()); }
+            let desc = b.t("desc", I32, &[4, 8]);
+            // SAFETY: nothing runs it
+            unsafe { ngram_embedding_lanes(&b.r, x, key, value, &w, windows, desc, 1) }.map(|(x, _)| x.tensor())
+        }
+        let calls: [(&str, Call); 58] = [
             ("elem::add: ", |b, n| { let x = b.t("x", F32, &[n]); add(&b.r, x, x) }),
             ("elem::scale: ", |b, n| { let x = b.t("x", F32, &[n]); scale(&b.r, x, 2.0) }),
             ("elem::swiglu: ", |b, n| { let x = b.t("x", F32, &[n]); swiglu(&b.r, x, x, 1.0) }),
@@ -3485,6 +3657,11 @@ mod lk {
                 let (x, w) = stream(b, 16, n / 2 & !7, 1, 1e-6)?;
                 gated_residual_read_blas(&b.r, x, &w).map(|(input, _)| input)
             }),
+            // the n-gram embedding's width, the floats of its tokens' rows, and a key's and a value's stride
+            ("ngram::NgramEmbedding: ", |b, n| embed(b, (n & !31) / 4, 1, [0; 2], true)),
+            ("copy::concat_rows: ", |b, n| embed(b, 8, n / 16, [0; 2], false)),
+            ("ngram::ngram_embedding: ", |b, n| embed(b, 8, 2, [n, 0], false)),
+            ("ngram::ngram_embedding: ", |b, n| embed(b, 8, 2, [0, n], false)),
         ];
         for (i, (what, call)) in calls.into_iter().enumerate() {
             let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
@@ -3495,12 +3672,22 @@ mod lk {
             let steps: Vec<String> = (0..p.tape().ops.len()).flat_map(|op| p.tape().step_lines(op)).collect();
             let few = !steps.is_empty() && !steps.iter().any(|l| l.starts_with("refused"));
             let along_x =
-                [0, 1, 2, 3, 4, 5, 7, 10, 12, 17, 24, 28, 33, 34, 35, 38, 40, 41, 42, 45, 49, 50].contains(&i);
+                [0, 1, 2, 3, 4, 5, 7, 10, 12, 17, 24, 28, 33, 34, 35, 38, 40, 41, 42, 45, 49, 50, 55].contains(&i);
             let refused = steps.iter().any(|l| l.ends_with("threads: more than a launch takes"));
             assert!(if along_x { refused } else { few }, "{i}, {what}{steps:?}");
             let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
             let over = call(&mut b, MOST + 1);
             assert!(over.as_ref().is_err_and(|e| e.starts_with(what)), "{i}, {what}{over:?}");
+        }
+        // the rows of several lanes, of whose windows a launch takes fewer
+        for (rows, what) in [(MOST, None), (MOST + 1, Some("ngram::ngram_embedding_lanes: "))] {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let made = embed(&mut b, 8, rows, [0; 2], true);
+            let as_told = match &made {
+                Ok(_) => what.is_none(),
+                Err(e) => what.is_some_and(|what| e.starts_with(what)),
+            };
+            assert!(as_told, "{rows} rows of lanes: {made:?}");
         }
         let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
         // two rows of 2^32 floats, a float apart: a stride that fits, and a length that does not
@@ -3561,8 +3748,8 @@ mod lk {
         fn four(&self, f: &str) -> [u128; 4] { from_fn(|k| self.fields[format!("{f}{k}").as_str()]) }
 
         /// What the kernels of the safe builders reach, as their text has it (kernels-rs/gpu's elem.rs, norm.rs,
-        /// mmv.rs, kda.rs, residual.rs, sparse.rs and moe.rs): for each pointer the element past its last one; then the
-        /// elements written.
+        /// mmv.rs, kda.rs, residual.rs, ngram.rs, sparse.rs and moe.rs): for each pointer the element past its last
+        /// one; then the elements written.
         /// Of hipBLASLt's product, whose text is not here, it is what the sizes given to it stand for
         fn reach(&self) -> (Vec<(&'static str, u128)>, u128) {
             let v = |field: &str| self.fields[field];
@@ -3669,6 +3856,18 @@ mod lk {
                     assert!(self.block == 256 && (gx - 1) * 256 < d && d <= gx * 256 && gz == 1 && v("row") >= 4);
                     (vec![("x", 4 * all), ("norm", 4 * d), ("gates", 4 * all), ("reads", apart(gy, "row") + 4),
                           ("y", all)], all)
+                }
+                "ngram_gates" => {
+                    let (d, row) = (v("d"), v("d") + 8);
+                    assert!(self.block == 32 && self.lds == 0 && d % 8 == 0 && gx == 4 && gz == 1, "a wave a branch");
+                    (vec![("x", gy * 4 * d), ("key", apart(gy, "s_key") + 4 * d), ("value", apart(gy, "s_value") + d),
+                          ("query_norm", 4 * d), ("key_norm", 4 * d), ("y", gy * row)], gy * row)
+                }
+                "ngram_conv" => {
+                    let (d, all) = (v("d"), gz * 4 * v("d"));
+                    assert!(self.block == 256 && (gx - 1) * 256 < d && d <= gx * 256 && gy == 4);
+                    let win = apart(gz, "s_token") + apart(d + 8, "s_value") + apart(10, "s_position") + 1;
+                    (vec![("x", all), ("win", win), ("conv", 4 * 4 * d), ("norm", 4 * d), ("y", all)], all)
                 }
                 "rms_norm_rope" => {
                     let (n, pairs, all) = (v("ncols"), v("pairs"), gx * gy * v("ncols"));
@@ -3785,6 +3984,12 @@ mod lk {
         GatedResidual::new(r, mixer_of(r, d, rank)?, r.leaf(F16, &[4 * d, 4])?)
     }
 
+    /// And the n-gram embedding's, for branches of `d`
+    fn ngram_of(r: &Rec, d: i64) -> Result<NgramEmbedding, String> {
+        let norm = || r.leaf(F32, &[4 * d]);
+        NgramEmbedding::new(r, norm()?, norm()?, norm()?, r.leaf(F16, &[4, 4 * d])?, 1e-6)
+    }
+
     /// A tensor of `ty` and `ne`, whole or a view, permuted or not, its rows, planes and samples side by side, 8 or
     /// 16 B between them or, one time in eight, at one of `strides`. Err for what the recorder refuses
     fn drawn(r: &Rec, ty: Ty, ne: [i64; 4], strides: &[usize], below: &mut dyn FnMut(usize) -> usize)
@@ -3828,7 +4033,7 @@ mod lk {
         const BYTES: [usize; 16] = [0, 2, 4, 8, 12, 16, 32, 40, 64, 96, 4096, (1 << 34) - 8, (1 << 34) - 4, 1 << 34,
                                     (1 << 34) + 32, usize::MAX - 31];
         type Call = fn(&Rec, &[Tn], i64) -> Result<Tn, String>;
-        let builders: [(&str, Call); 28] = [
+        let builders: [(&str, Call); 30] = [
             ("add", |r, t, _| add(r, t[0], t[1])), ("scale", |r, t, _| scale(r, t[0], 2.0)),
             ("swiglu", |r, t, _| swiglu(r, t[0], t[1], 7.0)),
             ("softmax_rows", |r, t, n| softmax_rows(r, t[0], t[1], 1.0, n)), ("mmv", |r, t, _| mmv(r, t[0], t[1])),
@@ -3886,11 +4091,20 @@ mod lk {
                 let routing = softmax_router(r, r.leaf(F32, &[256, rows])?, used)?;
                 moe_combine_gated(r, t[0], &routing, t[1], t[2])
             }),
+            ("ngram_embedding", |r, t, _| {
+                let w = ngram_of(r, r.d(t[0]).ne[0])?;
+                ngram_embedding(r, Branches::new(r, t[0])?, t[1], t[2], &w, t[3]).map(|(x, _)| x.tensor())
+            }),
+            ("ngram_keep", |r, t, n| {
+                let (w, x) = (ngram_of(r, r.d(t[0]).ne[0])?, Branches::new(r, t[0])?);
+                let (_, rows) = ngram_embedding(r, x, t[1], t[2], &w, t[3])?;
+                ngram_keep(r, &rows, t[3], n)
+            }),
         ];
-        let mut launched = [0; 28];
-        for round in 0..168_000usize {
+        let mut launched = [0; 30];
+        for round in 0..180_000usize {
             let mut below = dice(round);
-            let (which, r) = (round % 28, Rec::new());
+            let (which, r) = (round % 30, Rec::new());
             let ne: [i64; 4] = from_fn(|k| match below(8) {
                 0 if k < 3 => DIMS[below(16)],
                 _ => [1, 2, 3, 4, 6, 8][below(6)],
@@ -3924,6 +4138,11 @@ mod lk {
                 }
                 26 => vec![(F32, [256, ne[1], 1, 1])],
                 27 => vec![(F32, [ne[0], ne[1], ne[2], 1]), (F32, [ne[0], ne[2], 1, 1]), (F32, [1, ne[2], 1, 1])],
+                28 | 29 => {
+                    let d = 8 * ne[0];
+                    vec![(F32, [d, 4, ne[1], 1]), (F32, [4 * d, ne[1], 1, 1]), (F32, [d, ne[1], 1, 1]),
+                         (F32, [9, d + 8, 1, 1])]
+                }
                 _ => vec![(F32, [ne[0], ne[1], 1, 1]), (F32, [ne[0], ne[2], 1, 1])],
             };
             let mut made: Vec<Tn> = Vec::new();
@@ -3950,7 +4169,8 @@ mod lk {
                     for (pointer, end) in reached {
                         let (slot, offs) = launch.place(pointer);
                         // the output's rows after a's, no other pointer's
-                        assert!(offs == 0 || (name, pointer) == ("concat_rows", "y"), "{name}'s {pointer}: {line}");
+                        let after = (op.lk.name(), pointer) == ("concat_rows", "y");
+                        assert!(offs == 0 || after, "{name}'s {pointer}: {line}");
                         let T { ty, ne, nb, .. } = if slot == 1 { to } else { from[slot - 2] };
                         let d = Desc { ty, ne, nb };
                         let have = d.checked_nbytes().expect("an extent that fits") as u128;
@@ -4795,9 +5015,42 @@ mod lk {
         let routed = [(F32, [256, 5, 1, 1], Rows([1028, 5140, 5140])), plain(F32, [16, 4, 5, 1]),
                       plain(F32, [16, 5, 1, 1]), (F32, [1, 5, 1, 1], Rows([1028, 5140, 5140]))];
         let mixture: Call = |r, t| moe_combine_gated(r, t[1], &softmax_router(r, t[0], 4)?, t[2], t[3]);
+        // the n-gram embedding of 6 tokens, d 16: the stream, key, value, the window read, the three norms, conv, the
+        // window stored; then windows of 3 lanes, those of 7 rows, and a descriptor
+        let ngrams = [plain(F32, [16, 4, 6, 1]), plain(F32, [64, 6, 1, 1]), plain(F32, [16, 6, 1, 1]),
+                      plain(F32, [9, 24, 1, 1]), plain(F32, [64, 1, 1, 1]), plain(F32, [64, 1, 1, 1]),
+                      plain(F32, [64, 1, 1, 1]), plain(F16, [4, 64, 1, 1]), plain(F32, [9, 24, 1, 1]),
+                      plain(F32, [9, 24, 3, 1]), plain(F32, [10, 24, 7, 1]), plain(I32, [4, 8, 1, 1])];
+        let embedded: Call = |r, t| {
+            let (x, w) = (Branches::new(r, t[0])?, NgramEmbedding::new(r, t[4], t[5], t[6], t[7], 1e-6)?);
+            let (_, rows) = ngram_embedding(r, x, t[1], t[2], &w, t[3])?;
+            ngram_keep(r, &rows, t[8], 6)
+        };
+        let in_lanes: Call = |r, t| unsafe {
+            let (x, w) = (Branches::new(r, t[0])?, NgramEmbedding::new(r, t[4], t[5], t[6], t[7], 1e-6)?);
+            ngram_embedding_lanes(r, x, t[1], t[2], &w, t[9], t[11], 3).map(|(x, _)| x.tensor())
+        };
+        let put: Call = |r, t| unsafe { ngram_put(r, t[9], t[10], t[11], 3, None) };
+        // the key and the value, in rows that may lie apart, and a stream of another d or of more or fewer tokens
+        let products = |ty: Ty| {
+            let apart = |&(k, (of, _, how)): &(usize, Tensor)| !(of == F32 && matches!(how, Rows(_))) || k > 2;
+            let streams = [[32, 4, 6, 1], [8, 4, 6, 1], [16, 4, 5, 1], [16, 4, 7, 1]].map(|ne| (0, plain(F32, ne)));
+            let uneven = [(1, (F32, ngrams[1].1, Rows([258, 1548, 1548]))),
+                          (2, (F32, ngrams[2].1, Rows([66, 396, 396])))];
+            let all = [near(1, ngrams[1], ty), near(2, ngrams[2], ty), uneven.to_vec(), streams.to_vec()].concat();
+            all.into_iter().filter(|t| t.0 == 0 || matches!(t.1.2, Rows([a, ..]) if a % 4 != 0) || apart(t))
+                .collect::<Vec<_>>()
+        };
+        // windows of any number of lanes, and of any number of rows
+        let many = |k: usize, ty: Ty| {
+            near(k, ngrams[k], ty).into_iter()
+                .filter(|&(_, (of, ne, how))| !(of == F32 && matches!(how, Packed) && ne[..2] == ngrams[k].1[..2]
+                                                && ne[3] == 1)).collect::<Vec<_>>()
+        };
         // one of `sparse`'s, of another type, more or fewer along each of its dims, and not contiguous
-        let others = |k: usize, ty: Ty| {
-            let (of, ne, _) = sparse[k];
+        let others = |k: usize, ty: Ty| near(k, sparse[k], ty);
+        fn near(k: usize, (of, ne, _): Tensor, ty: Ty) -> Vec<(usize, Tensor)> {
+            let plain = |ty, ne: [i64; 4]| (ty, ne, Packed);
             let mut all = vec![(k, plain(ty, ne)), (k, plain(I16, ne))];
             for dim in 0..4 {
                 for by in [-1, 1] {
@@ -4811,8 +5064,8 @@ mod lk {
             if ne[1] > 1 { all.push((k, (of, ne, Rows(far)))); }
             all.push((k, (of, ne, Steps([2 * size, 1 << 12, 1 << 18]))));
             all
-        };
-        let tables: [Table; 40] = [
+        }
+        let tables: [Table; 45] = [
             ("copy::to_f16: ", |r, t| to_f16(r, t[0]), &[x],
              &[&[(0, plain(I32, x.1)), (0, half), (0, plain(F32, [8, 6, 2, 2]))][..], &cut(0)].concat()),
             ("copy::copy: ", |r, t| copy(r, t[0], t[1]), &[x, other],
@@ -4913,6 +5166,16 @@ mod lk {
                (5, plain(F32, [16, 7, 1, 1])), (5, plain(F32, [17, 6, 1, 1])), (5, plain(F32, [32, 3, 1, 1])),
                (5, plain(F32, [8, 12, 1, 1])), (5, (F32, site[5].1, Rows([68, 408, 408]))),
                (5, (F32, site[5].1, Steps([8, 128, 768])))]),
+            ("ngram::NgramEmbedding: ", embedded, &ngrams,
+             &[near(4, ngrams[4], F16), near(5, ngrams[5], F16), near(6, ngrams[6], F16), near(7, ngrams[7], F32)]
+                 .concat()),
+            ("ngram::ngram_embedding: ", embedded, &ngrams, &[products(F16), near(3, ngrams[3], F16)].concat()),
+            ("ngram::ngram_keep: ", embedded, &ngrams, &near(8, ngrams[8], F16)),
+            ("ngram::ngram_embedding_lanes: ", in_lanes, &ngrams, &[products(I32), many(9, F16)].concat()),
+            ("ngram::ngram_put: ", put, &ngrams,
+             &[many(9, F16), many(10, F16),
+               // a descriptor of more dims has the same entries first
+               near(11, ngrams[11], F32).into_iter().filter(|t| t.1.1[2] * t.1.1[3] == 1).collect()].concat()),
             ("sparse::NormRope: ", rope, &turned,
              &[(1, plain(F16, w.1)), (1, plain(I32, w.1)), (1, plain(F32, [7, 1, 1, 1])), (1, plain(F32, [0, 1, 1, 1])),
                (1, plain(F32, [8, 2, 1, 1])), (1, apart), (2, plain(F16, [4, 1, 1, 1])), (2, plain(I32, [4, 1, 1, 1])),
@@ -5030,6 +5293,48 @@ mod lk {
         for (eps, builds) in [(1e-6, true), (0.0, false), (-1e-6, false), (f32::NAN, false), (f32::INFINITY, false)] {
             let t = |ne: &[i64]| r.leaf(F16, ne).expect("a leaf");
             assert_eq!(Mixer::new(&r, t(&[64]), t(&[64, 16]), t(&[16, 64]), eps).is_ok(), builds, "eps {eps}");
+            let norm = || leaf(&[64]);
+            let made = NgramEmbedding::new(&r, norm(), norm(), norm(), t(&[4, 64]), eps);
+            assert_eq!(made.is_ok(), builds, "an n-gram embedding's eps {eps}");
+        }
+        for (d, builds) in [(8, true), (24, true), (12, false), (4, false), (17, false), (0, false)] {
+            assert_eq!(ngram_of(&r, d).is_ok(), builds, "an n-gram embedding of {d}");
+        }
+        // the window after none of 6 tokens, after all of them, and after tokens that are not there
+        let ngrams = ngrams.map(|t| tensor(&r, t).expect("a tensor"));
+        let x = || Branches::new(&r, ngrams[0]).expect("a stream");
+        let w = ngram_of(&r, 16).expect("weights");
+        let (_, rows) = ngram_embedding(&r, x(), ngrams[1], ngrams[2], &w, ngrams[3]).expect("6 tokens");
+        for (end, builds) in [(0, true), (1, true), (6, true), (7, false), (-1, false), (i64::MIN, false),
+                              (i64::MAX, false)] {
+            match ngram_keep(&r, &rows, ngrams[8], end) {
+                Ok(_) => assert!(builds, "the window after {end} of 6 tokens"),
+                Err(e) => assert!(!builds && e == format!("ngram::ngram_keep: after {end} of 6 tokens"), "{end}: {e}"),
+            }
+        }
+        // a stream and a value of one d, with weights and a key of another
+        for d in [8, 32] {
+            let made = ngram_embedding(&r, Branches::new(&r, leaf(&[d, 4, 6])).expect("a stream"), ngrams[1],
+                                       leaf(&[d, 6]), &w, ngrams[3]);
+            assert!(made.is_err_and(|e| e.starts_with("ngram::ngram_embedding: a stream [16, 4, rows]")), "d {d}");
+        }
+        for (entries, builds) in [(1, true), (8, true), (0, false), (9, false)] {
+            // SAFETY: nothing runs them
+            let made = unsafe {
+                [ngram_embedding_lanes(&r, x(), ngrams[1], ngrams[2], &w, ngrams[9], ngrams[11], entries).is_ok(),
+                 ngram_put(&r, ngrams[9], ngrams[10], ngrams[11], entries, None).is_ok()]
+            };
+            assert_eq!(made, [builds; 2], "{entries} entries");
+        }
+        // the windows of no lanes
+        let none = leaf(&[9, 24, 0]);
+        // SAFETY: nothing runs them
+        let made = unsafe {
+            [ngram_embedding_lanes(&r, x(), ngrams[1], ngrams[2], &w, none, ngrams[11], 1).map(|_| ()),
+             ngram_put(&r, none, ngrams[10], ngrams[11], 1, None).map(|_| ())]
+        };
+        for made in made {
+            assert!(made.as_ref().is_err_and(|e| e.contains("windows F32 [9, 24, lanes]")), "{made:?}");
         }
     }
 
@@ -5082,6 +5387,165 @@ mod lk {
             assert_eq!(read(&a, x, &w(&a)), Err(refused(what)));
             assert_eq!(read(&a, stream(&a), &weights), Err(refused(what)));
             assert_eq!(write(&a, before, out(&a)), Err(refused("gated_residual_write")));
+        }
+    }
+
+    /// The n-gram embedding takes a stream and weights of its own recording alone, and `ngram_keep` rows of it
+    #[test]
+    fn an_ngram_embedding_stays_in_its_recording() {
+        let refused = |what: &str| format!("ngram::{what}: weights, a Gu, a stream or a choice of another recording, \
+                                            or of this Rec before it was cleared");
+        let leaf = |r: &Rec, ne: &[i64]| r.leaf(F32, ne).expect("a leaf");
+        let stream = |r: &Rec| Branches::new(r, leaf(r, &[16, 4, 3])).expect("a stream");
+        let w = |r: &Rec| ngram_of(r, 16).expect("weights");
+        let text = |r: &Rec, x, w: &NgramEmbedding| {
+            ngram_embedding(r, x, leaf(r, &[64, 3]), leaf(r, &[16, 3]), w, leaf(r, &[9, 24]))
+        };
+        let lanes = |r: &Rec, x, w: &NgramEmbedding| {
+            let desc = r.leaf(I32, &[4, 8]).expect("a leaf");
+            // SAFETY: nothing runs it
+            unsafe { ngram_embedding_lanes(r, x, leaf(r, &[64, 3]), leaf(r, &[16, 3]), w, leaf(r, &[9, 24]), desc, 1) }
+        };
+        let both = |r: &Rec, [x, y]: [Branches; 2], w: &NgramEmbedding| {
+            [text(r, x, w).map(|_| ()), lanes(r, y, w).map(|_| ())]
+        };
+        let streams = |r: &Rec| [stream(r), stream(r)];
+        let refusals = || [refused("ngram_embedding"), refused("ngram_embedding_lanes")].map(Err);
+        let keep = |r: &Rec, rows: &NgramRows| ngram_keep(r, rows, leaf(r, &[9, 24]), 3).map(|_| ());
+        let rows = |r: &Rec| text(r, stream(r), &w(r)).expect("3 tokens").1;
+        let (a, b) = (Rec::new(), Rec::new());
+        assert_eq!((both(&a, streams(&a), &w(&a)), keep(&a, &rows(&a))), ([Ok(()), Ok(())], Ok(())));
+        assert_eq!(both(&a, streams(&b), &w(&a)), refusals());
+        assert_eq!(both(&a, streams(&a), &w(&b)), refusals());
+        assert_eq!(keep(&a, &rows(&b)), Err(refused("ngram_keep")));
+        // after a clear, with as many tensors at the same places as before it
+        let (x, weights, before) = (streams(&a), w(&a), rows(&a));
+        a.clear();
+        let _ = (streams(&a), w(&a), rows(&a));
+        assert_eq!(both(&a, x, &w(&a)), refusals());
+        assert_eq!(both(&a, streams(&a), &weights), refusals());
+        assert_eq!(keep(&a, &before), Err(refused("ngram_keep")));
+    }
+
+    /// The launchers of the gates and of the convolution at their sizes: a wave for each branch of a token, a block for
+    /// each 256 values of one. They refuse a size of none, and the gates a width that is not whole chunks
+    #[test]
+    fn an_ngram_embedding_is_launched_by_its_tokens() {
+        let (f, h) = (without_provenance_mut::<f32>(64), without_provenance_mut::<u16>(64));
+        let text = |made: Result<Dispatch, String>| Step::Kernel(made.expect("a launch")).text();
+        let gates = |d, nt| kernels::ngram_gates(f, f, f, [f, f], f, d, nt, [4 * d, d], 1e-6);
+        let conv = |d, nt| kernels::ngram_conv(f, f, h, f, f, d, nt, [d + 8, 1, d + 8]);
+        for (d, nt, groups) in [(8, 1, 1), (256, 3, 1), (264, 1, 2), (2048, 2048, 8)] {
+            let (a, b) = (text(gates(d, nt)), text(conv(d, nt)));
+            assert!(a.starts_with(&format!("ngram_gates grid 4x{nt}x1 block 32 lds 0 ")), "{a}");
+            assert!(b.starts_with(&format!("ngram_conv grid {groups}x4x{nt} block 256 lds 0 ")), "{b}");
+        }
+        for (d, nt) in [(0, 1), (8, 0), (12, 1)] {
+            assert!(gates(d, nt).is_err_and(|e| e.starts_with("ngram_gates: ")), "{d} {nt}");
+        }
+        for (d, nt) in [(0, 1), (8, 0)] {
+            assert!(conv(d, nt).is_err_and(|e| e.starts_with("ngram_conv: ")), "{d} {nt}");
+        }
+    }
+
+    /// The n-gram embedding of 11 tokens of a text, then the window they leave, in the place of the one they read: that
+    /// read comes first. The window after the first 4 is the 9 rows that end with the 4th
+    #[test]
+    fn a_text_s_window_is_stored_after_it_is_read() {
+        for end in [0, 4, 11] {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let (x, rows) = ngram_model(&mut b, 11).expect("11 tokens");
+            let kept = ngram_keep(&b.r, &rows, b.labelled("window"), end).expect("a window");
+            b.r.sink(x.tensor());
+            b.r.sink(kept);
+            let mut p = Planned::default();
+            b.r.finish(None, &mut p).expect("a plan");
+            passed_as_declared(&b.r, &p).expect("as declared");
+            let ops = &p.tape().ops;
+            let names: Vec<&str> = ops.iter().map(|op| op.lk.name()).collect();
+            assert_eq!(names, ["ngram_gates", "concat_rows", "ngram_conv", "copy"]);
+            // the copy reads the rows that concat_rows made of the window and the gates' rows
+            let of = |op: usize, k: usize| p.tape().tensors[ops[op].srcs[k] as usize];
+            assert_eq!((of(3, 0).root, of(3, 0).offs), (ops[1].dst, 4 * 2056 * end as usize), "after {end}");
+            assert_eq!((of(1, 0).root, ops[1].srcs[1], ops[2].srcs[1]), (of(3, 1).root, ops[0].dst, ops[1].dst));
+        }
+    }
+
+    /// A text in two calls of one recording: the second reads the window that `ngram_keep` gives, so its read comes
+    /// after the first call's store, which needs no sink then. A store without a reader and a sink is not in the plan
+    #[test]
+    fn a_text_s_next_tokens_read_the_stored_window() {
+        for reads in [true, false] {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let (first, rows) = ngram_model(&mut b, 11).expect("11 tokens");
+            let kept = ngram_keep(&b.r, &rows, b.labelled("window"), 11).expect("a window");
+            b.r.sink(first.tensor());
+            if reads {
+                let w = ngram_of(&b.r, 2048).expect("weights");
+                let leaf = |ne: &[i64]| b.r.leaf(F32, ne).expect("a leaf");
+                let (x, key, value) = (leaf(&[2048, 4, 2]), leaf(&[8192, 2]), leaf(&[2048, 2]));
+                let x = Branches::new(&b.r, x).expect("a stream");
+                let (next, _) = ngram_embedding(&b.r, x, key, value, &w, kept).expect("2 tokens");
+                b.r.sink(next.tensor());
+            }
+            let mut p = Planned::default();
+            b.r.finish(None, &mut p).expect("a plan");
+            passed_as_declared(&b.r, &p).expect("as declared");
+            let names: Vec<&str> = p.tape().ops.iter().map(|op| op.lk.name()).collect();
+            let call = ["ngram_gates", "concat_rows", "ngram_conv"];
+            if !reads { assert_eq!(names, call); continue; }
+            assert_eq!(names.len(), 2 * call.len() + 1, "{names:?}");
+            let store = names.iter().position(|&name| name == "copy").expect("a store");
+            let read = names.iter().rposition(|&name| name == "concat_rows").expect("a read");
+            assert!(store < read, "{names:?}");
+        }
+    }
+
+    /// A round of lanes: 5 rows of them, whose windows come from `kda_win` and go back by `kda_put`, after they are
+    /// read. Then a plan that takes the lanes back to fewer of their rows, from the windows of the round
+    #[test]
+    fn the_lanes_windows_are_stored_after_they_are_read() {
+        let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+        let (x, w) = ngram(&mut b, 2048, 5, 1e-6).expect("a stream");
+        let (key, value) = (b.t("key", F32, &[8192, 5]), b.t("value", F32, &[2048, 5]));
+        let (windows, desc) = (b.t("windows", F32, &[9, 2056, 3]), b.t("desc", I32, &[4, 8]));
+        // SAFETY: nothing runs them
+        let (x, win) = unsafe { ngram_embedding_lanes(&b.r, x, key, value, &w, windows, desc, 2) }.expect("5 rows");
+        let put = unsafe { ngram_put(&b.r, windows, win, desc, 2, None) }.expect("a put");
+        b.r.sink(x.tensor());
+        b.r.sink(put);
+        let mut p = Planned::default();
+        b.r.finish(None, &mut p).expect("a plan");
+        passed_as_declared(&b.r, &p).expect("as declared");
+        let ops = &p.tape().ops;
+        let names: Vec<&str> = ops.iter().map(|op| op.lk.name()).collect();
+        assert_eq!(names, ["ngram_gates", "kda_win", "ngram_conv", "kda_put"]);
+        let (gates, gathered, conv, put) = (&ops[0], &ops[1], &ops[2], &ops[3]);
+        assert_eq!((gathered.srcs[0], conv.srcs[1], put.srcs[3]), (gates.dst, gathered.dst, gathered.dst));
+        assert_eq!((put.srcs[0], put.srcs[4]), (gathered.srcs[1], gathered.srcs[2]), "the windows, the descriptor");
+
+        let (r, from) = (Rec::new(), PlanId::next());
+        let ext = |at: usize, ty: Ty, ne: &[i64]| {
+            let place = DevPtr(NonZeroU64::new(at as u64).expect("a place"));
+            Ext::fixture(ExtKey(at), Desc::new(ty, ne), place, Name::new(""))
+        };
+        let (windows, desc) = (r.external(&ext(1 << 40, F32, &[9, 2056, 3])), r.external(&ext(1 << 41, I32, &[4, 8])));
+        let win = r.import(&Import { from, key: ExtKey(1), d: Desc::new(F32, &[10, 2056, 5]), offs: 1 << 28,
+                                     name: Name::new("") });
+        // SAFETY: as above
+        let put = unsafe { ngram_put(&r, windows, win, desc, 2, Some(&ext(1 << 42, F32, &[1]))) }.expect("a put");
+        let mut p = Planned::default();
+        r.finish_ordered(&[put], from, &mut p).expect("an ordered plan");
+        let held = passed_as_declared(&r, &p).and_then(|_| digests(&r, "", &mut p, 0, Some(1 << 44)));
+        held.unwrap_or_else(|e| panic!("{e}"));
+        for at in [1 << 45, 1 << 44] {
+            p.resolve(0, Some(at)).expect("linked");
+            // SAFETY: tapped runs nothing
+            let (ran, steps) = tapped(|| unsafe { p.tape().run(null_mut()) });
+            let [Step::Kernel(put)] = &steps[..] else { panic!("{} steps", steps.len()) };
+            let to: Vec<usize> = put.pointers().map(|(_, to)| to).collect();
+            let win = at + (1 << 28);
+            assert_eq!((ran, to), (Ok(()), vec![1 << 40, win, win, win, 1 << 41]), "a producer at {at:#x}");
         }
     }
 

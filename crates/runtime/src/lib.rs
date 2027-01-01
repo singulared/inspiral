@@ -71,7 +71,7 @@ pub mod registry;
 
 /// The runtime's sources, this file first: the instruments' (capture.rs, corpus.rs, registry.rs) are read apart.
 #[cfg(test)]
-pub(crate) const SOURCES: [(&str, &str); 32] = [
+pub(crate) const SOURCES: [(&str, &str); 33] = [
     ("lib.rs", include_str!("lib.rs")), ("hip.rs", include_str!("hip.rs")), ("mem.rs", include_str!("mem.rs")),
     ("kernels.rs", include_str!("kernels.rs")),
     ("funnel.rs", include_str!("funnel.rs")), ("legacy.rs", include_str!("legacy.rs")),
@@ -89,7 +89,7 @@ pub(crate) const SOURCES: [(&str, &str); 32] = [
     ("ops/kda.rs", include_str!("ops/kda.rs")),
     ("ops/lid.rs", include_str!("ops/lid.rs")), ("ops/dsa.rs", include_str!("ops/dsa.rs")),
     ("ops/hc.rs", include_str!("ops/hc.rs")), ("ops/residual.rs", include_str!("ops/residual.rs")),
-    ("ops/sparse.rs", include_str!("ops/sparse.rs")),
+    ("ops/ngram.rs", include_str!("ops/ngram.rs")), ("ops/sparse.rs", include_str!("ops/sparse.rs")),
     ("ops/blas.rs", include_str!("ops/blas.rs")),
 ];
 
@@ -438,7 +438,7 @@ pub(crate) mod tests {
         let lowered: Vec<&str> = ops.split("\npub fn ").skip(1)
             .filter(|f| f.split_once('(').is_some_and(|(_, args)| args.starts_with("sink: Sink, ")))
             .map(|f| f.split("\n}\n").next().unwrap_or(f)).collect();
-        assert_eq!(lowered.len(), 67, "ops.rs's launches");
+        assert_eq!(lowered.len(), 69, "ops.rs's launches");
         for f in &lowered {
             let lowers = ["lower_into(sink, ", "lower_noted(sink, ", "lower_blas(sink, "].iter().any(|l| f.contains(l));
             assert!(holding(f, "unsafe").is_empty() && lowers, "a lowered launch: {f}");
@@ -523,6 +523,7 @@ pub(crate) mod tests {
                            ("ops/elem.rs", "scale"), ("ops/elem.rs", "mmv"), ("ops/elem.rs", "softmax_rows"),
                            ("ops/elem.rs", "swiglu"), ("ops/kda.rs", "gdn_gate"),
                            ("ops/moe.rs", "softmax_router"), ("ops/moe.rs", "moe_combine_gated"),
+                           ("ops/ngram.rs", "gated"), ("ops/ngram.rs", "convolved"),
                            ("ops/norm.rs", "rms_norm_node"), ("ops/norm.rs", "l2_norm_node"),
                            ("ops/norm.rs", "layer_norm"), ("ops/norm.rs", "rms_norm_pair"),
                            ("ops/residual.rs", "spread"), ("ops/residual.rs", "gated_residual_write"),

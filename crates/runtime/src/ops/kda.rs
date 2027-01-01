@@ -127,13 +127,13 @@ pub unsafe fn kda_keep(ctx: &Rec, qkv: Tn, state: Tn, after: Tn, end: i64) -> Re
 }
 
 /// A layer's KDA descriptor as a tensor: I32 `[4, 8]`, an entry a column -- (lane, first row, rows, first plane).
-fn kda_desc_ok(desc: &Desc) -> bool {
+pub(super) fn desc_ok(desc: &Desc) -> bool {
     use inspiral_kernel_abi::kda_scan::{DESC, ENTRIES};
     desc.ty == Ty::I32 && desc.ne[0] == DESC as i64 && desc.ne[1] == ENTRIES as i64 && desc.contiguous()
 }
 
 /// The entries a node launches: at least one, at most the descriptor's eight.
-fn kda_entries_ok(entries: u32) -> Result<(), String> {
+pub(super) fn entries_ok(entries: u32) -> Result<(), String> {
     if (1..=inspiral_kernel_abi::kda_scan::ENTRIES as u32).contains(&entries) { Ok(()) } else { Err(format!("a KDA node of {entries} descriptor entries: 1 to 8")) }
 }
 
@@ -145,11 +145,11 @@ fn kda_entries_ok(entries: u32) -> Result<(), String> {
 /// In every run, each of those entries of `desc` whose row count is not 0 names a lane of `win`: 0 <= lane < lanes. The
 /// kernel reads the lane's window and does not check it. It takes no row past `rows`, whatever the entry says.
 pub unsafe fn kda_win(ctx: &Rec, qkv: Tn, win: Tn, desc: Tn, entries: u32) -> Result<Tn, String> {
-    kda_entries_ok(entries)?;
+    entries_ok(entries)?;
     let f = Ty::F32;
     let (dqkv, dwin, ddesc) = (ctx.d(qkv), ctx.d(win), ctx.d(desc));
     let ok = dqkv.ty == f && dwin.ty == f && dqkv.ne[2] == 1 && dqkv.ne[3] == 1 && dwin.ne[1] == dqkv.ne[0]
-        && dwin.ne[0] >= 1 && kda_desc_ok(&ddesc) && dqkv.contiguous() && dwin.contiguous();
+        && dwin.ne[0] >= 1 && desc_ok(&ddesc) && dqkv.contiguous() && dwin.contiguous();
     if !ok { return Err("kda::kda_win: qkv F32 [chans, rows], win F32 [d_conv - 1, chans, lanes], desc I32 [4, 8], all contiguous".into()); }
     ctx.node(Lk::KdaWin { entries }, Ty::F32, &[dwin.ne[0] + 1, dqkv.ne[0], dqkv.ne[1]], &ins(&[qkv, win, desc]),
              Out::New, DstEff::Part, "kda_win")
@@ -172,7 +172,7 @@ pub unsafe fn kda_win(ctx: &Rec, qkv: Tn, win: Tn, desc: Tn, entries: u32) -> Re
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn kda_scan(ctx: &Rec, q: Tn, k: Tn, v: Tn, g: Tn, beta: Tn, state: Tn, planes: Tn, desc: Tn, entries: u32,
                        layer: u32, variant: u32) -> Result<Tn, String> {
-    kda_entries_ok(entries)?;
+    entries_ok(entries)?;
     use inspiral_kernel_abi::kda_scan::HEAD_DIM;
     let f = Ty::F32;
     let (dq, dv, dbeta) = (ctx.d(q), ctx.d(v), ctx.d(beta));
@@ -189,7 +189,7 @@ pub unsafe fn kda_scan(ctx: &Rec, q: Tn, k: Tn, v: Tn, g: Tn, beta: Tn, state: T
         && [q, k, g, beta, state, planes].iter().all(|&t| ctx.d(t).contiguous())
         && dv.nb[0] == 4 && dv.nb[1] == 4 * s as usize && dv.nb[2] % 4 == 0
         && dbeta.ty == f && dbeta.nelements() == h * rows
-        && states(&dstate) && states(&dplanes) && kda_desc_ok(&ddesc);
+        && states(&dstate) && states(&dplanes) && desc_ok(&ddesc);
     if !ok {
         return Err(format!("kda::kda_scan: q, k, v, g F32 [{HEAD_DIM}, H >= 1, rows], beta H*rows, state and planes \
                             whole states of {HEAD_DIM}*{HEAD_DIM}*H, desc I32 [4, 8]"));
@@ -215,12 +215,12 @@ pub unsafe fn kda_scan(ctx: &Rec, q: Tn, k: Tn, v: Tn, g: Tn, beta: Tn, state: T
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn kda_put(ctx: &Rec, win: Tn, state: Tn, planes: Tn, conv_in: Tn, desc: Tn, entries: u32, state_len: u32,
                       restore: bool, sink: Option<&Ext>) -> Result<Tn, String> {
-    kda_entries_ok(entries)?;
+    entries_ok(entries)?;
     let f = Ty::F32;
     let (dwin, dstate, dplanes) = (ctx.d(win), ctx.d(state), ctx.d(planes));
     let (dconv_in, ddesc) = (ctx.d(conv_in), ctx.d(desc));
     let ok = [win, state, planes, conv_in].iter().all(|&t| { let t = ctx.d(t); t.ty == f && t.contiguous() })
-        && dconv_in.ne[0] == dwin.ne[0] + 1 && dconv_in.ne[1] == dwin.ne[1] && kda_desc_ok(&ddesc)
+        && dconv_in.ne[0] == dwin.ne[0] + 1 && dconv_in.ne[1] == dwin.ne[1] && desc_ok(&ddesc)
         && state_len > 0 && dstate.nelements() % state_len as i64 == 0
         && dplanes.nelements() % state_len as i64 == 0;
     if !ok { return Err("kda::kda_put: win [d_conv - 1, chans, lanes], conv_in [d_conv, chans, rows], state and planes whole states, desc I32 [4, 8]".into()); }

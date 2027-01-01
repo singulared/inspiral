@@ -1026,6 +1026,36 @@ pub fn gated_residual_gates(x: *const f32, norm: *const u16, gates: *const f32, 
     Dispatch::new(KernelId::gated_residual_gates, geom, &args, "gated_residual_gates")
 }
 
+/// The n-gram embedding's gates, `norms` the query's and the key's: y a packed row for each of `nt` tokens (see
+/// `abi::ngram_embedding`). `strides`, in floats, are from a token's key to the next and from a token's value to the
+/// next.
+#[allow(clippy::too_many_arguments)]
+pub fn ngram_gates(x: *const f32, key: *const f32, value: *const f32, norms: [*const f32; 2], y: *mut f32, d: u32,
+                   nt: u32, strides: [u32; 2], eps: f32) -> Result<Dispatch, String> {
+    use abi::ngram_embedding::{BRANCHES, CHUNK, GATES_BLOCK, LDS_BYTES};
+    if d == 0 || nt == 0 || d % CHUNK != 0 { return Err(format!("ngram_gates: {nt} tokens of {d}")); }
+    let geom = Geom { grid: [BRANCHES, nt, 1], block: GATES_BLOCK, lds: LDS_BYTES };
+    let ([query_norm, key_norm], [s_key, s_value]) = (norms, strides);
+    let args = k::ngram_gates::Args { x: In(x), key: In(key), value: In(value), query_norm: In(query_norm),
+                                      key_norm: In(key_norm), y: Out(y), d, s_key, s_value, eps };
+    Dispatch::new(KernelId::ngram_gates, geom, &args, "ngram_gates")
+}
+
+/// The stream after the n-gram embedding, y [d, BRANCHES, nt], from the stream x and the tokens' windows of packed rows
+/// (see `abi::ngram_embedding`). `strides`, in floats, are win's from a position to the next, from a value to the next
+/// and from a token to the next.
+#[allow(clippy::too_many_arguments)]
+pub fn ngram_conv(x: *const f32, win: *const f32, conv: *const u16, norm: *const f32, y: *mut f32, d: u32, nt: u32,
+                  strides: [u32; 3]) -> Result<Dispatch, String> {
+    use abi::ngram_embedding::{BRANCHES, CONV_BLOCK, LDS_BYTES};
+    if d == 0 || nt == 0 { return Err(format!("ngram_conv: {nt} tokens of {d}")); }
+    let geom = Geom { grid: [d.div_ceil(CONV_BLOCK), BRANCHES, nt], block: CONV_BLOCK, lds: LDS_BYTES };
+    let [s_position, s_value, s_token] = strides;
+    let args = k::ngram_conv::Args { x: In(x), win: In(win), conv: In(conv.cast()), norm: In(norm), y: Out(y), d,
+                                     s_position, s_value, s_token };
+    Dispatch::new(KernelId::ngram_conv, geom, &args, "ngram_conv")
+}
+
 /// Each of `heads` heads' vectors of `rows` rows, y [ncols, heads, rows], normed and its first 2 · pairs values rotated
 /// at the row's position (see `abi::rms_norm_rope`). `strides`, in floats, are x's from a head to the next and from a
 /// row to the next.

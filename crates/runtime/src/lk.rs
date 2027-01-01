@@ -66,6 +66,9 @@ pub enum Lk {
     GatedResidualWide,
     GatedResidualLow,
     GatedResidualGates,
+    NgramGates { eps: f32 },
+    /// its tokens' windows `gathered`, or one row of them all
+    NgramConv { gathered: bool },
     GdnGate { head_dim: u32 },
     GdnScan { kslots: u32 },
     IndexerPool,
@@ -171,6 +174,8 @@ impl Lk {
             Lk::GatedResidualWide => lower!(gated_residual_wide),
             Lk::GatedResidualLow => lower!(gated_residual_low),
             Lk::GatedResidualGates => lower!(gated_residual_gates),
+            Lk::NgramGates { .. } => lower!(ngram_gates),
+            Lk::NgramConv { .. } => lower!(ngram_conv),
             Lk::GdnGate { .. } => lower!(gdn_gate),
             Lk::GdnScan { .. } => lower!(gdn_scan),
             Lk::IndexerPool => lower!(indexer_pool),
@@ -215,7 +220,8 @@ impl Lk {
             }
             Lk::RmsNorm { eps } | Lk::L2Norm { eps } | Lk::L2NormAddEps { eps } | Lk::LayerNorm { eps }
             | Lk::RmsNormPair { eps } | Lk::GatedResidualDown { eps }
-            | Lk::GatedResidualScales { eps } | Lk::RmsNormRope { eps } => words(&[eps.to_bits()]),
+            | Lk::GatedResidualScales { eps } | Lk::RmsNormRope { eps }
+            | Lk::NgramGates { eps } => words(&[eps.to_bits()]),
             Lk::BlockChoice { k, blocks, grouped } => words(&[k, blocks, grouped as u32]),
             Lk::KdaGate { head_dim, lower } => words(&[head_dim, lower.to_bits()]),
             Lk::Scale { s } => words(&[s.to_bits()]),
@@ -223,6 +229,7 @@ impl Lk {
             Lk::SelExpand { mode, kpool } => words(&[mode, kpool]),
             Lk::GdnGate { head_dim } => words(&[head_dim]),
             Lk::GdnScan { kslots } => words(&[kslots]),
+            Lk::NgramConv { gathered } => words(&[gathered as u32]),
             Lk::KdaKeep { end } => words(&[end]),
             Lk::MoeRouter { n_used, clamp, scale } => words(&[n_used, clamp.to_bits(), scale.to_bits()]),
             Lk::Swiglu { limit } | Lk::Exl3MoeDown { limit } => words(&[limit.to_bits()]),
@@ -307,6 +314,8 @@ mod tests {
             Lk::ConcatRows, Lk::SelExpand { mode: 2, kpool: 4 }, Lk::GdnGate { head_dim: 128 },
             Lk::Spread, Lk::GatedResidualDown { eps: 4e-6 }, Lk::GatedResidualUp, Lk::GatedResidualWrite,
             Lk::GatedResidualScales { eps: 5e-6 }, Lk::GatedResidualWide, Lk::GatedResidualLow, Lk::GatedResidualGates,
+            Lk::NgramGates { eps: 7e-6 }, Lk::NgramConv { gathered: true },
+            Lk::NgramConv { gathered: false },
             Lk::GdnScan { kslots: 3 }, Lk::IndexerPool,
             Lk::KdaConvWin, Lk::KdaConv, Lk::KdaKeep { end: 5 }, Lk::HcPost,
             Lk::MoeRouter { n_used: 8, clamp: 30.0, scale: 2.5 }, Lk::MoeCombine, Lk::SoftmaxRouter,
@@ -345,6 +354,8 @@ mod tests {
             Lk::SelExpand { .. } => (Lk::SelExpand { mode: word(p, 0), kpool: word(p, 1) }, 8),
             Lk::GatedResidualDown { .. } => (Lk::GatedResidualDown { eps: real(p, 0) }, 4),
             Lk::GatedResidualScales { .. } => (Lk::GatedResidualScales { eps: real(p, 0) }, 4),
+            Lk::NgramGates { .. } => (Lk::NgramGates { eps: real(p, 0) }, 4),
+            Lk::NgramConv { .. } => (Lk::NgramConv { gathered: word(p, 0) != 0 }, 4),
             Lk::GdnGate { .. } => (Lk::GdnGate { head_dim: word(p, 0) }, 4),
             Lk::GdnScan { .. } => (Lk::GdnScan { kslots: word(p, 0) }, 4),
             Lk::KdaKeep { .. } => (Lk::KdaKeep { end: word(p, 0) }, 4),

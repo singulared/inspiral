@@ -70,6 +70,9 @@ impl Branches {
     /// The stream's values, [d, 4, rows], to read them. A launch that writes there before the stream's last use changes
     /// what the blocks read, or what their outputs are added to.
     pub fn tensor(&self) -> Tn { self.x }
+
+    /// The recording it is of, for the builders of another file.
+    pub(super) fn of(&self) -> Recording { self.of }
 }
 
 /// A stream that a block has read and not yet added to, with the scale of the block's output in each branch.

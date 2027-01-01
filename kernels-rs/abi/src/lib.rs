@@ -26,6 +26,7 @@ mod kda;
 mod legacy;
 mod lid;
 mod moe;
+mod ngram;
 mod norm;
 mod residual;
 mod sparse;
@@ -45,6 +46,7 @@ pub use legacy::{exl3_dequant, exl3_gemv_spike, expf_probe, lds_echo, lds_probe,
                  topk_rank_sort, vadd, vadd_mutant, wmma_probe};
 pub use lid::{lid_scores, lid_select, lid_wmma, topk_radix, topk_select};
 pub use moe::{moe_combine, moe_combine_gated, moe_router, softmax_router};
+pub use ngram::ngram_embedding;
 pub use norm::{l2_norm, layer_norm, rms_norm};
 pub use residual::gated_residual;
 pub use sparse::{block_scores, rms_norm_rope, rows_mean, sparse_attn_kv};
