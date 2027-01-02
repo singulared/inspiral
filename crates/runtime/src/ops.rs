@@ -140,6 +140,18 @@ pub fn exl3_linear_ids(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), Strin
                                               fits(t.ne[1])?, bits(t)?, word(p, 0)))
 }
 
+pub fn exl3_share(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    lower_into(sink, kernels::exl3_share(product(&d.ne[1..3])?, s[0].i32(), d.i32_mut()))
+}
+
+pub fn exl3_linear_shared(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let t = &s[1];
+    let slots = product(&d.ne[1..3])?;
+    lower_into(sink, kernels::exl3_linear_shared(slots, s[0].f32(), t.u16(), s[2].f32(), s[3].f32(), d.f32_mut(),
+                                                 s[5].f32_mut(), s[4].u32_mut(), s[6].i32(), fits(t.ne[2])?,
+                                                 fits(t.ne[1])?, bits(t)?, word(p, 0)))
+}
+
 pub fn exl3_rot(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let flags = word(p, 0);
     let pre = if flags & 1 != 0 { s[1].f32() } else { std::ptr::null() };
@@ -645,7 +657,7 @@ pub fn lid(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
 //   * read the srcs and write `dst`, plus any scratch — which is itself a src, placed by its plan; a kernel may also
 //     write a persistent src in place when each element is read and written by the same thread (the KDA scan's
 //     state), when nothing in the launch reads what it writes (`kda_put`), or when it counts there with atomics and
-//     leaves every count zero (the counters of `exl3_linear` and `exl3_linear_ids`).
+//     leaves every count zero (the counters of `exl3_linear`, `exl3_linear_ids` and `exl3_linear_shared`).
 //
 // The kernels' module is loaded with the GPU backend (`kernels::load`, from `Backend::new`), before any node is built:
 // a builder needs nothing from it, and a launch finds it loaded or fails.
@@ -691,12 +703,12 @@ mod tests {
 
     use super::readers::launches;
 
-    /// The launches of this file, each a `pub fn` over a sink, an output, its sources and its params: 69, no name twice
+    /// The launches of this file, each a `pub fn` over a sink, an output, its sources and its params: 71, no name twice
     /// (a tape names a launch by it)
     #[test]
     fn every_launch_is_named_once() {
         let all = launches();
-        assert_eq!((all.len(), all.iter().collect::<BTreeSet<_>>().len()), (69, 69));
+        assert_eq!((all.len(), all.iter().collect::<BTreeSet<_>>().len()), (71, 71));
     }
 }
 
@@ -740,7 +752,8 @@ mod lk {
     use super::copy::{cast, concat_rows, cont, copy, set_rows, to_f16, widen};
     use super::dsa::{sel_expand, sparse_attn, sparse_attn_wmma};
     use super::elem::{add, embed_q8, gather_rows, mmv, scale, softmax_rows, swiglu};
-    use super::exl3::{exl3_dequant, exl3_fold, exl3_fold_t, exl3_linear, exl3_linear_ids, exl3_rot};
+    use super::exl3::{exl3_dequant, exl3_fold, exl3_fold_t, exl3_linear, exl3_linear_ids, exl3_linear_shared, exl3_rot,
+                      exl3_share, SharedExperts};
     use super::hc::{hc_mean, hc_mix, hc_post};
     use super::kda::{gdn_gate, gdn_scan, kda_conv, kda_conv_win, kda_gate, kda_keep, kda_put, kda_scan, kda_win};
     use super::lid::{indexer_pool, lid, lid_wmma};
@@ -1002,6 +1015,32 @@ mod lk {
                    },
                    line: "exl3_linear_ids p=08 d=F32[2048,8,3,1][4,8192,65536,196608] s0=x s1=trellis s2=suh s3=svh \
                           s4=counters s5=leaf:F32[196608,1,1,1] s6=ids v=- n=exl3_linear_ids" },
+            Case { what: "exl3_share, 3 tokens of 5", run: Run::Here, lks: &[Lk::Exl3Share], decl: NEW,
+                   call: |b| {
+                       let ids = b.t("ids", I32, &[5, 3]);
+                       exl3_share(&b.r, ids).map(|shared| shared.table())
+                   },
+                   line: "exl3_share p=- d=I32[4,5,3,1][4,16,80,240] s0=ids v=- n=exl3_share" },
+            Case { what: "exl3_share, the most slots", run: Run::Here, lks: &[Lk::Exl3Share], decl: NEW,
+                   call: |b| {
+                       let ids = b.t("ids", I32, &[8, 32]);
+                       exl3_share(&b.r, ids).map(|shared| shared.table())
+                   },
+                   line: "exl3_share p=- d=I32[4,8,32,1][4,16,128,4096] s0=ids v=- n=exl3_share" },
+            Case { what: "exl3_linear_shared, an input a token", run: Run::Defaults,
+                   lks: &[Lk::Exl3Share, Lk::Exl3LinearShared { x_div: 5 }],
+                   decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { linear_shared(b, 1) },
+                   line: "exl3_linear_shared p=05 d=F32[640,5,3,1][4,2560,12800,38400] s0=x s1=trellis s2=suh s3=svh \
+                          s4=counters s5=leaf:F32[61440,1,1,1] s6=(exl3_share p=- d=I32[4,5,3,1][4,16,80,240] s0=ids \
+                          v=- n=exl3_share) v=- n=exl3_linear_shared" },
+            Case { what: "exl3_linear_shared, an input a slot", run: Run::Defaults,
+                   lks: &[Lk::Exl3Share, Lk::Exl3LinearShared { x_div: 1 }],
+                   decl: Decl { eff: &[(4, Eff::Restoring), (5, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { linear_shared(b, 5) },
+                   line: "exl3_linear_shared p=01 d=F32[640,5,3,1][4,2560,12800,38400] s0=x s1=trellis s2=suh s3=svh \
+                          s4=counters s5=leaf:F32[61440,1,1,1] s6=(exl3_share p=- d=I32[4,5,3,1][4,16,80,240] s0=ids \
+                          v=- n=exl3_share) v=- n=exl3_linear_shared" },
             Case { what: "exl3_rot, no scale", run: Run::Here,
                    lks: &[Lk::Exl3Rot { pre: false, post: false, f16: false }], decl: NEW,
                    call: |b| unsafe { rot(b, false, false, false) },
@@ -2383,6 +2422,15 @@ mod lk {
         exl3_linear_ids(&b.r, x, ids, Exl3Stack::new(&b.r, trellis, suh, svh)?, &counters)
     }
 
+    /// exl3_linear_shared as `linear_ids`, whose ids have no third dim here
+    unsafe fn linear_shared(b: &mut Tensors, per_token: i64) -> Result<Tn, String> {
+        let (x, ids) = (b.t("x", F32, &[512, per_token, 3]), b.t("ids", I32, &[5, 3]));
+        let (trellis, suh, svh) = (b.t("trellis", I16, &[80, 40, 32, 6]), b.t("suh", F32, &[512, 6]),
+                                   b.t("svh", F32, &[640, 6]));
+        let (counters, shared) = (b.counters(30), exl3_share(&b.r, ids)?);
+        exl3_linear_shared(&b.r, x, &shared, Exl3Stack::new(&b.r, trellis, suh, svh)?, &counters)
+    }
+
     /// exl3_rot over x of 256 columns in three dims more, `pre` and `post` given or not, f16 out or not
     unsafe fn rot(b: &mut Tensors, pre: bool, post: bool, f16: bool) -> Result<Tn, String> {
         let x = b.t("x", F32, &[256, 3, 5, 7]);
@@ -2717,7 +2765,7 @@ mod lk {
                 eff[2] = Eff::Order;
                 (Out::New, DstEff::Full)
             }
-            ("exl3_linear" | "exl3_linear_ids", _) => {
+            ("exl3_linear" | "exl3_linear_ids", _) | ("exl3_linear_shared", Lk::Exl3LinearShared { .. }) => {
                 (eff[4], eff[5]) = (Eff::Restoring, Eff::Scratch);
                 (Out::New, DstEff::Full)
             }
@@ -2863,11 +2911,13 @@ mod lk {
     /// shown to be enough, each of those listed here with its proof beside its launch
     #[test]
     fn the_unchecked_indices_have_their_rules() {
-        let rules: [(&str, &str); 18] = [
+        let rules: [(&str, &str); 19] = [
             ("embed_q8", "In every run, each of `ids` is a row of `table`: 0 <= id < vocab."),
             ("gather_rows", "In every run, each of `idx` is a row of `x`: 0 <= idx < n."),
             ("set_rows", "In every run, each of `idx` is a row of `a`: 0 <= idx < a's dim 1."),
             ("exl3_linear_ids", "In every run, each of `ids` is an expert of `w`: 0 <= id < `w.experts()`."),
+            ("exl3_linear_shared", "In every run, each of the ids that `shared` was made from is an expert of `w`: \
+                                      0 <= id < `w.experts()`."),
             ("kda_win", "In every run, each of those entries of `desc` whose row count is not 0 names a lane of `win`: \
                            0 <= lane < lanes."),
             ("kda_scan", "In every run, for each of the first `entries` entries of `desc`, (lane, row0, n, plane0), \
@@ -2902,8 +2952,8 @@ mod lk {
         ];
         let safe = ["add", "scale", "mmv", "softmax_rows", "swiglu", "rms_norm", "rms_norm_gate", "l2_norm",
                     "l2_norm_add_eps", "layer_norm", "rms_norm_pair", "to_f16", "copy", "cast", "widen", "cont",
-                    "concat_rows", "softmax_router", "moe_combine_gated", "gdn_gate", "spread", "gated_residual_read",
-                    "gated_residual_mix", "gated_residual_read_blas", "gated_residual_mix_blas",
+                    "concat_rows", "exl3_share", "softmax_router", "moe_combine_gated", "gdn_gate", "spread",
+                    "gated_residual_read", "gated_residual_mix", "gated_residual_read_blas", "gated_residual_mix_blas",
                     "gated_residual_write", "ngram_embedding", "ngram_keep", "rms_norm_rope", "chosen_cells"];
         let (mut found, mut builders, mut proved) = (Vec::new(), 0, Vec::new());
         for (f, text) in SOURCES.iter().filter(|(f, _)| f.starts_with("ops/")) {
@@ -2923,7 +2973,7 @@ mod lk {
                 doc.clear();
             }
         }
-        assert_eq!(builders, 71, "the builders read");
+        assert_eq!(builders, 73, "the builders read");
         assert_eq!(proved, safe, "the safe ones");
         assert_eq!(found.iter().map(|(f, _)| *f).collect::<Vec<_>>(), rules.map(|(f, _)| f), "who has a rule");
         for ((f, rule), (_, said)) in found.iter().zip(rules) {
@@ -2932,10 +2982,11 @@ mod lk {
     }
 
     /// The experts' grouped GEMMs have no rule on their ids, since their kernels clamp each one where they read it: the
-    /// three reads in the kernels' exl3.rs, as text. No test of this crate runs a kernel
+    /// three reads in their part of the kernels' exl3.rs, as text. No test of this crate runs a kernel
     #[test]
     fn the_grouped_gemms_clamp_their_ids() {
         let kernels = include_str!("../../../kernels-rs/gpu/src/exl3.rs");
+        let (_, kernels) = kernels.split_once("// ---- the grouped expert GEMM for prefill").expect("their part");
         let reads: Vec<&str> = kernels.lines().map(str::trim).filter(|l| l.contains("ids.add(")).collect();
         let clamped = "let e = (unsafe { *ids.add(s) }.max(0) as usize).min(experts as usize - 1);";
         assert_eq!(reads, ["let expert = |s: usize| (unsafe { *ids.add(s) }.max(0) as usize).min(experts - 1);",
@@ -3073,9 +3124,12 @@ mod lk {
     #[test]
     fn no_builder_takes_what_another_recording_checked() {
         type Call = unsafe fn(&Rec, [Tn; 2], &Exl3Counters, Exl3Matrix, Exl3Stack) -> Result<Tn, String>;
-        let calls: [(&str, Call); 6] = [
+        let calls: [(&str, Call); 7] = [
             ("exl3::exl3_linear", |r, [x, _], c, w, _| unsafe { exl3_linear(r, x, w, c) }),
             ("exl3::exl3_linear_ids", |r, [x, ids], c, _, w| unsafe { exl3_linear_ids(r, x, ids, w, c) }),
+            ("exl3::exl3_linear_shared", |r, [x, ids], c, _, w| unsafe {
+                exl3_linear_shared(r, x, &exl3_share(r, ids)?, w, c)
+            }),
             ("exl3::exl3_fold", |r, _, _, w, _| unsafe { exl3_fold(r, w) }),
             ("exl3::exl3_fold_t", |r, _, _, w, _| unsafe { exl3_fold_t(r, w) }),
             ("moe::exl3_moe_gemm", |r, [x, ids], _, _, w| unsafe { exl3_moe_gemm(r, x, ids, w, true) }),
@@ -3104,8 +3158,8 @@ mod lk {
             let down = Exl3Stack::new(r, down[0], down[1], down[2]).expect("down");
             (unsafe { exl3_moe_gu(r, x, ids, w, w) }.expect("a Gu"), down)
         };
-        let refused = |what: &str| format!("{what}: weights, a Gu, a stream or a choice of another recording, or of \
-                                            this Rec before it was cleared");
+        let refused = |what: &str| format!("{what}: weights, a Gu, a stream, a choice or a table of \
+                                            another recording, or of this Rec before it was cleared");
         for (what, call) in calls {
             let (a, b) = (Rec::new(), Rec::new());
             let (given, m, s) = checked(&a);
@@ -3220,8 +3274,8 @@ mod lk {
                 }
             }
         }
-        let all = ["exl3_dequant", "exl3_fold", "exl3_fold_t", "exl3_linear", "exl3_linear_ids", "exl3_moe_down",
-                   "exl3_moe_gemm", "exl3_moe_gu"];
+        let all = ["exl3_dequant", "exl3_fold", "exl3_fold_t", "exl3_linear", "exl3_linear_ids", "exl3_linear_shared",
+                   "exl3_moe_down", "exl3_moe_gemm", "exl3_moe_gu"];
         assert_eq!(reached.into_iter().collect::<Vec<_>>(), all, "the launches over a trellis");
     }
 
@@ -3897,6 +3951,11 @@ mod lk {
                                 ("tail_f", tail), ("pos", gy), ("out", gy * row)];
                     (read.into_iter().chain(base).collect(), gy * row)
                 }
+                "exl3_share" => {
+                    let slots = v("slots");
+                    assert!(self.block == 64 && self.lds >= 3 * 4 * 256 && slots <= 256 && gx * gy * gz == 1);
+                    (vec![("ids", slots), ("table", 4 * slots)], 4 * slots)
+                }
                 "softmax_router" => {
                     let used = v("n_used");
                     assert!(self.block == 32 && self.lds == 0 && used <= 32 && gy * gz == 1, "a wave a token");
@@ -4033,7 +4092,7 @@ mod lk {
         const BYTES: [usize; 16] = [0, 2, 4, 8, 12, 16, 32, 40, 64, 96, 4096, (1 << 34) - 8, (1 << 34) - 4, 1 << 34,
                                     (1 << 34) + 32, usize::MAX - 31];
         type Call = fn(&Rec, &[Tn], i64) -> Result<Tn, String>;
-        let builders: [(&str, Call); 30] = [
+        let builders: [(&str, Call); 31] = [
             ("add", |r, t, _| add(r, t[0], t[1])), ("scale", |r, t, _| scale(r, t[0], 2.0)),
             ("swiglu", |r, t, _| swiglu(r, t[0], t[1], 7.0)),
             ("softmax_rows", |r, t, n| softmax_rows(r, t[0], t[1], 1.0, n)), ("mmv", |r, t, _| mmv(r, t[0], t[1])),
@@ -4100,11 +4159,12 @@ mod lk {
                 let (_, rows) = ngram_embedding(r, x, t[1], t[2], &w, t[3])?;
                 ngram_keep(r, &rows, t[3], n)
             }),
+            ("exl3_share", |r, t, _| exl3_share(r, t[0]).map(|shared| shared.table())),
         ];
-        let mut launched = [0; 30];
-        for round in 0..180_000usize {
+        let mut launched = [0; 31];
+        for round in 0..186_000usize {
             let mut below = dice(round);
-            let (which, r) = (round % 30, Rec::new());
+            let (which, r) = (round % 31, Rec::new());
             let ne: [i64; 4] = from_fn(|k| match below(8) {
                 0 if k < 3 => DIMS[below(16)],
                 _ => [1, 2, 3, 4, 6, 8][below(6)],
@@ -4143,6 +4203,7 @@ mod lk {
                     vec![(F32, [d, 4, ne[1], 1]), (F32, [4 * d, ne[1], 1, 1]), (F32, [d, ne[1], 1, 1]),
                          (F32, [9, d + 8, 1, 1])]
                 }
+                30 => vec![(I32, [ne[0], ne[1], 1, 1])],
                 _ => vec![(F32, [ne[0], ne[1], 1, 1]), (F32, [ne[0], ne[2], 1, 1])],
             };
             let mut made: Vec<Tn> = Vec::new();
@@ -4460,12 +4521,14 @@ mod lk {
         for k in 0..=9 {
             let (whole, half) = ((2..=5).contains(&k), (2..=3).contains(&k));
             let ids = kernels::exl3_linear_ids(8, f(1), h, f(2), f(3), f(4), f(5), u, i, 32, 40, k, 8);
+            let shared = kernels::exl3_linear_shared(8, f(1), h, f(2), f(3), f(4), f(5), u, i, 32, 40, k, 8);
             let gemm = |v2| kernels::exl3_moe_gemm(f(1), h, i, f(2), f(3), i, w, f(4), 8, 8, 32, 48, k, 8, v2).is_ok();
             let (t, s) = ([h.cast_const(); 2], [f(2).cast_const(); 2]);
             let gu = kernels::exl3_moe_gu(f(1), i, t, s, s, i, w, f(4), 8, 8, 32, 48, k, 8);
             let down = kernels::exl3_moe_down(f(1), i, h, f(2), f(3), i, w, f(4), 8, 8, 32, 48, k, 1.0);
-            let made = [ids.is_ok(), kernels::exl3_dequant_t(h, w, 32, 40, k, 1).is_ok(), gemm(false), gemm(true)];
-            assert_eq!((made, gu.is_ok(), down.is_ok()), ([whole; 4], half, half), "K {k}");
+            let made = [ids.is_ok(), shared.is_ok(), kernels::exl3_dequant_t(h, w, 32, 40, k, 1).is_ok(), gemm(false),
+                        gemm(true)];
+            assert_eq!((made, gu.is_ok(), down.is_ok()), ([whole; 5], half, half), "K {k}");
         }
     }
 
@@ -4481,19 +4544,19 @@ mod lk {
             let counters = b.counters(2);
             let one = Exl3Matrix::new(&b.r, trellis, suh, svh).expect("a matrix");
             let stack = Exl3Stack::new(&b.r, trellis, suh, svh).expect("a stack of one");
-            let r = &b.r;
+            let (r, shared) = (&b.r, exl3_share(&b.r, ids).expect("a table"));
             let made = unsafe {
                 [("exl3_linear", exl3_linear(r, x, one, &counters)), ("exl3_fold", exl3_fold(r, one)),
                  ("exl3_fold_t", exl3_fold_t(r, one)), ("exl3_dequant", exl3_dequant(r, trellis)),
-                 ("exl3_linear_ids", exl3_linear_ids(r, x, ids, stack, &counters))]
+                 ("exl3_linear_ids", exl3_linear_ids(r, x, ids, stack, &counters)),
+                 ("exl3_linear_shared", exl3_linear_shared(r, x, &shared, stack, &counters))]
             };
             for (name, made) in made {
                 let Ok(y) = made else {
-                    assert_eq!(made.err(), Some(format!("exl3::{name}: K {k}: it has kernels for {}", match name {
-                        "exl3_linear_ids" | "exl3_dequant" => "[2, 3, 4, 5]",
-                        _ => "[2, 3, 4, 5, 8]",
-                    })));
-                    assert!(!(2..=5).contains(&k) && (k != 8 || matches!(name, "exl3_linear_ids" | "exl3_dequant")));
+                    let few = ["exl3_linear_ids", "exl3_linear_shared", "exl3_dequant"].contains(&name);
+                    let rates = if few { "[2, 3, 4, 5]" } else { "[2, 3, 4, 5, 8]" };
+                    assert_eq!(made.err(), Some(format!("exl3::{name}: K {k}: it has kernels for {rates}")));
+                    assert!(!(2..=5).contains(&k) && (k != 8 || few));
                     continue;
                 };
                 r.sink(y);
@@ -4709,8 +4772,8 @@ mod lk {
     /// The weights of a norm's rotation, a choice and its cells are of the recording they were made in, as a stream is
     #[test]
     fn a_choice_stays_in_its_recording() {
-        let refused = |what: &str| format!("sparse::{what}: weights, a Gu, a stream or a choice of another recording, \
-                                            or of this Rec before it was cleared");
+        let refused = |what: &str| format!("sparse::{what}: weights, a Gu, a stream, a choice or a table of \
+                                            another recording, or of this Rec before it was cleared");
         let leaf = |r: &Rec, ty: Ty, ne: &[i64]| r.leaf(ty, ne).expect("a leaf");
         let w = |r: &Rec| NormRope::new(r, leaf(r, F32, &[8]), leaf(r, F32, &[4]), 1e-6).expect("weights");
         let choice = |r: &Rec| {
@@ -4743,6 +4806,127 @@ mod lk {
         assert_eq!(attend(&a, &at), Err(refused("sparse_attn_kv")));
     }
 
+    /// A table of shared experts is of the recording it was made in, and the product through it takes an input for each
+    /// token or slot of it, and no other
+    #[test]
+    fn a_table_of_shared_experts_stays_in_its_recording() {
+        // SAFETY: nothing copies, runs over or reads them
+        let counters = unsafe { Exl3Counters::fake(1 << 40, 64) };
+        let t = |r: &Rec, ty, ne: &[i64]| r.leaf(ty, ne).expect("a leaf");
+        let table = |r: &Rec| exl3_share(r, t(r, I32, &[4, 3])).expect("a table");
+        let product = |r: &Rec, shared: &SharedExperts, ty, x: &[i64]| {
+            let (trellis, suh, svh) = (t(r, I16, &[48, 40, 24, 6]), t(r, F32, &[384, 6]), t(r, F32, &[640, 6]));
+            let w = Exl3Stack::new(r, trellis, suh, svh).expect("a stack");
+            // SAFETY: nothing runs it
+            unsafe { exl3_linear_shared(r, t(r, ty, x), shared, w, &counters) }.map(|y| r.d(y).ne)
+        };
+        let refused = Err("exl3::exl3_linear_shared: weights, a Gu, a stream, a choice or a table of \
+                           another recording, or of this Rec before it was cleared".to_string());
+        let (a, b) = (Rec::new(), Rec::new());
+        for x in [[384, 1, 3], [384, 4, 3]] {
+            assert_eq!(product(&a, &table(&a), F32, &x), Ok([640, 4, 3, 1]));
+            assert_eq!(product(&a, &table(&b), F32, &x), refused);
+        }
+        for (ty, x) in [(F16, [384, 1, 3, 1]), (F32, [368, 1, 3, 1]), (F32, [384, 2, 3, 1]), (F32, [384, 3, 4, 1]),
+                        (F32, [384, 1, 2, 1]), (F32, [384, 1, 4, 1]), (F32, [384, 1, 3, 2]), (F32, [384, 12, 1, 1])] {
+            let made = product(&a, &table(&a), ty, &x);
+            let said = ": x F32 [384, 1|4, 3], contiguous; 12 slots × 2 groups of counters";
+            assert!(made.as_ref().is_err_and(|e| e.ends_with(said)), "{x:?}: {made:?}");
+        }
+        let before = table(&a);
+        a.clear();
+        let _ = (table(&a), table(&a));
+        assert_eq!(product(&a, &before, F32, &[384, 1, 3]), refused);
+    }
+
+    /// One table serves the three products of a layer's experts, launched once and before them. Each is launched as
+    /// `exl3_linear_ids` is, but for the table in place of the ids: so at its split, which a slot's bits hang on
+    #[test]
+    fn one_table_serves_a_layer() {
+        let plan = |shared: bool| {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            let (x, ids, counters) = (b.t("x", F32, &[4096, 1, 3]), b.t("ids", I32, &[8, 3]), b.counters(200));
+            let [gate, up, down] = [("gate", [32, 128, 256, 9]), ("up", [32, 128, 256, 9]), ("down", [48, 256, 128, 9])]
+                .map(|(w, ne)| stack(&mut b, w, ne).expect("a stack"));
+            let (r, table) = (&b.r, if shared { exl3_share(&b.r, ids).ok() } else { None });
+            // SAFETY: nothing runs them
+            let of = |x, w| unsafe {
+                match &table {
+                    Some(table) => exl3_linear_shared(r, x, table, w, &counters),
+                    None => exl3_linear_ids(r, x, ids, w, &counters),
+                }.expect("a product")
+            };
+            r.sink(of(swiglu(r, of(x, gate), of(x, up), f32::INFINITY).expect("the product"), down));
+            let mut p = Planned::default();
+            r.finish(None, &mut p).expect("a plan");
+            p
+        };
+        let (shared, own) = (plan(true), plan(false));
+        let names = |p: &Planned| p.tape().ops.iter().map(|op| op.lk.name()).collect::<Vec<_>>();
+        let of = ["exl3_linear_shared", "exl3_linear_shared", "swiglu", "exl3_linear_shared"];
+        assert_eq!(names(&shared), [&["exl3_share"][..], &of].concat());
+        assert_eq!(names(&own), of.map(|name| name.replace("shared", "ids")));
+        let ops = &shared.tape().ops;
+        for (i, of) in [(1, 0), (2, 1), (4, 3)] {
+            assert_eq!(ops[i].srcs[6], ops[0].dst, "the table");
+            let (step, like) = (shared.tape().step_lines(i), own.tape().step_lines(of));
+            let rest = |lines: &[String]| {
+                assert_eq!(lines.len(), 1);
+                let words = lines[0].split(' ').skip(1);
+                words.filter(|w| !w.starts_with("ids=") && !w.starts_with("table=")).map(str::to_string)
+                     .collect::<Vec<_>>()
+            };
+            assert_eq!(rest(&step), rest(&like));
+            assert_eq!(rest(&step).len(), step[0].split(' ').count() - 2, "but for the name and the table");
+        }
+    }
+
+    /// The launchers' own limits: the slots that a block's LDS has room for, and the tile rows of two slots, which the
+    /// builder holds to already
+    #[test]
+    fn shared_experts_are_launched_within_their_lds() {
+        let (f, i) = (without_provenance_mut::<f32>(64), without_provenance_mut::<i32>(256));
+        let (h, u) = (without_provenance_mut::<u16>(512), without_provenance_mut::<u32>(1024));
+        for slots in [1, 24, 256] {
+            let made = Step::Kernel(kernels::exl3_share(slots, i, i).expect("a launch")).text();
+            assert!(made.starts_with("exl3_share grid 1x1x1 block 64 lds 3072 "), "{made}");
+        }
+        for slots in [0, 257, 1 << 20] {
+            assert!(kernels::exl3_share(slots, i, i).is_err_and(|e| e.starts_with("exl3_share: ")), "{slots}");
+        }
+        let shared = |slots, kts, nts, x_div| {
+            kernels::exl3_linear_shared(slots, f, h, f, f, f, f, u, i, kts, nts, 2, x_div)
+        };
+        for (kts, nts, lds) in [(256, 128, 10256), (128, 256, 10256), (512, 4096, 65536)] {
+            let made = Step::Kernel(shared(8, kts, nts, 8).expect("a launch")).text();
+            assert!(made.contains(&format!(" lds {lds} ")), "{made}");
+        }
+        // 640 tile rows in one block, as `exl3_linear_ids` takes them
+        assert!(kernels::exl3_linear_ids(8, f, h, f, f, f, f, u, i, 640, 4096, 2, 8).is_ok());
+        for (slots, kts, nts, x_div) in [(8, 640, 4096, 8), (8, 0, 128, 8), (8, 4, 128, 8), (8, 256, 12, 8),
+                                         (8, 256, 128, 0), (8, 256, 128, 3)] {
+            let made = shared(slots, kts, nts, x_div);
+            assert!(made.is_err_and(|e| e.starts_with("exl3_linear_shared: ")), "{slots} {kts} {nts} {x_div}");
+        }
+        // SAFETY: nothing copies, runs over or reads them
+        let (r, counters) = (Rec::new(), unsafe { Exl3Counters::fake(1 << 40, 1024) });
+        let t = |ty, ne: &[i64]| r.leaf(ty, ne).expect("a leaf");
+        let table = exl3_share(&r, t(I32, &[8, 1])).expect("a table");
+        for (kts, nts, said) in [(512, 4096, None), (640, 4096, Some("640 tile rows in 1 parts take 81920 B of LDS")),
+                                 (4, 128, Some("4 x 128 tiles: not whole blocks"))] {
+            let (suh, svh) = (t(F32, &[16 * kts, 9]), t(F32, &[16 * nts, 9]));
+            let w = Exl3Stack::new(&r, t(I16, &[32, nts, kts, 9]), suh, svh).expect("a stack");
+            // SAFETY: nothing runs it
+            let made = unsafe { exl3_linear_shared(&r, t(F32, &[16 * kts, 1, 1]), &table, w, &counters) };
+            let said = said.map(|said| format!("exl3::exl3_linear_shared: {said}"));
+            let as_said = match (&made, &said) {
+                (Err(e), Some(said)) => e.starts_with(said),
+                (made, said) => made.is_ok() && said.is_none(),
+            };
+            assert!(as_said, "{kts} x {nts}: {made:?}");
+        }
+    }
+
     /// A routing is of the recording it was made in, as a choice is
     #[test]
     fn a_routing_stays_in_its_recording() {
@@ -4751,8 +4935,8 @@ mod lk {
         let combine = |r: &Rec, routing: &Routing| {
             moe_combine_gated(r, leaf(r, &[16, 4, 3]), routing, leaf(r, &[16, 3]), leaf(r, &[1, 3])).map(|_| ())
         };
-        let refused = Err("moe::moe_combine_gated: weights, a Gu, a stream or a choice of another recording, or of \
-                           this Rec before it was cleared".to_string());
+        let refused = Err("moe::moe_combine_gated: weights, a Gu, a stream, a choice or a table of \
+                           another recording, or of this Rec before it was cleared".to_string());
         let (a, b) = (Rec::new(), Rec::new());
         assert_eq!(combine(&a, &routing(&a)), Ok(()));
         assert_eq!(combine(&a, &routing(&b)), refused);
@@ -5015,6 +5199,8 @@ mod lk {
         let routed = [(F32, [256, 5, 1, 1], Rows([1028, 5140, 5140])), plain(F32, [16, 4, 5, 1]),
                       plain(F32, [16, 5, 1, 1]), (F32, [1, 5, 1, 1], Rows([1028, 5140, 5140]))];
         let mixture: Call = |r, t| moe_combine_gated(r, t[1], &softmax_router(r, t[0], 4)?, t[2], t[3]);
+        // the experts of 3 tokens, 8 each
+        let slots = plain(I32, [8, 3, 1, 1]);
         // the n-gram embedding of 6 tokens, d 16: the stream, key, value, the window read, the three norms, conv, the
         // window stored; then windows of 3 lanes, those of 7 rows, and a descriptor
         let ngrams = [plain(F32, [16, 4, 6, 1]), plain(F32, [64, 6, 1, 1]), plain(F32, [16, 6, 1, 1]),
@@ -5065,7 +5251,12 @@ mod lk {
             all.push((k, (of, ne, Steps([2 * size, 1 << 12, 1 << 18]))));
             all
         }
-        let tables: [Table; 45] = [
+        let tables: [Table; 46] = [
+            ("exl3::exl3_share: ", |r, t| exl3_share(r, t[0]).map(|shared| shared.table()), &[slots],
+             &[(0, plain(F32, slots.1)), (0, plain(I16, slots.1)), (0, plain(I32, [0, 3, 1, 1])),
+               (0, plain(I32, [8, 0, 1, 1])), (0, plain(I32, [8, 33, 1, 1])), (0, plain(I32, [257, 1, 1, 1])),
+               (0, plain(I32, [8, 3, 2, 1])), (0, plain(I32, [8, 3, 1, 2])), (0, (I32, slots.1, Rows([36, 108, 108]))),
+               (0, (I32, slots.1, Steps([8, 32, 96])))]),
             ("copy::to_f16: ", |r, t| to_f16(r, t[0]), &[x],
              &[&[(0, plain(I32, x.1)), (0, half), (0, plain(F32, [8, 6, 2, 2]))][..], &cut(0)].concat()),
             ("copy::copy: ", |r, t| copy(r, t[0], t[1]), &[x, other],
@@ -5342,8 +5533,8 @@ mod lk {
     /// into another recording, nor into the same Rec cleared
     #[test]
     fn a_stream_stays_in_its_recording() {
-        let refused = |what: &str| format!("residual::{what}: weights, a Gu, a stream or a choice of another \
-                                            recording, or of this Rec before it was cleared");
+        let refused = |what: &str| format!("residual::{what}: weights, a Gu, a stream, a choice or a table of \
+                                            another recording, or of this Rec before it was cleared");
         let (a, b) = (Rec::new(), Rec::new());
         let stream = |r: &Rec| Branches::new(r, r.leaf(F32, &[16, 4, 3]).expect("a leaf")).expect("a stream");
         let mixer = |r: &Rec| mixer_of(r, 16, 16).expect("a mixer");
@@ -5393,8 +5584,8 @@ mod lk {
     /// The n-gram embedding takes a stream and weights of its own recording alone, and `ngram_keep` rows of it
     #[test]
     fn an_ngram_embedding_stays_in_its_recording() {
-        let refused = |what: &str| format!("ngram::{what}: weights, a Gu, a stream or a choice of another recording, \
-                                            or of this Rec before it was cleared");
+        let refused = |what: &str| format!("ngram::{what}: weights, a Gu, a stream, a choice or a table of \
+                                            another recording, or of this Rec before it was cleared");
         let leaf = |r: &Rec, ne: &[i64]| r.leaf(F32, ne).expect("a leaf");
         let stream = |r: &Rec| Branches::new(r, leaf(r, &[16, 4, 3])).expect("a stream");
         let w = |r: &Rec| ngram_of(r, 16).expect("weights");

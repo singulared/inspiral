@@ -21,6 +21,11 @@ macro_rules! for_each_kernel {
         x: $crate::In<f32>, trellis: $crate::In<u16>, suh: $crate::In<f32>, svh: $crate::In<f32>, y: $crate::Out<f32>,
         part: $crate::InOut<f32>, counters: $crate::InOut<u32>, ids: $crate::In<i32>, kts: u32, nts: u32, k: u32,
         x_div: u32 }
+    exl3_share [exl3_share] { ids: $crate::In<i32>, table: $crate::Out<i32>, slots: u32 }
+    exl3_linear_shared [exl3_linear_shared] {
+        x: $crate::In<f32>, trellis: $crate::In<u16>, suh: $crate::In<f32>, svh: $crate::In<f32>, y: $crate::Out<f32>,
+        part: $crate::InOut<f32>, counters: $crate::InOut<u32>, table: $crate::In<i32>, kts: u32, nts: u32, k: u32,
+        x_div: u32 }
     // pre and post read when not null; y written when y16 is null, y16 when it is not (the host passes one of them)
     exl3_rot [exl3_rot] {
         x: $crate::In<f32>, pre: $crate::Maybe<f32>, post: $crate::Maybe<f32>, y: $crate::MaybeOut<f32>,

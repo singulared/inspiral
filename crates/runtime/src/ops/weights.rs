@@ -58,8 +58,8 @@ pub(super) fn rate_of(what: &str, k: i64, rates: &[i64]) -> Result<(), String> {
 /// process's.
 pub(super) fn same_recording(ctx: &Rec, of: Recording, what: &str) -> Result<(), String> {
     if of == ctx.recording() { return Ok(()); }
-    Err(format!("{what}: weights, a Gu, a stream or a choice of another recording, or of this Rec before it was \
-                 cleared"))
+    Err(format!("{what}: weights, a Gu, a stream, a choice or a table of another recording, or of this Rec before \
+                 it was cleared"))
 }
 
 impl Weights {

@@ -20,6 +20,10 @@ pub enum Lk {
     Exl3Linear,
     /// how many slots share a row of x: n_used where one input serves a token's slots, else 1
     Exl3LinearIds { x_div: u32 },
+    /// the table of Exl3LinearShared
+    Exl3Share,
+    /// `x_div` as Exl3LinearIds'
+    Exl3LinearShared { x_div: u32 },
     /// which of the two scales are sources (pre in slot 1, post after it), and an F16 output
     Exl3Rot { pre: bool, post: bool, f16: bool },
     /// `x_div` as Exl3LinearIds'; `v2` exl3_moe_gemm2's GEMM, else exl3_moe_gemm's
@@ -137,6 +141,8 @@ impl Lk {
             Lk::Exl3Dequant => lower!(exl3_dequant),
             Lk::Exl3Linear => lower!(exl3_linear),
             Lk::Exl3LinearIds { .. } => lower!(exl3_linear_ids),
+            Lk::Exl3Share => lower!(exl3_share),
+            Lk::Exl3LinearShared { .. } => lower!(exl3_linear_shared),
             Lk::Exl3Rot { .. } => lower!(exl3_rot),
             Lk::Exl3MoeGemm { .. } => lower!(exl3_moe_gemm),
             Lk::HcMixPart => lower!(hc_mix_part),
@@ -212,7 +218,7 @@ impl Lk {
     /// LidParams::to_bytes.
     pub fn params(&self) -> [u8; PARAMS] {
         match *self {
-            Lk::Exl3LinearIds { x_div } => words(&[x_div]),
+            Lk::Exl3LinearIds { x_div } | Lk::Exl3LinearShared { x_div } => words(&[x_div]),
             Lk::Exl3Rot { pre, post, f16 } => words(&[pre as u32 | (post as u32) << 1 | (f16 as u32) << 2]),
             Lk::Exl3MoeGemm { x_div, v2 } => words(&[x_div, v2 as u32]),
             Lk::HcMixFin { rms_eps, eps, iters } | Lk::HcMix { rms_eps, eps, iters } => {
@@ -240,8 +246,9 @@ impl Lk {
             Lk::KdaScan { entries, layer, variant } => words(&[entries, layer, variant]),
             Lk::KdaPut { entries, state_len, restore } => words(&[entries, state_len, restore as u32]),
             Lk::LidWmma(p) | Lk::Lid(p) => bytes(&p.to_bytes()),
-            Lk::Exl3Dequant | Lk::Exl3Linear | Lk::HcMixPart | Lk::Exl3Fold | Lk::Exl3FoldT | Lk::EmbedQ8
-            | Lk::HcMean | Lk::Add | Lk::GatherRows | Lk::Sgemm | Lk::ToF16 | Lk::Hgemm | Lk::Copy | Lk::SetRows
+            Lk::Exl3Dequant | Lk::Exl3Linear | Lk::Exl3Share | Lk::HcMixPart | Lk::Exl3Fold | Lk::Exl3FoldT
+            | Lk::EmbedQ8 | Lk::HcMean | Lk::Add | Lk::GatherRows | Lk::Sgemm | Lk::ToF16 | Lk::Hgemm | Lk::Copy
+            | Lk::SetRows
             | Lk::Mmv | Lk::Widen | Lk::Cont | Lk::ConcatRows | Lk::IndexerPool | Lk::KdaConvWin | Lk::KdaConv
             | Lk::HcPost | Lk::MoeCombine | Lk::DenseGemm | Lk::Spread | Lk::GatedResidualUp
             | Lk::GatedResidualWrite | Lk::GatedResidualWide | Lk::GatedResidualLow
@@ -301,7 +308,8 @@ mod tests {
     fn every() -> Vec<Lk> {
         let lid = |decode| LidParams { k: 512, splits: 3, layer: 45, decode, p_slot: 8192 };
         vec![
-            Lk::Exl3Dequant, Lk::Exl3Linear, Lk::Exl3LinearIds { x_div: 8 },
+            Lk::Exl3Dequant, Lk::Exl3Linear, Lk::Exl3LinearIds { x_div: 8 }, Lk::Exl3Share,
+            Lk::Exl3LinearShared { x_div: 8 },
             Lk::Exl3Rot { pre: true, post: false, f16: false }, Lk::Exl3Rot { pre: false, post: true, f16: false },
             Lk::Exl3Rot { pre: false, post: false, f16: true }, Lk::Exl3Rot { pre: false, post: true, f16: true },
             Lk::Exl3MoeGemm { x_div: 8, v2: true }, Lk::Exl3MoeGemm { x_div: 1, v2: false }, Lk::HcMixPart,
@@ -336,6 +344,7 @@ mod tests {
     fn read(lk: &Lk, p: &[u8]) -> (Lk, usize) {
         match lk {
             Lk::Exl3LinearIds { .. } => (Lk::Exl3LinearIds { x_div: word(p, 0) }, 4),
+            Lk::Exl3LinearShared { .. } => (Lk::Exl3LinearShared { x_div: word(p, 0) }, 4),
             Lk::Exl3Rot { .. } => {
                 let flags = word(p, 0);
                 (Lk::Exl3Rot { pre: flags & 1 != 0, post: flags & 2 != 0, f16: flags & 4 != 0 }, 4)
@@ -378,8 +387,9 @@ mod tests {
             }
             Lk::LidWmma(_) => (Lk::LidWmma(LidParams::from_bytes(p)), 20),
             Lk::Lid(_) => (Lk::Lid(LidParams::from_bytes(p)), 20),
-            Lk::Exl3Dequant | Lk::Exl3Linear | Lk::HcMixPart | Lk::Exl3Fold | Lk::Exl3FoldT | Lk::EmbedQ8
-            | Lk::HcMean | Lk::Add | Lk::GatherRows | Lk::Sgemm | Lk::ToF16 | Lk::Hgemm | Lk::Copy | Lk::SetRows
+            Lk::Exl3Dequant | Lk::Exl3Linear | Lk::Exl3Share | Lk::HcMixPart | Lk::Exl3Fold | Lk::Exl3FoldT
+            | Lk::EmbedQ8 | Lk::HcMean | Lk::Add | Lk::GatherRows | Lk::Sgemm | Lk::ToF16 | Lk::Hgemm | Lk::Copy
+            | Lk::SetRows
             | Lk::Mmv | Lk::Widen | Lk::Cont | Lk::ConcatRows | Lk::IndexerPool | Lk::KdaConvWin | Lk::KdaConv
             | Lk::HcPost | Lk::MoeCombine | Lk::DenseGemm | Lk::Spread | Lk::GatedResidualUp
             | Lk::GatedResidualWrite | Lk::GatedResidualWide | Lk::GatedResidualLow

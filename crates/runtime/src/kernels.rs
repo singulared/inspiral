@@ -238,6 +238,46 @@ pub fn exl3_linear_ids(slots: u32, x: *const f32, trellis: *const u16, suh: *con
     Dispatch::new(KernelId::exl3_linear_ids, geom, &args, "exl3_linear_ids")
 }
 
+/// The table of `exl3_linear_shared` for the experts of `slots` slots (see `abi::exl3_share`): `[slots][PLACE]` i32.
+pub fn exl3_share(slots: u32, ids: *const i32, table: *mut i32) -> Result<Dispatch, String> {
+    use abi::exl3_share::{BLOCK, LDS_BYTES, MAX_SLOTS};
+    if !(1..=MAX_SLOTS).contains(&slots) { return Err(format!("exl3_share: {slots} slots of 1 to {MAX_SLOTS}")); }
+    let geom = Geom { grid: [1, 1, 1], block: BLOCK, lds: LDS_BYTES };
+    let args = k::exl3_share::Args { ids: In(ids), table: Out(table), slots };
+    Dispatch::new(KernelId::exl3_share, geom, &args, "exl3_share")
+}
+
+/// The LDS of a block of `exl3_linear_shared` for experts of [kts, nts] tiles, at `exl3_linear_ids`' split. Err where
+/// it has no launch: for tiles that are no whole 128-blocks, and for more than 512 tile rows a block, whose activations
+/// of two slots do not fit 64 KiB. No allocation but the Err's.
+pub fn exl3_shared_lds(kts: u32, nts: u32) -> Result<u32, String> {
+    if kts == 0 || kts % 8 != 0 || nts == 0 || nts % 8 != 0 {
+        return Err(format!("{kts} x {nts} tiles: not whole blocks of 8"));
+    }
+    let ksplit = exl3_ksplit_ids(kts, nts);
+    let lds = abi::exl3_linear_shared::lds_bytes(kts / ksplit);
+    if lds > 65536 { return Err(format!("{kts} tile rows in {ksplit} parts take {lds} B of LDS, over 64 KiB")); }
+    Ok(lds)
+}
+
+/// The expert GEMV that decodes an expert once for two slots (see `abi::exl3_linear_shared`): `table` from `exl3_share`
+/// for the same `slots`, all else as `exl3_linear_ids`.
+pub fn exl3_linear_shared(slots: u32, x: *const f32, trellis: *const u16, suh: *const f32, svh: *const f32,
+                          y: *mut f32, part: *mut f32, counters: *mut u32, table: *const i32, kts: u32, nts: u32,
+                          k: u32, x_div: u32) -> Result<Dispatch, String> {
+    use abi::exl3_linear::{BLOCK, COLS};
+    if !(2..=5).contains(&k) || x_div == 0 || slots % x_div != 0 {
+        return Err(format!("exl3_linear_shared: K={k}, {kts} x {nts} tiles, {slots} slots by {x_div}"));
+    }
+    let lds = exl3_shared_lds(kts, nts).map_err(|e| format!("exl3_linear_shared: {e}"))?;
+    // the split is `exl3_linear_ids`', on which a slot's bits depend
+    let geom = Geom { grid: [nts.div_ceil(COLS), exl3_ksplit_ids(kts, nts), slots], block: BLOCK, lds };
+    let args = k::exl3_linear_shared::Args { x: In(x), trellis: In(trellis), suh: In(suh), svh: In(svh), y: Out(y),
+                                             part: InOut(part), counters: InOut(counters), table: In(table), kts, nts,
+                                             k, x_div };
+    Dispatch::new(KernelId::exl3_linear_shared, geom, &args, "exl3_linear_shared")
+}
+
 /// The KDA scan per lane (kernels-rs/gpu/src/kda.rs; `abi::kda_scan` for the layout): `entries` descriptor rows are
 /// launched (idle ones return at once). `v_stride` is v's element step from one row to the next (the model's v is a
 /// view into q|k|v). `variant` 0 is the port; another launches `kda_scan_mutant`, the scan with one site changed: a

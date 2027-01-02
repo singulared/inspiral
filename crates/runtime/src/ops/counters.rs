@@ -1,5 +1,5 @@
-//! The split-k counters of `exl3_linear` and `exl3_linear_ids`, in a type of their own: the runtime makes and zeroes
-//! them, and nothing else can stand in their place.
+//! The split-k counters of `exl3_linear`, `exl3_linear_ids` and `exl3_linear_shared`, in a type of their own: the
+//! runtime makes and zeroes them, and nothing else can stand in their place.
 
 use crate::backend::Backend;
 use crate::mem::fill;
@@ -11,16 +11,16 @@ use crate::tensor::Ty;
 /// The counters' name in a recording and in a dump's registry
 const NAME: &str = "exl3.counters";
 
-/// Counters in the device's memory, for every EXL3 linear of a model. Both kernels split a product into blocks, and the
+/// Counters in the device's memory, for every EXL3 linear of a model. Each kernel splits a product into blocks, and the
 /// blocks of one group count themselves there: the last one adds the parts up and sets its counter back to zero. So the
 /// kernels need zeros before the first launch and leave zeros after each. Over any other memory the products would be
 /// wrong, and the memory would be written.
 ///
 /// The memory is an allocation of its own, and no function gives out its `Ext`, so no copy, `fill` or feed reaches it.
 /// Its node can be had from a recording (`Rec::src`), but it is I32, and the builders that write a tensor they are
-/// given (`copy`, `set_rows`, `kda_scan`, `kda_put`) take f32, or f16 too, and refuse it. A clone is another handle to
-/// the same counters. The memory is freed with the last of them: the handles, the recordings that took one, and the
-/// plans of those.
+/// given (`copy`, `set_rows`, `kda_scan`, `kda_put`, `ngram_keep`, `ngram_put`) take f32, or f16 too, and refuse it. A
+/// clone is another handle to the same counters. The memory is freed with the last of them: the handles, the recordings
+/// that took one, and the plans of those.
 ///
 /// ```
 /// # use inspiral_runtime::ops::{counters::Exl3Counters, exl3::exl3_linear, weights::Exl3Matrix};
@@ -60,9 +60,9 @@ pub struct Exl3Counters(Ext);
 
 impl Exl3Counters {
     /// `n` counters, zeroed and waited for: as many as the widest launch has groups (`kernels::exl3_counters`; for
-    /// `exl3_linear_ids` those of each slot). One set does for all launches, as no two of them overlap: a stream runs
-    /// them in turn, and a run waits for its stream before it returns, so that another Backend's run on this thread
-    /// comes after it. Err where there is no memory for them, and for a count of 0.
+    /// `exl3_linear_ids` and `exl3_linear_shared` those of each slot). One set does for all launches, as no two of them
+    /// overlap: a stream runs them in turn, and a run waits for its stream before it returns, so that another Backend's
+    /// run on this thread comes after it. Err where there is no memory for them, and for a count of 0.
     pub fn new(be: &Backend, n: usize) -> Result<Exl3Counters, String> {
         // a count past an i64 is a dim below 0 here, which `packed` refuses
         let d = Desc::new(Ty::I32, &[n as i64]);
@@ -98,7 +98,7 @@ mod tests {
     use crate::kernels::exl3_counters;
     use crate::mem::d2h;
     use crate::ops::copy::{copy, set_rows};
-    use crate::ops::exl3::{exl3_linear, exl3_linear_ids};
+    use crate::ops::exl3::{exl3_linear, exl3_linear_ids, exl3_linear_shared, exl3_share};
     use crate::ops::kda::{kda_put, kda_scan};
     use crate::ops::weights::{Exl3Matrix, Exl3Stack};
     use crate::rec::{Desc, Rec, Tn};
@@ -187,7 +187,7 @@ mod tests {
     }
 
     /// Fewer counters than a launch has groups are refused: for `exl3_linear` its output's groups of 32 tiles, twice
-    /// that for the two chunks of 8 rows, and for `exl3_linear_ids` those of every slot. A refused product records
+    /// that for the two chunks of 8 rows, and for both expert products those of every slot. A refused product records
     /// nothing past its tensors
     #[test]
     fn too_few_are_refused() {
@@ -205,13 +205,18 @@ mod tests {
             let c = Exl3Counters::new(&be, n).expect("counters");
             unsafe { exl3_linear_ids(&r, xs, ids, six, &c) }.map(|_| ())
         };
+        let table = exl3_share(&r, ids).expect("a table");
+        let linear_shared = |n| {
+            let c = Exl3Counters::new(&be, n).expect("counters");
+            unsafe { exl3_linear_shared(&r, xs, &table, six, &c) }.map(|_| ())
+        };
         assert_eq!([1, 8].map(|rows| exl3_counters(40, rows)), [2, 4]);
         let before = t(F32, &[1]).index();
-        for refused in [linear(row, 1), linear(rows, 3), linear_ids(29)] {
+        for refused in [linear(row, 1), linear(rows, 3), linear_ids(29), linear_shared(29)] {
             assert!(refused.as_ref().is_err_and(|e| e.contains("counters")), "{refused:?}");
         }
         assert_eq!(t(F32, &[1]).index(), before + 1, "nothing recorded");
-        assert_eq!([linear(row, 2), linear(rows, 4), linear_ids(30)], [Ok(()), Ok(()), Ok(())]);
+        assert_eq!([linear(row, 2), linear(rows, 4), linear_ids(30), linear_shared(30)], [const { Ok(()) }; 4]);
     }
 
     /// The node that a recording gives back takes no write. Each builder that writes a tensor it is given takes one of
@@ -235,6 +240,36 @@ mod tests {
                         ("set_rows", unsafe { set_rows(&r, view(&[N, 1]), row, idx) }),
                         ("kda_scan's state", scan(to, state)), ("kda_scan's planes", scan(state, to)),
                         ("kda_put's window", put(view(&[4, 4, N / 16]), state)), ("kda_put's state", put(win, to))];
+            for (what, made) in made { assert_eq!(made.is_ok(), taken, "{what}: {made:?}"); }
+        }
+    }
+
+    /// Nor does a table of shared experts, whose places the kernel takes as they are. A state of the scan has more
+    /// elements than any table
+    #[test]
+    fn no_builder_writes_a_table() {
+        const N: i64 = 4 * 256;
+        let (be, r) = (backend(Checks::Off), Rec::new());
+        let c = Exl3Counters::new(&be, 512).expect("counters");
+        let t = |ty, ne: &[i64]| r.input(ty, ne).expect("an input");
+        let (suh, svh) = (t(F32, &[384, 6]), t(F32, &[640, 6]));
+        let stack = Exl3Stack::new(&r, t(I16, &[32, 40, 24, 6]), suh, svh).expect("a stack");
+        let shared = exl3_share(&r, t(I32, &[8, 32])).expect("a table");
+        // SAFETY: nothing runs it
+        let made = unsafe { exl3_linear_shared(&r, t(F32, &[384, 1, 32]), &shared, stack, &c) }.expect("a product");
+        let table = r.src(made, 6).expect("the table");
+        assert_eq!((table, r.d(table).nelements()), (shared.table(), N));
+        let (row, idx, desc) = (t(F32, &[N, 1]), t(I32, &[1]), t(I32, &[4, 8]));
+        let (win, conv_in, state) = (t(F32, &[4, 4, 2]), t(F32, &[5, 4, 2]), t(F32, &[N]));
+        for (to, taken) in [(t(F32, &[N]), true), (table, false)] {
+            let view = |ne: &[i64]| r.reshape(to, ne).expect("a view");
+            // SAFETY: nothing runs them
+            let put = |win, state| unsafe { kda_put(&r, win, state, row, conv_in, desc, 1, 8, true, None) };
+            let made = [("copy", copy(&r, row, view(&[N]))),
+                        ("copy to a view", copy(&r, row, view(&[N, 1]))),
+                        ("set_rows", unsafe { set_rows(&r, view(&[N, 1]), row, idx) }),
+                        ("kda_put's window", put(view(&[4, 4, N / 16]), state)),
+                        ("kda_put's state", put(win, view(&[N])))];
             for (what, made) in made { assert_eq!(made.is_ok(), taken, "{what}: {made:?}"); }
         }
     }

@@ -1,6 +1,7 @@
 //! Launches kernels one at a time and holds their results to the CPU: the EXL3 kernels to a model of them, which
 //! decodes with `inspiral-exl3`, and those of Gated DeltaNet, of the gated residual, of the n-gram embedding, of the
-//! sparse attention and of the mixture of experts to their formulas and to `inspiral-qwen4`.
+//! sparse attention and of the mixture of experts to their formulas and to `inspiral-qwen4`. The product that decodes
+//! an expert once for two slots is held to the one that decodes it for each.
 //!
 //! ```text
 //! inspiral-kernel-check CODE_OBJECT [--hip LIBRARY] [--pack FILE LAYER...]
@@ -16,6 +17,7 @@ mod gated_residual;
 mod hip;
 mod model;
 mod ngram;
+mod shared_experts;
 mod sparse_attention;
 
 use std::error::Error;
@@ -147,6 +149,7 @@ fn run(arguments: Vec<String>) -> Result<usize, Box<dyn Error>> {
         .chain(ngram::check(&device)?)
         .chain(sparse_attention::check(&device)?)
         .chain(experts::check(&device)?)
+        .chain(shared_experts::check(&device)?)
     {
         report(what, right, detail);
     }

@@ -353,6 +353,8 @@ pub unsafe fn gemv_spike<const K: u32>(trellis: *const u16, x: *const f16, part:
 
 use core::sync::atomic::{compiler_fence, fence, AtomicU32, Ordering};
 
+use inspiral_kernel_abi::exl3_share::PER;
+
 use crate::wmma::{wmma_f32_16x16x16_f16, F16x16, F32x8};
 
 const RS2: f32 = 0.088_388_347_648_318_44; // 1/√128
@@ -508,6 +510,200 @@ pub unsafe fn linear<const K: u32, const R: usize>(x: *const f32, trellis: *cons
         let (r, o) = (q / valid, q % valid);
         unsafe { *y.add(r * outf + o0 + o) = *work.add(q) * RS2 * *svh.add(o0 + o) };
         q += BLOCK as usize;
+    }
+    if tid == 0 { unsafe { AtomicU32::from_ptr(counters.add(cg)) }.store(0, Ordering::Relaxed); }
+}
+
+/// The body of `exl3_share`; see `abi::exl3_share`. A slot's rank is the number of slots before it that name its
+/// expert; each PER-th rank opens a place.
+#[inline(always)]
+pub unsafe fn share(ids: *const i32, table: *mut i32, slots: u32) {
+    use inspiral_kernel_abi::exl3_share::{BLOCK, MAX_SLOTS, PLACE};
+    let (tid, slots, per) = (workitem_id_x() as usize, slots as usize, PER as usize);
+    let (place, step) = (PLACE as usize, BLOCK as usize);
+    let expert = gpu_launch_sized_workgroup_mem::<i32>();
+    let rank = unsafe { expert.add(MAX_SLOTS as usize) }.cast::<u32>();
+    let at = unsafe { rank.add(MAX_SLOTS as usize) };
+    let mut s = tid;
+    while s < slots { unsafe { *expert.add(s) = *ids.add(s) }; s += step; }
+    crate::gpu::sync_threads();
+    // the slots from `from` to `to` that name slot s's expert
+    let named = |s: usize, from: usize, to: usize| {
+        (from..to).fold(0u32, |n, o| unsafe { n + (*expert.add(o) == *expert.add(s)) as u32 })
+    };
+    let mut s = tid;
+    while s < slots { unsafe { *rank.add(s) = named(s, 0, s) }; s += step; }
+    crate::gpu::sync_threads();
+    let opens = |s: usize| unsafe { *rank.add(s) as usize % per == 0 };
+    let places = |to: usize| (0..to).fold(0usize, |n, s| n + opens(s) as usize);
+    let used = places(slots);
+    let mut s = tid;
+    while s < slots {
+        if opens(s) {
+            let (p, n) = (places(s), (named(s, s, slots) as usize).min(per));
+            unsafe {
+                *at.add(s) = p as u32;
+                let to = table.add(p * place);
+                *to = *expert.add(s);
+                *to.add(1) = n as i32;
+                for m in n..per { *to.add(2 + m) = -1; }
+            }
+        }
+        if s >= used {
+            unsafe {
+                let to = table.add(s * place);
+                *to = -1;
+                *to.add(1) = 0;
+                for m in 0..per { *to.add(2 + m) = -1; }
+            }
+        }
+        s += step;
+    }
+    crate::gpu::sync_threads();
+    let mut s = tid;
+    while s < slots {
+        let r = unsafe { *rank.add(s) } as usize;
+        // the slot that opened the place of this one
+        let first = (0..=s).fold(s, |first, o| {
+            let it = unsafe { *expert.add(o) == *expert.add(s) && *rank.add(o) as usize == r - r % per };
+            if it { o } else { first }
+        });
+        unsafe { *table.add(*at.add(first) as usize * place + 2 + r % per) = s as i32 };
+        s += step;
+    }
+}
+
+/// What a block of `linear_shared` is: its split of `per` tile rows out of `nts` columns, its group's first column, and
+/// its thread's wave and lane.
+struct Shared {
+    nts: usize,
+    per: usize,
+    first: usize,
+    wave: usize,
+    lane: usize,
+}
+
+/// The partial sums of N slots: the tiles of each lane's column, `tiles` the first of them, decoded once and multiplied
+/// with each slot's activations in `xh`, then the waves' sums through `work`, which may be the bytes of `xh`, to the
+/// slot's place in `to`. Code of its own for each N, so that an expert with one slot pays for no other.
+#[inline(always)]
+unsafe fn products<const K: u32, const N: usize>(b: &Shared, tiles: *const u16, xh: *const f16, work: *mut f32,
+                                                 to: [*mut f32; N]) {
+    use inspiral_kernel_abi::exl3_linear::WAVES;
+    let mut acc = [[0f32; 16]; N];
+    let nt = b.first + b.lane;
+    if nt < b.nts {
+        let mut kt = b.wave;
+        while kt < b.per {
+            let t = unsafe { tiles.add((kt * b.nts + nt) * 16 * K as usize) } as *const u32;
+            let mut w = [0u32; 64];
+            for i in 0..(8 * K) as usize { w[i] = unsafe { *t.add(i) }; }
+            let mut xp = [[H2([0.0; 2]); 8]; N];
+            for r in 0..N {
+                let xv = unsafe { xh.add((r * b.per + kt) * 16) } as *const H2;
+                for m in 0..8 { xp[r][m] = unsafe { *xv.add(m) }; }
+            }
+            tile_r::<K, N>(&w, &xp, &mut acc);
+            kt += WAVES as usize;
+        }
+    }
+    // the activations are done with: their bytes take the waves' sums
+    crate::gpu::sync_threads();
+    for r in 0..N {
+        for c in 0..16 { unsafe { *work.add((b.wave * 16 + c) * 32 + b.lane) = acc[r][c] }; }
+        crate::gpu::sync_threads();
+        if b.wave == 0 && nt < b.nts {
+            for c in 0..16 {
+                let mut s = 0f32;
+                for v in 0..WAVES as usize { s += unsafe { *work.add((v * 16 + c) * 32 + b.lane) }; }
+                unsafe { *to[r].add(b.lane * 16 + c) = s };
+            }
+        }
+        if r + 1 < N { crate::gpu::sync_threads(); }
+    }
+}
+
+/// The body of `exl3_linear_shared`; see `abi::exl3_linear_shared`. `linear`'s at one row for each of the `n` slots of
+/// the place, and the tiles decoded once for all of them: the same operations on a slot's numbers in the same order.
+/// The slots' Hadamards and sums go one after the other through one work area of the LDS.
+#[inline(always)]
+pub unsafe fn linear_shared<const K: u32>(x: *const f32, trellis: *const u16, suh: *const f32, svh: *const f32,
+                                          y: *mut f32, part: *mut f32, counters: *mut u32,
+                                          slots: [usize; PER as usize], n: usize,
+                                          kts: u32, nts: u32, x_div: usize) {
+    use inspiral_kernel_abi::exl3_linear::{BLOCK, COLS, WAVES};
+    let (tid, cg, ks) = (workitem_id_x() as usize, workgroup_id_x() as usize, workgroup_id_y() as usize);
+    let (lane, wave) = (tid % 32, tid / 32);
+    let (kts, nts) = (kts as usize, nts as usize);
+    let (inf, outf, cols, step) = (16 * kts, 16 * nts, COLS as usize * 16, BLOCK as usize);
+    let ksplit = crate::gpu::dispatch().grid_size_y as usize;
+    let groups = nts.div_ceil(COLS as usize);
+    let per = kts / ksplit;
+    let len = per * 16;
+    let i0 = ks * len;
+    let work = gpu_launch_sized_workgroup_mem::<f32>();
+    let xh = unsafe { work.add(len) } as *mut f16;
+
+    // prologue: x ⊙ suh, Hadamard, ÷√128, to fp16
+    for r in 0..slots.len() {
+        if r < n {
+            let from = slots[r] / x_div * inf + i0;
+            let mut i = tid;
+            while i < len { unsafe { *work.add(i) = *x.add(from + i) * *suh.add(i0 + i) }; i += step; }
+            crate::gpu::sync_threads();
+            unsafe { hadamard_lds(work, len, tid, step) };
+            let mut i = tid;
+            while i < len { unsafe { *xh.add(r * len + i) = (*work.add(i) * RS2) as f16 }; i += step; }
+        }
+    }
+    crate::gpu::sync_threads();
+
+    // main: lane = tile column of the group, wave = every WAVES-th tile row of the split
+    let block = Shared { nts, per, first: cg * COLS as usize, wave, lane };
+    let tiles = unsafe { trellis.add(ks * per * nts * 16 * K as usize) };
+    let to = |r: usize| unsafe { part.add(((slots[r] * groups + cg) * ksplit + ks) * cols) };
+    unsafe {
+        match n {
+            1 => products::<K, 1>(&block, tiles, xh, work, [to(0)]),
+            2 => products::<K, 2>(&block, tiles, xh, work, [to(0), to(1)]),
+            _ => core::intrinsics::abort(),
+        }
+    }
+    // arrival: the partials are out before the count goes up; the last block sees every other block's partials
+    fence(Ordering::Release);
+    crate::gpu::sync_threads();
+    let flag = work as *mut u32;
+    if tid == 0 {
+        let arrived = unsafe { AtomicU32::from_ptr(counters.add(cg)) }.fetch_add(1, Ordering::AcqRel);
+        unsafe { *flag = (arrived as usize == ksplit - 1) as u32 };
+    }
+    crate::gpu::sync_threads();
+    if unsafe { *flag } == 0 { return; }
+    fence(Ordering::Acquire);
+    // every thread has read the flag before its bytes are written
+    crate::gpu::sync_threads();
+
+    // epilogue (the last block of the group): the splits in order, then the output Hadamard and svh
+    let valid = (nts - cg * COLS as usize).min(COLS as usize) * 16;
+    let o0 = cg * cols;
+    for r in 0..slots.len() {
+        if r < n {
+            let from = unsafe { part.add((slots[r] * groups + cg) * ksplit * cols) };
+            let mut o = tid;
+            while o < valid {
+                let mut s = 0f32;
+                for k in 0..ksplit { s += unsafe { *from.add(k * cols + o) }; }
+                unsafe { *work.add(o) = s };
+                o += step;
+            }
+            crate::gpu::sync_threads();
+            unsafe { hadamard_lds(work, valid, tid, step) };
+            let mut o = tid;
+            while o < valid {
+                unsafe { *y.add(slots[r] * outf + o0 + o) = *work.add(o) * RS2 * *svh.add(o0 + o) };
+                o += step;
+            }
+        }
     }
     if tid == 0 { unsafe { AtomicU32::from_ptr(counters.add(cg)) }.store(0, Ordering::Relaxed); }
 }

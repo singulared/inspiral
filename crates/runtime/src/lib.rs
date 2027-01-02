@@ -438,7 +438,7 @@ pub(crate) mod tests {
         let lowered: Vec<&str> = ops.split("\npub fn ").skip(1)
             .filter(|f| f.split_once('(').is_some_and(|(_, args)| args.starts_with("sink: Sink, ")))
             .map(|f| f.split("\n}\n").next().unwrap_or(f)).collect();
-        assert_eq!(lowered.len(), 69, "ops.rs's launches");
+        assert_eq!(lowered.len(), 71, "ops.rs's launches");
         for f in &lowered {
             let lowers = ["lower_into(sink, ", "lower_noted(sink, ", "lower_blas(sink, "].iter().any(|l| f.contains(l));
             assert!(holding(f, "unsafe").is_empty() && lowers, "a lowered launch: {f}");
@@ -521,7 +521,7 @@ pub(crate) mod tests {
                            ("ops/copy.rs", "widen"), ("ops/copy.rs", "cont"), ("ops/copy.rs", "concat_rows"),
                            ("ops/counters.rs", "fake"), ("ops/elem.rs", "add"),
                            ("ops/elem.rs", "scale"), ("ops/elem.rs", "mmv"), ("ops/elem.rs", "softmax_rows"),
-                           ("ops/elem.rs", "swiglu"), ("ops/kda.rs", "gdn_gate"),
+                           ("ops/elem.rs", "swiglu"), ("ops/exl3.rs", "exl3_share"), ("ops/kda.rs", "gdn_gate"),
                            ("ops/moe.rs", "softmax_router"), ("ops/moe.rs", "moe_combine_gated"),
                            ("ops/ngram.rs", "gated"), ("ops/ngram.rs", "convolved"),
                            ("ops/norm.rs", "rms_norm_node"), ("ops/norm.rs", "l2_norm_node"),

@@ -53,6 +53,41 @@ pub mod exl3_linear_ids {
     pub const NAME: &[u8] = b"exl3_linear_ids\0";
 }
 
+/// `exl3_share(ids, table, slots)`: the slots of a launch by their experts, for `exl3_linear_shared`. `ids` i32
+/// `[slots]`, 1 to MAX_SLOTS of them, has each slot's expert, 0 or more. `table` i32 `[slots][PLACE]` gets a place for
+/// every PER slots that name an expert, and for the rest of them: `[expert, n, slot 0 .. slot n − 1, −1 ..]`, n from 1
+/// to PER. The places stand in the order of their first slots, and the slots of an expert in theirs; each slot is in
+/// one place. The places that are left are `[−1, 0, −1 ..]`. Launched as one block of BLOCK with LDS_BYTES.
+pub mod exl3_share {
+    pub const NAME: &[u8] = b"exl3_share\0";
+    pub const BLOCK: u32 = 64;
+    pub const MAX_SLOTS: u32 = 256;
+    /// the most slots of a place: with 4, launches whose rows share few experts took longer than by `exl3_linear_ids`
+    pub const PER: u32 = 2;
+    /// the ints of a place
+    pub const PLACE: u32 = 2 + PER;
+    /// three numbers for each slot
+    pub const LDS_BYTES: u32 = MAX_SLOTS * 3 * 4;
+}
+
+/// `exl3_linear_shared(x, trellis, suh, svh, y, part, counters, table, kts, nts, k, x_div)`: `exl3_linear_ids` with the
+/// weights of an expert decoded once for the slots of a place of `table`, which is `exl3_share`'s, in place of `ids`.
+/// All other arguments are `exl3_linear_ids`', of the same sizes, and so is y, bit for bit: a slot's sums are the same
+/// products in the same order. Launched as (ceil(nts/COLS), ksplit, slots) blocks, one for each place of the table, of
+/// which those without an expert return at once, with `lds_bytes(kts/ksplit)`.
+pub mod exl3_linear_shared {
+    use super::{exl3_linear, exl3_share::PER};
+    pub const NAME: &[u8] = b"exl3_linear_shared\0";
+    /// At least what `exl3_linear_ids` takes, though up to 85 tile rows need less: the LDS of a block decides how many
+    /// of them run at once, and with the 8 KiB that 64 tile rows need some launches took 7 % longer on gfx1151.
+    /// The need: a slot's activations in f32, then those of all PER in fp16; after the product the same bytes hold the
+    /// waves' sums of one slot and then its outputs, which `exl3_linear_ids`' has room for.
+    pub const fn lds_bytes(per: u32) -> u32 {
+        let (need, ids) = (per * 16 * 4 + PER * per * 16 * 2, exl3_linear::lds_bytes(per, 1));
+        if need > ids { need } else { ids }
+    }
+}
+
 /// `exl3_rot(x, pre, post, y, y16, d)`: the dense EXL3 linears' Hadamards at prefill, one pass each side:
 /// y `[rows][d]` = H(x ⊙ pre)/√128 ⊙ post, H per 128-block of a row, `pre`/`post` f32 `[d]` or null (no scale); y16
 /// non-null takes the output in fp16 instead of y. d a multiple of 128. Launched as (ceil(d / CHUNK), rows) blocks of

@@ -39,7 +39,8 @@ pub use vocab::{abi_hash, Elem, Entry, Field, FieldInfo, In, InOut, Kernel, Kind
 pub use dsa::{indexer_pool, sel_expand, sparse_attn, sparse_attn_wmma};
 pub use elem::{add_f32, copy, embed_q8, gather_rows, hc_mean, kda_gate, mmv, permute3, permute3_h, softmax_rows, swiglu,
                transpose};
-pub use exl3::{exl3_dequant_t, exl3_fold, exl3_fold_t, exl3_linear, exl3_linear_ids, exl3_moe_gemm, exl3_rot};
+pub use exl3::{exl3_dequant_t, exl3_fold, exl3_fold_t, exl3_linear, exl3_linear_ids, exl3_linear_shared, exl3_moe_gemm,
+               exl3_rot, exl3_share};
 pub use hc::{hc_mix, hc_post};
 pub use kda::{gdn_gate, gdn_scan, kda_conv, kda_put, kda_scan, kda_win, KdaEntry};
 pub use legacy::{exl3_dequant, exl3_gemv_spike, expf_probe, lds_echo, lds_probe, shadow_cmp, topk_argsort, topk_compact,

@@ -37,6 +37,15 @@ impl Layer {
         Self::new(format!("random {inputs} x {outputs}"), k, bytes, suh, svh)
     }
 
+    /// This layer with its trellis turned by `by` tiles and scales from `random`: another layer at little cost.
+    pub fn turned(&self, by: usize, random: &mut Random) -> Self {
+        let mut bytes = self.bytes.clone();
+        bytes.rotate_left(by * 32 * self.k as usize);
+        let mut scales = |count| (0..count).map(|_| random.scale()).collect();
+        let (suh, svh) = (scales(self.suh.len()), scales(self.svh.len()));
+        Self::new(self.name.clone(), self.k, bytes, suh, svh)
+    }
+
     /// The layer `name` of a pack of ExLlamaV3.
     pub fn read(pack: &Checkpoint, name: &str) -> Result<Self, Box<dyn Error>> {
         let part = |part: &str| {
@@ -163,7 +172,8 @@ pub fn packed(matrix: &Array2<f32>) -> Vec<f32> {
 pub struct Random(pub u64);
 
 impl Random {
-    fn next(&mut self) -> u64 {
+    /// 64 random bits.
+    pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut value = self.0;
         value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

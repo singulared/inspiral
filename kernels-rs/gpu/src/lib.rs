@@ -779,6 +779,41 @@ exl3_linear_ids! {
     }
 } }
 
+exl3_share! {
+    /// The slots of a launch by their experts, `abi::exl3_share`.
+    (Args { ids: In::<i32>(ids), table: Out(table), slots }) => {
+    use abi::exl3_share::{BLOCK, LDS_BYTES, MAX_SLOTS};
+    gpu::guard(BLOCK, LDS_BYTES);
+    if slots > MAX_SLOTS { core::intrinsics::abort(); }
+    unsafe { exl3::share(ids, table, slots) }
+} }
+
+exl3_linear_shared! {
+    /// The expert GEMV with an expert decoded once for the slots of a place, `abi::exl3_linear_shared`: block z has
+    /// place z of the table. Pointers move to the place's expert and counters; the body finds the slots' inputs,
+    /// outputs and partials.
+    (Args { x: In(x), trellis: In(trellis), suh: In(suh), svh: In(svh), y: Out(y), part: InOut(part),
+            counters: InOut(counters), table: In::<i32>(table), kts, nts, k, x_div }) => {
+    use abi::exl3_linear::{BLOCK, COLS};
+    use abi::{exl3_linear_shared::lds_bytes, exl3_share::PLACE};
+    gpu::guard(BLOCK, lds_bytes(kts / gpu::dispatch().grid_size_y));
+    let z = workgroup_id_z() as usize;
+    let place = unsafe { table.add(z * PLACE as usize) };
+    let (e, n) = unsafe { (*place, *place.add(1) as usize) };
+    if e < 0 { return; }
+    let slots = core::array::from_fn(|r| unsafe { *place.add(2 + r) } as usize);
+    let (e, inf, outf) = (e as usize, 16 * kts as usize, 16 * nts as usize);
+    let tw = (kts * nts * 16 * k) as usize;
+    let (trellis, suh, svh) = unsafe { (trellis.add(e * tw), suh.add(e * inf), svh.add(e * outf)) };
+    let (counters, x_div) = (unsafe { counters.add(z * nts.div_ceil(COLS) as usize) }, x_div as usize);
+    macro_rules! at {
+        ($rate:literal) => { unsafe {
+            exl3::linear_shared::<$rate>(x, trellis, suh, svh, y, part, counters, slots, n, kts, nts, x_div)
+        } };
+    }
+    match k { 2 => at!(2), 3 => at!(3), 4 => at!(4), _ => at!(5) }
+} }
+
 /// The decode GEMV spike at K = 2 and K = 3; see `abi::exl3_gemv_spike` and exl3.rs.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn exl3_gemv_spike2(trellis: *const u16, x: *const f16, part: *mut f32, kts: u32, nts: u32) {
