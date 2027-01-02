@@ -3,12 +3,13 @@
 //! the pack.
 
 use inspiral_qwen4::checkpoint::{CheckpointRows, CheckpointSource};
+use inspiral_qwen4::model::LayerSource;
 use inspiral_qwen4::ngram_embedding::NgramHash;
 use inspiral_qwen4::rows::Rows;
 use inspiral_runtime::tensor::Ty;
 
 use crate::error::Error;
-use crate::graph::STEP_ROWS;
+use crate::graph::{CHUNK_ROWS, STEP_ROWS};
 use crate::states::{BlockRow, Bound, CellRow, Position};
 
 /// Tokens of a text that follow one another, more than [`STEP_ROWS`] of them.
@@ -33,6 +34,29 @@ impl Chunk {
             return Err(format!("a chunk of {tokens} tokens from the one at {}", from.0));
         }
         Ok(Self { from: from.0, tokens })
+    }
+
+    /// The chunks that take the `tokens` tokens from the one at `from` on, one after another: each of up to
+    /// [`CHUNK_ROWS`] tokens, and as many as that for all but the last two at most. The last but one is shorter where
+    /// the rest after it would be too small for a chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason of [`Chunk::new`].
+    pub fn cut(from: Position, tokens: usize) -> Result<Vec<Self>, String> {
+        let (mut at, mut left, mut chunks) = (from.0, tokens, Vec::new());
+        loop {
+            let most = left.min(CHUNK_ROWS);
+            let rows = match left - most {
+                0 => most,
+                rest => most - (STEP_ROWS + 1).saturating_sub(rest),
+            };
+            chunks.push(Self::new(Position(at), rows)?);
+            (at, left) = (at + rows, left - rows);
+            if left == 0 {
+                return Ok(chunks);
+            }
+        }
     }
 
     /// The position of its first token.
@@ -136,8 +160,10 @@ impl Places {
     }
 }
 
-/// The tables of which a chunk needs some rows, and which stay in the pack: those of the n-gram embeddings.
+/// The tables of which a chunk needs some rows, and which stay in the pack: the embedding of the tokens, and those of
+/// the n-gram embeddings.
 pub struct Tables<T = CheckpointRows> {
+    embedding: T,
     /// The layer and its hash.
     ngrams: Vec<(usize, NgramHash<T>)>,
 }
@@ -155,11 +181,27 @@ impl Tables {
                 ngrams.push((index, hash));
             }
         }
-        Ok(Self { ngrams })
+        Ok(Self {
+            embedding: source.embedding().clone(),
+            ngrams,
+        })
+    }
+}
+
+#[cfg(test)]
+impl<T> Tables<T> {
+    /// Tables that a test gives.
+    pub(crate) fn given(embedding: T, ngrams: Vec<(usize, NgramHash<T>)>) -> Self {
+        Self { embedding, ngrams }
     }
 }
 
 impl<T: Rows> Tables<T> {
+    /// The number of tokens that have an embedding.
+    pub fn vocabulary(&self) -> usize {
+        self.embedding.size().0
+    }
+
     /// The rows for the tokens of `chunk`. `text` has the tokens from the start of the text to the end of the chunk, or
     /// more.
     ///
@@ -169,10 +211,15 @@ impl<T: Rows> Tables<T> {
     ///
     /// # Panics
     ///
-    /// Panics if `text` ends before the chunk does.
+    /// Panics if `text` ends before the chunk does, or if a token of the chunk is not in the vocabulary.
     pub fn rows(&self, text: &[i64], chunk: Chunk) -> Result<HostRows, T::Error> {
         let of = |(index, hash): &(usize, _)| ngram_rows(hash, text, chunk).map(|rows| (*index, rows));
+        let tokens = text[chunk.from..chunk.end().0].iter();
+        let tokens: Vec<usize> = tokens
+            .map(|&token| usize::try_from(token).expect("a token of the vocabulary"))
+            .collect();
         Ok(HostRows {
+            embedding: bytes(self.embedding.gather(&tokens)?.iter()),
             ngrams: self.ngrams.iter().map(of).collect::<Result<_, _>>()?,
         })
     }
@@ -185,12 +232,17 @@ fn ngram_rows<T: Rows>(hash: &NgramHash<T>, text: &[i64], chunk: Chunk) -> Resul
     let before = chunk.from.min(hash.ngram_size() - 1);
     let rows = hash.rows(&text[chunk.from - before..chunk.end().0]);
     let rows: Vec<usize> = rows.outer_iter().skip(before).flatten().copied().collect();
-    let values = hash.table().gather(&rows)?;
-    Ok(values.iter().flat_map(|value| value.to_le_bytes()).collect())
+    Ok(bytes(hash.table().gather(&rows)?.iter()))
+}
+
+/// The bytes of `values`, as the device has them.
+pub(crate) fn bytes<'a>(values: impl IntoIterator<Item = &'a f32>) -> Vec<u8> {
+    values.into_iter().flat_map(|value| value.to_le_bytes()).collect()
 }
 
 /// What the CPU reads from the pack for the tokens of a chunk. [`Tables::rows`] makes it.
 pub struct HostRows {
+    embedding: Vec<u8>,
     ngrams: Vec<(usize, Vec<u8>)>,
 }
 
@@ -199,8 +251,14 @@ impl HostRows {
     #[cfg(test)]
     pub(crate) fn given(index: usize, rows: Vec<u8>) -> Self {
         Self {
+            embedding: Vec::new(),
             ngrams: vec![(index, rows)],
         }
+    }
+
+    /// The embeddings of the chunk's tokens.
+    pub(crate) fn embedding(&self) -> &[u8] {
+        &self.embedding
     }
 
     /// The n-gram embeddings of the chunk in layer `index`.
@@ -247,6 +305,31 @@ mod tests {
     }
 
     #[test]
+    fn tokens_are_cut_into_chunks() {
+        let cut = |tokens| {
+            let mut at = Position(5);
+            let chunks = Chunk::cut(at, tokens).unwrap().into_iter();
+            let sizes = chunks.map(|chunk| {
+                assert_eq!(chunk.from(), at);
+                at = chunk.end();
+                chunk.tokens()
+            });
+            sizes.collect::<Vec<_>>()
+        };
+        assert_eq!(cut(9), [9]);
+        assert_eq!(cut(2048), [2048]);
+        // A rest of 8 tokens or fewer is no chunk.
+        assert_eq!(cut(2049), [2040, 9]);
+        assert_eq!(cut(2056), [2047, 9]);
+        assert_eq!(cut(2057), [2048, 9]);
+        assert_eq!(cut(4096), [2048, 2048]);
+        assert_eq!(cut(4097), [2048, 2040, 9]);
+        for tokens in [0, 8] {
+            assert!(Chunk::cut(Position(0), tokens).is_err());
+        }
+    }
+
+    #[test]
     fn the_places_of_a_chunk_that_cuts_two_blocks() {
         let be = Backend::new(false, ExecOpts::default()).unwrap();
         let mut list = StateList::new(4);
@@ -285,9 +368,9 @@ mod tests {
             .map(|i| if i == 9 || i == 20 { end } else { 5 * i % 23 })
             .collect();
         let Ok(whole) = hash.embed(&text);
-        let tables = Tables {
-            ngrams: vec![(1, hash)],
-        };
+        // The embedding of a token is its number, twice.
+        let embedding = Array2::from_shape_fn((100, 2), |(token, _)| token as f32);
+        let tables = Tables::given(embedding, vec![(1, hash)]);
         for (from, tokens) in [
             (0, 40),
             (0, 9),
@@ -309,6 +392,10 @@ mod tests {
                 "{tokens} from {from}"
             );
             assert!(rows.ngram(0).is_none());
+            let found = rows.embedding().as_chunks().0;
+            let found: Vec<f32> = found.iter().map(|&bytes| f32::from_le_bytes(bytes)).collect();
+            let expected = text[from..from + tokens].iter().flat_map(|&token| [token as f32; 2]);
+            assert_eq!(found, expected.collect::<Vec<f32>>(), "{tokens} from {from}");
         }
     }
 }

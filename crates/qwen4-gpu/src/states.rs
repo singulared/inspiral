@@ -292,6 +292,14 @@ impl Bound {
             .map(|(_, tensor)| tensor)
     }
 
+    /// All states of layer `index`.
+    pub(crate) fn of_layer(&self, index: usize) -> impl Iterator<Item = &Ext> {
+        let states = self.states.specs.iter().zip(&self.tensors);
+        states
+            .filter(move |(spec, _)| spec.layer == index)
+            .map(|(_, tensor)| tensor)
+    }
+
     /// Sets the running values to zero, for a new text. The rows of the last text stay until they are written again.
     ///
     /// # Errors

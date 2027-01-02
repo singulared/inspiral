@@ -287,6 +287,11 @@ impl Graph {
         Pass::new(self, r, text, chunk)
     }
 
+    /// The size of the vector of a token in a branch.
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
     /// The epsilon of the model's norms.
     pub(crate) fn eps(&self) -> f32 {
         self.eps

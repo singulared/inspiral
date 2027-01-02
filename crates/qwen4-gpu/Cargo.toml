@@ -1,7 +1,7 @@
 [package]
 name = "inspiral-qwen4-gpu"
 version = "0.0.0"
-description = "Qwen4-35B-A3B on inspiral's GPU runtime: the weights of an EXL3 pack, states, layers and output head"
+description = "Qwen4-35B-A3B on inspiral's GPU runtime: from the tokens of a text to the logits of the next one"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"

@@ -19,15 +19,14 @@ The reference has run the text model of **Qwen4-35B-A3B** from a published EXL3 
 The published BF16 weights have not been run. The [development history](docs/history.md) covers the comparison
 with ExLlamaV3, experiments with expert precision and the migration from ggml.
 
-The GPU runtime (`crates/runtime`) and its kernels (`kernels-rs`) are here. No model in this repository runs on them
-yet (see the plan).
+The GPU runtime (`crates/runtime`) and its kernels (`kernels-rs`) are here. No program in this repository runs a
+model on them yet (see the plan).
 
 ## Plan
 
 The runtime and kernels first ran GLM-5.3-Flash in a separate engine. The kernels of Qwen4's operations are here too,
-each checked against the CPU reference. `crates/qwen4-gpu` puts them together: it has the weights of an EXL3 pack on the
-GPU, the states of a text, the layers over a chunk of tokens and the output head. The whole prefill and the decode steps
-follow.
+each checked against the CPU reference. `crates/qwen4-gpu` puts them together: it loads the weights of an EXL3 pack to
+the GPU and runs a whole prefill, from the tokens of a text to the logits of the next one. The decode steps follow.
 
 The CPU reference follows the published model description and configuration. Hugging Face transformers is used
 only as a test oracle: it supplies outputs for small random models. The MTP layer waits for a reference
@@ -42,7 +41,7 @@ implementation that runs it. A GGUF loader and a Rust converter for EXL3, the qu
 | `crates/loader`    | `inspiral-loader`: reads safetensors checkpoints (headers, tensors and rows)      |
 | `crates/mix`       | `inspiral-mix`: writes a pack in which some experts have more bits                |
 | `crates/qwen4`     | `inspiral-qwen4`: the CPU reference for Qwen4                                     |
-| `crates/qwen4-gpu` | `inspiral-qwen4-gpu`: Qwen4 on the GPU: weights, states, layers and output head   |
+| `crates/qwen4-gpu` | `inspiral-qwen4-gpu`: Qwen4 on the GPU: weights, states, layers, whole prefill    |
 | `crates/replay`    | `inspiral-replay`: runs token sequences with experts of two precisions            |
 | `crates/runtime`   | `inspiral-runtime`: the GPU runtime: recorder, plans, executor, memory, libraries |
 | `crates/tokenizer` | `inspiral-tokenizer`: the tokenizer of Qwen4                                      |
@@ -152,8 +151,9 @@ cargo test --manifest-path crates/runtime/Cargo.toml open_finds_the_installed_ro
 ```
 
 `crates/qwen4-gpu` builds on the runtime, so it is outside the workspace for the same reason and needs the same. Its
-tests write a small EXL3 pack and read each tensor back from a backend in host memory. They also record the layers at
-the sizes of the published model and hold their plans to `goldens/layers.txt`, without a GPU:
+tests write a small EXL3 pack and read each tensor back from a backend in host memory. They also record the
+whole model at its published sizes, without a GPU. The plans of the three kinds of layer and of what is before and after
+all layers are held to `goldens/layers.txt`:
 
 ```sh
 cargo fmt --manifest-path crates/qwen4-gpu/Cargo.toml --check

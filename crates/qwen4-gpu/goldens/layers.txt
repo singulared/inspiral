@@ -625,3 +625,27 @@ their mask: %27
 moe_input: %38
 moe_output: %54
 the experts: %47
+
+# Before the first layer and after the last one
+%0 Spread F32 [2048, 4, 64]
+    the embeddings
+%1 Cont F32 [2048, 4, 2]
+    %0+2031616 F32 [2048, 4, 2] by [4, 8192, 32768]
+%2 GatedResidualDown { eps: 1e-6 } F32 [260, 2]
+    %1
+    mixer.norm
+    mixer.down
+%3 GatedResidualUp F32 [2048, 2]
+    %1
+    mixer.norm
+    mixer.up
+    %2
+%4 Exl3Linear F32 [248320, 2]
+    %3
+    head.trellis
+    head.suh
+    head.svh
+    the counters (Restoring)
+    scratch 0 (Scratch)
+the stream: %0
+the vectors: %3

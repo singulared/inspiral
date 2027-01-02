@@ -1,4 +1,4 @@
-//! The layers of the model over a chunk of a text.
+//! The layers of the model over a chunk of a text, and what is before the first and after the last one.
 //!
 //! A layer adds to the stream twice: the output of its attention, then that of its experts. Each of the two reads the
 //! stream through a gated residual. A layer with an n-gram embedding adds that before both.
@@ -17,7 +17,9 @@ use inspiral_runtime::ops::kda::{gdn_gate, gdn_scan, kda_conv, kda_keep};
 use inspiral_runtime::ops::moe::{Routing, exl3_moe_gemm, moe_combine_gated, softmax_router};
 use inspiral_runtime::ops::ngram::{ngram_embedding, ngram_keep};
 use inspiral_runtime::ops::norm::{l2_norm_add_eps, rms_norm_gate};
-use inspiral_runtime::ops::residual::{Branches, gated_residual_read_blas, gated_residual_write};
+use inspiral_runtime::ops::residual::{
+    Branches, gated_residual_mix, gated_residual_read_blas, gated_residual_write, spread, stream_rows,
+};
 use inspiral_runtime::ops::sparse::{
     Chosen, NormRope, block_choice, chosen_cells, rms_norm_rope, rows_mean, sparse_attn_kv,
 };
@@ -42,6 +44,8 @@ enum Input {
     Places(Vec<u8>),
     /// The n-gram embeddings of this layer, from the pack.
     Ngram(usize),
+    /// The embeddings of the tokens, from the pack.
+    Embedding,
 }
 
 /// The places of the chunk's tokens as inputs of the recording: the fields of [`Places`].
@@ -83,8 +87,6 @@ pub struct Pass<'a> {
     chunk: Chunk,
     places: Option<PlaceInputs>,
     inputs: Vec<(Tn, Input)>,
-    /// The layers that it has recorded.
-    done: Vec<usize>,
 }
 
 impl<'a> Pass<'a> {
@@ -103,8 +105,48 @@ impl<'a> Pass<'a> {
             chunk,
             places: None,
             inputs: Vec::new(),
-            done: Vec::new(),
         })
+    }
+
+    /// Records the stream before the first layer: the embedding of each token, in every branch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime's reason.
+    pub fn embedding(&mut self) -> Result<Branches, String> {
+        let hidden = self.graph.hidden() as i64;
+        let embedding = self.r.input(Ty::F32, &[hidden, self.chunk.rows()])?;
+        self.inputs.push((embedding, Input::Embedding));
+        spread(self.r, embedding)
+    }
+
+    /// Records what the output head reads for the last `tokens` tokens of the chunk, F32 [hidden, tokens], from the
+    /// stream `x` after the last layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason if `x` has not so many rows, or 0 are asked for, or the runtime's.
+    ///
+    /// # Panics
+    ///
+    /// Can panic if `x` is of another recording.
+    pub fn vectors(&self, x: Branches, tokens: usize) -> Result<Tn, String> {
+        let r = self.r;
+        let d = r.d(x.tensor());
+        let (hidden, branches, rows) = (d.ne[0], d.ne[1], d.ne[2]);
+        let (wanted, row) = (tokens as i64, d.nb[2]);
+        if !(1..=rows).contains(&wanted) {
+            return Err(format!("the vectors of {tokens} tokens, from a stream of {rows}"));
+        }
+        let last = r.view_3d(
+            x.tensor(),
+            [hidden, branches, wanted],
+            d.nb[1],
+            row,
+            (rows - wanted) as usize * row,
+        )?;
+        let mixer = self.graph.weights().mixer.of(r, self.graph.eps())?;
+        gated_residual_mix(r, stream_rows(r, last)?, &mixer)
     }
 
     /// Records layer `index` over the stream `x`, and the launches that store what it keeps for the next tokens of the
@@ -126,11 +168,9 @@ impl<'a> Pass<'a> {
             return Err(format!("a stream of {rows} rows, for a chunk of {}", self.chunk.rows()));
         }
         // A second time the layer would go on from the states that the first has changed, or from those before it.
-        // Another pass shows by its stores of the running values, which a sparse attention does not have.
-        if self.done.contains(&index) || self.text.lanes(index).any(|lane| self.stored(lane)) {
+        if self.text.of_layer(index).any(|state| self.stored(state)) {
             return Err(format!("layer {index} is in the recording already"));
         }
-        self.done.push(index);
         let others = || format!("the states of layer {index} are not those of its weights");
         let (x, after_ngram) = match (&layer.ngram, states.ngram) {
             (None, None) => (x, None),
@@ -158,7 +198,7 @@ impl<'a> Pass<'a> {
         let (moe_input, site) = gated_residual_read_blas(r, x, &residual)?;
         let (moe_output, routing) = self.moe(&layer.moe, moe_input)?;
         let x = gated_residual_write(r, site, moe_output)?;
-        self.stores_its_lanes(index)?;
+        self.stores_its_states(index)?;
         let parts = Parts {
             after_ngram,
             attention_input,
@@ -181,6 +221,7 @@ impl<'a> Pass<'a> {
         let of = |(tensor, input): &'b (Tn, Input)| {
             let bytes = match input {
                 Input::Places(bytes) => bytes,
+                Input::Embedding => rows.embedding(),
                 Input::Ngram(index) => {
                     let missing = || format!("no n-gram embeddings for layer {index}");
                     rows.ngram(*index).ok_or_else(missing)?
@@ -239,10 +280,25 @@ impl<'a> Pass<'a> {
         self.r.sink(store);
     }
 
-    /// Whether a sink of the recording writes to the running value `lane`.
-    fn stored(&self, lane: &Ext) -> bool {
+    /// Records the launch that writes `rows` to the rows `places` of `state`, and gives all of it with them. It is a
+    /// sink although the layer reads what it gives: a chunk without an output does not need all that its last layers
+    /// compute, and its rows must still be there for the next chunk.
+    ///
+    /// # Safety
+    ///
+    /// In every run, each of `places` is a row of `state`.
+    unsafe fn store_rows<K>(&self, state: State<K>, rows: Tn, places: Tn) -> Result<Tn, String> {
+        let state = self.r.external(self.text.tensor(state));
+        // SAFETY: the caller's condition is that of the builder.
+        let stored = unsafe { set_rows(self.r, state, rows, places)? };
+        self.r.sink(stored);
+        Ok(stored)
+    }
+
+    /// Whether a sink of the recording writes to `state`.
+    fn stored(&self, state: &Ext) -> bool {
         let r = self.r;
-        let lane = r.external(lane);
+        let state = r.external(state);
         let root = |t: Tn| match r.mem(t) {
             Mem::View { root, .. } => root,
             _ => t,
@@ -251,16 +307,16 @@ impl<'a> Pass<'a> {
             let node = r.recorded(sink);
             let mut sources = node.src.iter().zip(node.eff);
             sources.any(|(source, eff)| {
-                matches!(eff, Eff::Out | Eff::OutPart | Eff::InOut) && source.map(root) == Some(lane)
+                matches!(eff, Eff::Out | Eff::OutPart | Eff::InOut) && source.map(root) == Some(state)
             })
         })
     }
 
-    /// An `Err` unless the recording stores each running value of layer `index`. Without that the next chunk would go on
-    /// from the values of the last one, and its output would only be a little wrong.
-    fn stores_its_lanes(&self, index: usize) -> Result<(), String> {
-        match self.text.lanes(index).find(|lane| !self.stored(lane)) {
-            Some(lane) => Err(format!("layer {index} does not store its state {:?}", lane.name)),
+    /// An `Err` unless the recording stores each state of layer `index`, whatever its outputs are. Without that the
+    /// next chunk would read what was there before this one, and its output would only be a little wrong.
+    fn stores_its_states(&self, index: usize) -> Result<(), String> {
+        match self.text.of_layer(index).find(|state| !self.stored(state)) {
+            Some(state) => Err(format!("layer {index} does not store its state {:?}", state.name)),
             None => Ok(()),
         }
     }
@@ -386,9 +442,9 @@ impl<'a> Pass<'a> {
         let value = self.quantized(&w.v, x)?;
         // SAFETY: each run has the rows of the chunk's tokens here, by the condition of `Graph::pass`, and `Pass::new`
         // holds those to the rows that the states have.
-        let keys = unsafe { set_rows(r, r.external(self.text.tensor(states.keys)), key, places.cells)? };
+        let keys = unsafe { self.store_rows(states.keys, key, places.cells)? };
         // SAFETY: as above.
-        let values = unsafe { set_rows(r, r.external(self.text.tensor(states.values)), value, places.cells)? };
+        let values = unsafe { self.store_rows(states.values, value, places.cells)? };
 
         // The heads of the indexer's queries, and as the last head its key.
         let index_head = w.indexer.q_norm.d.ne[0];
@@ -398,9 +454,8 @@ impl<'a> Pass<'a> {
         let query_index = r.view_3d(product, [index_head, heads, rows], head_bytes, row, 0)?;
         let query_index = rms_norm_rope(r, query_index, &norm(&w.indexer.q_norm)?, places.positions)?;
         let key_index = r.view_2d(product, index_head, rows, row, heads as usize * head_bytes)?;
-        let index_keys = r.external(self.text.tensor(states.index_keys));
         // SAFETY: as above.
-        let index_keys = unsafe { set_rows(r, index_keys, key_index, places.cells)? };
+        let index_keys = unsafe { self.store_rows(states.index_keys, key_index, places.cells)? };
         // The key of each block that is complete now: the mean of its tokens' keys, at the place of its first token.
         // SAFETY: as above. The cells are of blocks that end in the chunk, so they are rows of the cache, and the chunk
         // or one before it wrote them.
@@ -409,9 +464,8 @@ impl<'a> Pass<'a> {
         let mean = r.view_3d(mean, [index_head, 1, ended], head_bytes, head_bytes, 0)?;
         let key_block = rms_norm_rope(r, mean, &norm(&w.indexer.k_norm)?, places.ended_positions)?;
         let key_block = r.view_2d(key_block, index_head, ended, head_bytes, 0)?;
-        let block_keys = r.external(self.text.tensor(states.block_keys));
         // SAFETY: as above, with the rows of those blocks.
-        let block_keys = unsafe { set_rows(r, block_keys, key_block, places.ended_rows)? };
+        let block_keys = unsafe { self.store_rows(states.block_keys, key_block, places.ended_rows)? };
 
         // No token of the chunk sees a later block than the last complete one, so the others need no score.
         let blocks = self.chunk.end().0 / graph.states().tokens_per_block();
@@ -471,15 +525,15 @@ mod tests {
     use inspiral_runtime::lk::Eff;
     use inspiral_runtime::ops::copy::copy;
     use inspiral_runtime::ops::residual::{Branches, stream_rows};
-    use inspiral_runtime::rec::{Desc, Effects, Ext, Leaf, Mem, Op, Planned, Rec, Tn};
+    use inspiral_runtime::rec::{Desc, Effects, Ext, Leaf, Mem, Name, Op, Planned, Rec, Tn};
     use inspiral_runtime::tensor::Ty::{F32, I32};
 
-    use super::{Parts, Pass, PlaceInputs};
+    use super::{Input, Parts, Pass, PlaceInputs};
     use crate::chunk::{Chunk, HostRows};
     use crate::graph::{AttentionStates, CHUNK_ROWS, Graph};
     use crate::states::{Bound, Kind, Position, StateList};
     use crate::weights::published::{config, weights};
-    use crate::weights::{Attention, GatedResidual, Matrix, Stack};
+    use crate::weights::{Attention, GatedResidual, Matrix, Mixer, Stack};
 
     /// A backend without a device, the graph of the published pack, and the memory of a text. The weights have
     /// addresses and no memory, so a plan can be made of them and not run.
@@ -589,7 +643,13 @@ mod tests {
                 }
             }
         }
-        name(&graph.weights().rates, "rates".to_owned());
+        let weights = graph.weights();
+        let Mixer { norm, down, up } = &weights.mixer;
+        name(norm, "mixer.norm".to_owned());
+        name(down, "mixer.down".to_owned());
+        name(up, "mixer.up".to_owned());
+        matrix(&mut name, &weights.head, "head".to_owned());
+        name(&weights.rates, "rates".to_owned());
         name(text.block_cells(), "block_cells".to_owned());
         name(text.block_ends(), "block_ends".to_owned());
         names
@@ -598,7 +658,11 @@ mod tests {
     /// The names of the inputs of `pass`.
     fn inputs(pass: &Pass, x: Tn) -> HashMap<Tn, &'static str> {
         let mut names = HashMap::from([(x, "the stream")]);
-        names.extend(pass.inputs.iter().map(|(tensor, _)| (*tensor, "the n-gram embeddings")));
+        names.extend(pass.inputs.iter().filter_map(|(tensor, input)| match input {
+            Input::Embedding => Some((*tensor, "the embeddings")),
+            Input::Ngram(_) => Some((*tensor, "the n-gram embeddings")),
+            Input::Places(_) => None,
+        }));
         if let Some(PlaceInputs {
             positions,
             cells,
@@ -639,7 +703,7 @@ mod tests {
         r: &Rec,
         persistent: &HashMap<u64, String>,
         inputs: &HashMap<Tn, &'static str>,
-        parts: &Parts,
+        parts: &[(&str, Option<Tn>)],
     ) -> String {
         let planned = held(r);
         let mut made = HashMap::new();
@@ -666,6 +730,8 @@ mod tests {
                     }
                     _ => match persistent.get(&r.ext(root).unwrap().at.0.get()) {
                         Some(name) => name.clone(),
+                        // The runtime gives nobody the tensor of these counters, so they have its name for them.
+                        None if r.recorded(root).name == Name::new("exl3.counters") => "the counters".to_owned(),
                         None => panic!("a tensor without a name: {:?}", r.recorded(root)),
                     },
                 };
@@ -695,28 +761,9 @@ mod tests {
             }
             made.insert(t, number);
         }
-        let Parts {
-            after_ngram,
-            attention_input,
-            attention_output,
-            chosen,
-            moe_input,
-            moe_output,
-            routing,
-        } = parts;
-        let parts = [
-            ("after_ngram", *after_ngram),
-            ("attention_input", Some(*attention_input)),
-            ("attention_output", Some(*attention_output)),
-            ("the chosen cells", chosen.as_ref().map(|chosen| chosen.cells())),
-            ("their mask", chosen.as_ref().map(|chosen| chosen.mask())),
-            ("moe_input", Some(*moe_input)),
-            ("moe_output", Some(*moe_output)),
-            ("the experts", Some(routing.ids())),
-        ];
         for (name, part) in parts {
             if let Some(part) = part {
-                writeln!(text, "{name}: %{}", made[&part]).unwrap();
+                writeln!(text, "{name}: %{}", made[part]).unwrap();
             }
         }
         text
@@ -729,8 +776,40 @@ mod tests {
         let input = r.input(F32, &[2048, 4, 64]).unwrap();
         let (x, parts) = pass.layer(index, stream_rows(&r, input).unwrap()).unwrap();
         r.out(x.tensor());
+        let Parts {
+            after_ngram,
+            attention_input,
+            attention_output,
+            chosen,
+            moe_input,
+            moe_output,
+            routing,
+        } = &parts;
+        let parts = [
+            ("after_ngram", *after_ngram),
+            ("attention_input", Some(*attention_input)),
+            ("attention_output", Some(*attention_output)),
+            ("the chosen cells", chosen.as_ref().map(|chosen| chosen.cells())),
+            ("their mask", chosen.as_ref().map(|chosen| chosen.mask())),
+            ("moe_input", Some(*moe_input)),
+            ("moe_output", Some(*moe_output)),
+            ("the experts", Some(routing.ids())),
+        ];
         let text = launches(&r, names, &inputs(&pass, input), &parts);
         text.replace(&format!("layer {index} "), "")
+    }
+
+    /// The plan of what is around the layers, without a layer: the stream from the embeddings of 64 tokens, and the
+    /// logits of the last two.
+    fn plan_around(graph: &Graph, text: &Bound, names: &HashMap<u64, String>) -> String {
+        let r = Rec::new();
+        let mut pass = begin(graph, &r, text, chunk(30, 64)).unwrap();
+        let x = pass.embedding().unwrap();
+        let stream = x.tensor();
+        let vectors = pass.vectors(x, 2).unwrap();
+        r.out(graph.head(&r, vectors).unwrap());
+        let parts = [("the stream", Some(stream)), ("the vectors", Some(vectors))];
+        launches(&r, names, &inputs(&pass, Tn::default()), &parts)
     }
 
     #[test]
@@ -756,7 +835,11 @@ mod tests {
             ("a Gated DeltaNet after the n-gram embedding", 1),
             ("a sparse attention", 3),
         ];
-        let found = found.map(|(what, index)| format!("# The layer with {what}\n{}", plans[index]));
+        let mut found = found
+            .map(|(what, index)| format!("# The layer with {what}\n{}", plans[index]))
+            .to_vec();
+        let around = plan_around(&graph, &text, &names);
+        found.push(format!("# Before the first layer and after the last one\n{around}"));
         let found = found.join("\n");
         let crate_ = Path::new(env!("CARGO_MANIFEST_DIR"));
         let frozen = fs::read_to_string(crate_.join("goldens/layers.txt")).unwrap_or_default();
@@ -775,11 +858,11 @@ mod tests {
         let (_, graph, text) = published(64);
         let r = Rec::new();
         let pass = begin(&graph, &r, &text, chunk(0, 16)).unwrap();
-        // Before a layer is recorded, nothing stores its running values. A sparse attention has none.
-        let reason = |index| pass.stores_its_lanes(index).unwrap_err();
+        // Before a layer is recorded, nothing stores its states.
+        let reason = |index| pass.stores_its_states(index).unwrap_err();
         assert_eq!(reason(0), "layer 0 does not store its state \"window\"");
         assert_eq!(reason(1), "layer 1 does not store its state \"ngram_window\"");
-        pass.stores_its_lanes(3).unwrap();
+        assert_eq!(reason(3), "layer 3 does not store its state \"keys\"");
         // One of the two alone is not enough.
         let window = r.external(text.lanes(0).next().unwrap());
         let value = r.input(F32, &[3, 8192]).unwrap();
@@ -826,12 +909,23 @@ mod tests {
         let mut second = begin(&graph, &r, &text, chunk(16, 16)).unwrap();
         for index in [0, 1, 3] {
             let _ = first.layer(index, stream(&r, 16)).unwrap();
-            let reason = first.layer(index, stream(&r, 16)).err().unwrap();
-            assert_eq!(reason, format!("layer {index} is in the recording already"));
+            for pass in [&mut first, &mut second] {
+                let reason = pass.layer(index, stream(&r, 16)).err().unwrap();
+                assert_eq!(reason, format!("layer {index} is in the recording already"));
+            }
         }
-        for index in [0, 1] {
-            let reason = second.layer(index, stream(&r, 16)).err().unwrap();
-            assert_eq!(reason, format!("layer {index} is in the recording already"));
+    }
+
+    #[test]
+    fn the_vectors_are_of_tokens_of_the_chunk() {
+        let (_, graph, text) = published(32);
+        let r = Rec::new();
+        let pass = begin(&graph, &r, &text, chunk(0, 12)).unwrap();
+        let vectors = pass.vectors(stream(&r, 12), 12).unwrap();
+        assert_eq!(r.d(vectors).ne, [2048, 12, 1, 1]);
+        for tokens in [0, 13] {
+            let reason = pass.vectors(stream(&r, 12), tokens).err().unwrap();
+            assert_eq!(reason, format!("the vectors of {tokens} tokens, from a stream of 12"));
         }
     }
 
