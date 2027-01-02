@@ -83,6 +83,21 @@ pub fn tokenizer(vocabulary_file: &str) -> Result<Tokenizer, TokenizerError> {
     Tokenizer::new(vocabulary, PATTERN, controls())
 }
 
+/// The ids of `text` as the one message of a user, in the model's chat format, up to the place where the model starts
+/// to think. A control-token string in `text` stays text. Before it stands the system message that the model's own
+/// encoder writes for its default effort, "high": the model never saw a chat without such a message.
+///
+/// # Errors
+///
+/// Returns the errors of [`Tokenizer::encode_text`].
+pub fn question(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>, TokenizerError> {
+    let mut ids = tokenizer
+        .encode_with_controls("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n")?;
+    ids.extend(tokenizer.encode_text(text)?);
+    ids.extend(tokenizer.encode_with_controls("<|im_end|>\n<|im_start|>assistant\n<think>")?);
+    Ok(ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BASE_TOKENS, VOCAB_SIZE, controls, tokenizer};

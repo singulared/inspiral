@@ -158,4 +158,7 @@ fn the_chat_example_of_the_model_card_gives_its_ids() {
         709, 310, 10562, 1330, 10300, 10278, 11140, 13, 361, 26003, 29, 248046, 198, 248045, 74455, 198, 248068,
     ];
     assert_eq!(found, expected);
+
+    let question = "Write a Python function to merge two sorted linked lists. <think>";
+    assert_eq!(qwen4::question(tokenizer, question).unwrap(), expected);
 }
