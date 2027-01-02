@@ -1009,7 +1009,7 @@ mod tests {
     use crate::ops::LidParams;
     use crate::lk::{DstEff, Eff, Lk};
     use crate::mem::{in_table, owners, regions, Packed, Region};
-    use crate::rec::{digests, golden, Desc, DevPtr, Ext, ExtKey, Fit, Id, Import, Io, Mem, Name, Op, Out,
+    use crate::rec::{digests, golden, Desc, DevPtr, Ext, ExtKey, Fit, Id, Import, Io, Leaf, Mem, Name, Op, Out,
                               PlanId, Planned, Rec, Tn, ALIGN};
     use crate::tests::{crate_sources, engine_thread, mid_tally, non_test, tally};
     use crate::tensor::{Ty, MAX_SRC, T};
@@ -1210,6 +1210,8 @@ mod tests {
         views_of_ext: usize,
         views_of_views: usize,
         views_of_leaves: usize,
+        /// scratch leaves whose life begins after the first node
+        late_leaves: usize,
         aliases: usize,
         aliases_on_ext: usize,
         /// launches within a source walked, within an external's
@@ -1349,6 +1351,14 @@ mod tests {
         let (list, leaves) = (p.order(), p.leaves());
         let node = |t: Id| tw.r.recorded(t);
         let root = |t: Id| match tw.r.mem(t) { Mem::View { root, .. } => root, _ => t };
+        // a life begins at the first node that touches its root, and an input's before the run
+        for (&t, life) in p.owned().iter().zip(p.lives()) {
+            let touches = |&n: &Id| once(n).chain(node(n).src.into_iter().flatten()).any(|s| root(s) == t);
+            let first = list.iter().position(touches).expect("a node that touches it") as u32;
+            let input = node(t).op == Op::Leaf(Leaf::Input);
+            assert_eq!(life.from, if input { 0 } else { first }, "{what}: node {} lives from there", t.index());
+            seen.late_leaves += (leaves.contains(&t) && life.from > 0) as usize;
+        }
         let made = |t: Id| matches!(tw.r.mem(root(t)), Mem::External(_));
         let (viewing, leaf) = (|t: Id| matches!(node(t).op, Op::View(_)), |t: Id| matches!(node(t).op, Op::Leaf(_)));
         seen.tensors += tw.ids.len();
@@ -1414,7 +1424,9 @@ mod tests {
     /// outputs and sinks, nodes no role reaches, and unnamed inputs, those finish's lives check refuses among them (a
     /// launch on a view past its root, counted apart from the views the Rec refuses). Each DAG's line is held to its
     /// line in goldens/dags.tsv (`golden`), a file whose lines were proved against ggml's own plans of the same DAGs
-    /// when it was made; a floor on each thing reached, finish's refusals (lives and unread inputs) among them
+    /// when it was made. Since then a scratch leaf lives from the first node that touches it and not from the first of
+    /// all: in 1,530 of the plans some lives begin later, in 1,016 of these tensors have other places, and nothing else
+    /// changed. The test has a floor on each thing reached, finish's refusals (lives and unread inputs) among them
     #[test]
     fn rec_walks_and_lives_as_frozen() {
         const DAGS: usize = 4000;
@@ -1435,6 +1447,7 @@ mod tests {
                   s.withins_on_ext, s.intos, s.intos_shared, s.again, s.empty, s.padded, s.shared_leaves, s.repeated,
                   s.unreached, s.leaves_flagged, s.outs_pinned, s.fits, s.unread, s.renamed, s.short, s.lives);
         for (what, n) in [("views", s.views), ("refused views", s.refused), ("views of leaves", s.views_of_leaves),
+                          ("scratch that begins later", s.late_leaves),
                           ("views of externals", s.views_of_ext), ("views of views", s.views_of_views),
                           ("in-place launches", s.aliases), ("in place on externals", s.aliases_on_ext),
                           ("launches within a source", s.withins), ("within externals", s.withins_on_ext),

@@ -22,8 +22,8 @@ pub unsafe fn sgemm(ctx: &Rec, a: Tn, b: Tn) -> Result<Tn, String> {
 }
 
 /// ggml's `mul_mat(w, x)` for an F16 weight where ggml hands it to hipBLAS (gfx1151: more than 16 columns; 9-16 here
-/// too, where ggml would take `mmf`), as ggml makes it. It is three nodes, so that their f16 buffers are intermediates
-/// the plan's layout reuses (as scratch leaves they would take memory of their own): x into f16 as ggml's convert does
+/// too, where ggml would take `mmf`), as ggml makes it. It is three nodes, so that each of their f16 buffers is an
+/// intermediate that has memory only between its two launches: x into f16 as ggml's convert does
 /// (`to_f16`), `hipblas::hgemm_like_ggml` (`hgemm`: 16-bit compute, an f16 result), the result into f32 (`widen`).
 /// w F16 `[k, m, B]` with contiguous rows (B heads at one stride), x F32 `[k, n > 8, B]` at any strides, no broadcast;
 /// y F32 [m, n, B] contiguous.

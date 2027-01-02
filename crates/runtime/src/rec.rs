@@ -1594,9 +1594,11 @@ fn set_output(nodes: &[Node], marks: &mut [Mark], t: Id) {
 
 /// The roots the plan owns and their lives, over the walk's node list: for each node, views of externals included, the
 /// node and then each source in slot order touched at the node's index. A touch of `t` at `i` finds its root and does
-/// nothing unless the plan owns it. The first makes the root's life -- from `i` if the root is in the node list and no
-/// input, else from 0; its size the HIP buffer type's (Desc::alloc_size) rounded up to ALIGN -- and puts the root in
-/// `owned`; every touch extends the life to `i`, and to the last node if `t` or its root is flagged OUTPUT.
+/// nothing unless the plan owns it. The first makes the root's life -- from `i`, or from 0 for an input, which is fed
+/// before the run; its size the HIP buffer type's (Desc::alloc_size) rounded up to ALIGN -- and puts the root in
+/// `owned`; every touch extends the life to `i`, and to the last node if `t` or its root is flagged OUTPUT. So a
+/// launch's scratch shares its bytes with that of the launches before and after it. (ggml's allocator, which the lives
+/// followed before, has every leaf live from 0: the scratch of all layers of a model at once.)
 fn lives(nodes: &[Node], marks: &mut [Mark], out: &mut Planned) {
     let last = (out.order.len().max(1) - 1) as u32;
     let Planned { order, owned, lives, .. } = out;
@@ -1609,7 +1611,7 @@ fn lives(nodes: &[Node], marks: &mut [Mark], out: &mut Planned) {
             Some(k) => k as usize,
             None => {
                 let input = nodes[r.index()].op == Op::Leaf(Leaf::Input);
-                let from = if marks[r.index()].walked && !input { i } else { 0 };
+                let from = if input { 0 } else { i };
                 let size = nodes[r.index()].d.alloc_size().div_ceil(ALIGN) * ALIGN;
                 marks[r.index()].life = Some(owned.len() as u32);
                 owned.push(r);
@@ -3048,14 +3050,14 @@ mod tests {
         assert_eq!(p.leaves(), ids(&[1, 0, 2]));
         assert_eq!(p.order(), ids(&[3, 4, 8, 9, 5, 6, 7]));
         assert_eq!((p.outs(), p.outs_i32(), p.inputs(), p.reads()), (&[y][..], &ids(&[5])[..], &[x][..], None));
-        // x read by its view (0) and h (1); h from 1 to put (6); part from 0 to y (3); y and ids to the end, the
+        // x read by its view (0) and h (1); h from 1 to put (6); part from h (1) to y (3); y and ids to the end, the
         // walk's last node; the cache's are not the plan's
         assert_eq!(p.owned(), ids(&[0, 4, 1, 9, 5]));
         let life = |size, from, to| Life { size, from, to };
-        assert_eq!(p.lives(), [life(1024, 0, 1), life(1024, 1, 6), life(1024, 0, 3), life(256, 3, 6), life(128, 4, 6)]);
+        assert_eq!(p.lives(), [life(1024, 0, 1), life(1024, 1, 6), life(1024, 1, 3), life(256, 3, 6), life(128, 4, 6)]);
         // the largest first, each at the lowest offset clear of those live with it: y in x's place, dead by then, and
         // ids right after y
-        assert_eq!((p.offsets(), p.need()), (&[0, 2048, 1024, 0, 256][..], 3072));
+        assert_eq!((p.offsets(), p.need()), (&[0, 1024, 2048, 0, 256][..], 3072));
         // the tape: h over x's view, after x, its root, and over part; y over h's last row; ids; put in place on kv's
         // rows, after kv
         let ops = vec![("h", 0, vec![2, 3]), ("y", 4, vec![5, 3]), ("ids", 6, vec![0]), ("put", 8, vec![0, 9])];
@@ -3087,8 +3089,27 @@ mod tests {
         assert_eq!(unnamed(false), Err("plan: input  is not reachable from any output".to_string()));
     }
 
+    /// A chain of launches, each with a scratch of its own: the plan takes the bytes of one scratch, whatever the
+    /// chain's length, beside the two outputs that are live at once
+    #[test]
+    fn launches_share_the_bytes_of_their_scratch() {
+        for launches in [2, 40] {
+            let r = Rec::new();
+            let mut x = r.input(Ty::F32, &[64]).expect("x");
+            for _ in 0..launches {
+                let part = r.leaf(Ty::F32, &[4096]).expect("part");
+                x = r.made(Lk::Exl3Linear, Ty::F32, &[64], &[(x, Eff::In), (part, Eff::Scratch)], Out::New,
+                           DstEff::Full, "y").expect("y");
+            }
+            r.out(x);
+            let mut p = Planned::default();
+            assert_eq!(r.finish(None, &mut p), Ok(Fit::Fits));
+            assert_eq!((p.owned().len(), p.need()), (1 + 2 * launches, 4096 * 4 + 2 * 256), "{launches} launches");
+        }
+    }
+
     /// `record`'s plan (finish_by_hand's: launches h, y, ids and put at steps 1, 3, 4 and 6; x, h, part, y and
-    /// ids owned, live 0-1, 1-6, 0-3, 3-6 and 4-6) holds its lives to its tape and roles, a sink's root to the end and
+    /// ids owned, live 0-1, 1-6, 1-3, 3-6 and 4-6) holds its lives to its tape and roles, a sink's root to the end and
     /// kv's, which it does not own, not at all; and refuses each plant, naming the launch at its step or the role, and
     /// the root: x's life a step short of h's read, h's begun a step past its making, h's a byte short of its bytes,
     /// x fed into a life begun at its reader, the output y's and the i32 output ids' a step short of the end, and a
@@ -3118,7 +3139,7 @@ mod tests {
             let want = format!("lives: plan {id:?}: {what}: owned root {k} (node {}) {l:?}", owned[k].index());
             assert_eq!(planted(k, l), Err(want));
         }
-        let sunk = format!("lives: plan {id:?}: {read}: owned root 2 (node 1) Life {{ size: 1024, from: 0, to: 3 }}");
+        let sunk = format!("lives: plan {id:?}: {read}: owned root 2 (node 1) Life {{ size: 1024, from: 1, to: 3 }}");
         assert_eq!(held_lives(&p, once(Link::Owned(2))), Err(sunk), "part sunk");
         let code = non_test(include_str!("rec.rs")).expect("rec.rs's code");
         let finish = &code[code.find("pub fn finish(").expect("finish")..];
@@ -3246,7 +3267,7 @@ mod tests {
 
     /// `record`'s plan resolved by hand. Its tape's tensors -- h, x, x's view, part, y, h's last row, ids, kv, put (in
     /// place on kv's rows) and kv's rows -- have no data until resolve puts each owned root at the base plus its offset
-    /// (finish_by_hand's: x 0, h 2048, part 1024, y 0, ids 256), kv at its address and each view at its root's plus its
+    /// (finish_by_hand's: x 0, h 1024, part 2048, y 0, ids 256), kv at its address and each view at its root's plus its
     /// offset; again at another base, and back, a move: the owned roots and their views move, kv and its views stay
     #[test]
     fn resolve_by_hand() {
@@ -3255,7 +3276,7 @@ mod tests {
         let mut p = Planned::default();
         r.finish(None, &mut p).expect("a plan");
         assert_eq!(data(&p), [0; 10], "no data before resolution");
-        let at = |b: usize| vec![b + 2048, b, b, b + 1024, b, b + 2048 + 768, b + 256, 0x8000, 0x8400, 0x8400];
+        let at = |b: usize| vec![b + 1024, b, b, b + 2048, b, b + 1024 + 768, b + 256, 0x8000, 0x8400, 0x8400];
         for base in [0x10_0000, 0x20_0000, 0x10_0000] {
             assert_eq!((p.resolve(base, None), data(&p)), (Ok(()), at(base)), "at {base:#x}");
         }
@@ -3294,7 +3315,7 @@ mod tests {
                        "the size, without the plan's name");
             assert_eq!(p.slot(Io::Read, y, 257), refused(&p, Io::Read, y, "257 B of a tensor of 256 B"));
             let at = [Id(3), Id(8), Id(6), put].map(|t| r.place(&p, t).map(|(at, _)| at));
-            assert_eq!(at, [Ok(base), Ok(base + 2048 + 768), Ok(0x8400), Ok(0x8400)], "views and the cache's");
+            assert_eq!(at, [Ok(base), Ok(base + 1024 + 768), Ok(0x8400), Ok(0x8400)], "views and the cache's");
         }
         let window = Desc { ty: Ty::F32, ne: [3, 5, 1, 1], nb: [4, 16, 80, 80] };
         let i32s = Desc { ty: Ty::I32, ..r.d(y) };
