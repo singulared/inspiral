@@ -1,0 +1,561 @@
+# The layer with a Gated DeltaNet
+%0 Cont F32 [2048, 4]
+    the stream
+%1 GatedResidualDown { eps: 1e-6 } F32 [264]
+    %0
+    attention_residual.norm
+    attention_residual.down
+    attention_residual.inject
+%2 GatedResidualUp F32 [2048]
+    %0
+    attention_residual.norm
+    attention_residual.up
+    %1
+%3 Exl3Linear F32 [8192]
+    %2
+    qkv.trellis
+    qkv.suh
+    qkv.svh
+    the counters (Restoring)
+    scratch 0 F32 [65536] (Scratch)
+%4 KdaWin { entries: 1 } F32 [4, 8192]
+    %3
+    state window
+    lanes
+%5 KdaPut { entries: 1, state_len: 1, restore: false } F32 [1]
+    state window (OutPart)
+    %4 (Order)
+    %4 (Order)
+    %4
+    lanes
+%6 KdaConvWin F32 [8192]
+    %4
+    conv
+%7 L2NormAddEps { eps: 1e-6 } F32 [128, 2, 32]
+    %6+0 F32 [128, 2, 32] by [4, 0, 512]
+%8 Mmv F32 [64]
+    gates
+    %2
+%9 GdnGate { head_dim: 128 } F32 [4128]
+    %8+0 F32 [32] by [4]
+    dt_bias
+    decay
+    %8+128 F32 [32] by [4]
+%10 KdaScan { entries: 1, layer: 0, variant: 0 } F32 [128, 32]
+    %7+0 F32 [128, 32] by [4, 512]
+    %7+16384 F32 [128, 32] by [4, 512]
+    %6+16384 F32 [128, 32] by [4, 512]
+    %9+0 F32 [128, 32] by [4, 512]
+    %9+16384 F32 [1, 32] by [4, 4]
+    state state (InOut)
+    scratch 1 F32 [524288] (OutPart)
+    lanes
+%11 Exl3Linear F32 [4096]
+    %2
+    z.trellis
+    z.suh
+    z.svh
+    the counters (Restoring)
+    scratch 2 F32 [65536] (Scratch)
+%12 RmsNorm { eps: 1e-6 } F32 [128, 32]
+    %10+0 F32 [128, 32] by [4, 512]
+    norm
+    %11+0 F32 [128, 32] by [4, 512]
+%13 Exl3Linear F32 [2048]
+    %12+0 F32 [4096] by [4]
+    out.trellis
+    out.suh
+    out.svh
+    the counters (Restoring)
+    scratch 3 F32 [65536] (Scratch)
+%14 GatedResidualWrite F32 [2048, 4]
+    %0
+    %1
+    %13
+%15 GatedResidualDown { eps: 1e-6 } F32 [264]
+    %14
+    moe_residual.norm
+    moe_residual.down
+    moe_residual.inject
+%16 GatedResidualUp F32 [2048]
+    %14
+    moe_residual.norm
+    moe_residual.up
+    %15
+%17 Mmv F32 [257]
+    router
+    %16
+%18 SoftmaxRouter I32 [8]
+    %17+0 F32 [256] by [4]
+    scratch 4 F32 [8] (Out)
+%19 Exl3LinearIds { x_div: 8 } F32 [512, 8]
+    %16+0 F32 [2048] by [4]
+    experts.gate.trellis
+    experts.gate.suh
+    experts.gate.svh
+    the counters (Restoring)
+    scratch 5 F32 [65536] (Scratch)
+    %18
+%20 Exl3LinearIds { x_div: 8 } F32 [512, 8]
+    %16+0 F32 [2048] by [4]
+    experts.up.trellis
+    experts.up.suh
+    experts.up.svh
+    the counters (Restoring)
+    scratch 6 F32 [65536] (Scratch)
+    %18
+%21 Swiglu { limit: inf } F32 [512, 8]
+    %19
+    %20
+%22 Exl3LinearIds { x_div: 1 } F32 [2048, 8]
+    %21
+    experts.down.trellis
+    experts.down.suh
+    experts.down.svh
+    the counters (Restoring)
+    scratch 7 F32 [65536] (Scratch)
+    %18
+%23 Exl3Linear F32 [512]
+    %16
+    shared.gate.trellis
+    shared.gate.suh
+    shared.gate.svh
+    the counters (Restoring)
+    scratch 8 F32 [8192] (Scratch)
+%24 Exl3Linear F32 [512]
+    %16
+    shared.up.trellis
+    shared.up.suh
+    shared.up.svh
+    the counters (Restoring)
+    scratch 9 F32 [8192] (Scratch)
+%25 Swiglu { limit: inf } F32 [512]
+    %23
+    %24
+%26 Exl3Linear F32 [2048]
+    %25
+    shared.down.trellis
+    shared.down.suh
+    shared.down.svh
+    the counters (Restoring)
+    scratch 10 F32 [8192] (Scratch)
+%27 MoeCombineGated F32 [2048]
+    %22
+    scratch 4 F32 [8]
+    %26
+    %17+1024 F32 [1] by [4]
+    %18 (Order)
+%28 GatedResidualWrite F32 [2048, 4]
+    %14
+    %15
+    %27
+attention_input: %2
+attention_output: %13
+moe_input: %16
+moe_output: %27
+the experts: %18
+
+# The layer with a Gated DeltaNet after the n-gram embedding
+%0 Cont F32 [2048, 4]
+    the stream
+%1 Mmv F32 [10240]
+    ngram.key_value
+    the n-gram embeddings
+%2 NgramGates { eps: 1e-6 } F32 [2056]
+    %0
+    %1+0 F32 [8192] by [4]
+    %1+32768 F32 [2048] by [4]
+    ngram.query_norm
+    ngram.key_norm
+%3 ConcatRows F32 [2056, 10]
+    state ngram_window+0 F32 [2056, 9] by [36, 4]
+    %2
+%4 Copy F32 [9, 2056]
+    %3+8224 F32 [9, 2056] by [8224, 4]
+    state ngram_window (Out)
+%5 NgramConv { gathered: false } F32 [2048, 4]
+    %0
+    %3
+    ngram.conv
+    ngram.conv_norm
+%6 GatedResidualDown { eps: 1e-6 } F32 [264]
+    %5
+    attention_residual.norm
+    attention_residual.down
+    attention_residual.inject
+%7 GatedResidualUp F32 [2048]
+    %5
+    attention_residual.norm
+    attention_residual.up
+    %6
+%8 Exl3Linear F32 [8192]
+    %7
+    qkv.trellis
+    qkv.suh
+    qkv.svh
+    the counters (Restoring)
+    scratch 0 F32 [65536] (Scratch)
+%9 KdaWin { entries: 1 } F32 [4, 8192]
+    %8
+    state window
+    lanes
+%10 KdaPut { entries: 1, state_len: 1, restore: false } F32 [1]
+    state window (OutPart)
+    %9 (Order)
+    %9 (Order)
+    %9
+    lanes
+%11 KdaConvWin F32 [8192]
+    %9
+    conv
+%12 L2NormAddEps { eps: 1e-6 } F32 [128, 2, 32]
+    %11+0 F32 [128, 2, 32] by [4, 0, 512]
+%13 Mmv F32 [64]
+    gates
+    %7
+%14 GdnGate { head_dim: 128 } F32 [4128]
+    %13+0 F32 [32] by [4]
+    dt_bias
+    decay
+    %13+128 F32 [32] by [4]
+%15 KdaScan { entries: 1, layer: 0, variant: 0 } F32 [128, 32]
+    %12+0 F32 [128, 32] by [4, 512]
+    %12+16384 F32 [128, 32] by [4, 512]
+    %11+16384 F32 [128, 32] by [4, 512]
+    %14+0 F32 [128, 32] by [4, 512]
+    %14+16384 F32 [1, 32] by [4, 4]
+    state state (InOut)
+    scratch 1 F32 [524288] (OutPart)
+    lanes
+%16 Exl3Linear F32 [4096]
+    %7
+    z.trellis
+    z.suh
+    z.svh
+    the counters (Restoring)
+    scratch 2 F32 [65536] (Scratch)
+%17 RmsNorm { eps: 1e-6 } F32 [128, 32]
+    %15+0 F32 [128, 32] by [4, 512]
+    norm
+    %16+0 F32 [128, 32] by [4, 512]
+%18 Exl3Linear F32 [2048]
+    %17+0 F32 [4096] by [4]
+    out.trellis
+    out.suh
+    out.svh
+    the counters (Restoring)
+    scratch 3 F32 [65536] (Scratch)
+%19 GatedResidualWrite F32 [2048, 4]
+    %5
+    %6
+    %18
+%20 GatedResidualDown { eps: 1e-6 } F32 [264]
+    %19
+    moe_residual.norm
+    moe_residual.down
+    moe_residual.inject
+%21 GatedResidualUp F32 [2048]
+    %19
+    moe_residual.norm
+    moe_residual.up
+    %20
+%22 Mmv F32 [257]
+    router
+    %21
+%23 SoftmaxRouter I32 [8]
+    %22+0 F32 [256] by [4]
+    scratch 4 F32 [8] (Out)
+%24 Exl3LinearIds { x_div: 8 } F32 [512, 8]
+    %21+0 F32 [2048] by [4]
+    experts.gate.trellis
+    experts.gate.suh
+    experts.gate.svh
+    the counters (Restoring)
+    scratch 5 F32 [65536] (Scratch)
+    %23
+%25 Exl3LinearIds { x_div: 8 } F32 [512, 8]
+    %21+0 F32 [2048] by [4]
+    experts.up.trellis
+    experts.up.suh
+    experts.up.svh
+    the counters (Restoring)
+    scratch 6 F32 [65536] (Scratch)
+    %23
+%26 Swiglu { limit: inf } F32 [512, 8]
+    %24
+    %25
+%27 Exl3LinearIds { x_div: 1 } F32 [2048, 8]
+    %26
+    experts.down.trellis
+    experts.down.suh
+    experts.down.svh
+    the counters (Restoring)
+    scratch 7 F32 [65536] (Scratch)
+    %23
+%28 Exl3Linear F32 [512]
+    %21
+    shared.gate.trellis
+    shared.gate.suh
+    shared.gate.svh
+    the counters (Restoring)
+    scratch 8 F32 [8192] (Scratch)
+%29 Exl3Linear F32 [512]
+    %21
+    shared.up.trellis
+    shared.up.suh
+    shared.up.svh
+    the counters (Restoring)
+    scratch 9 F32 [8192] (Scratch)
+%30 Swiglu { limit: inf } F32 [512]
+    %28
+    %29
+%31 Exl3Linear F32 [2048]
+    %30
+    shared.down.trellis
+    shared.down.suh
+    shared.down.svh
+    the counters (Restoring)
+    scratch 10 F32 [8192] (Scratch)
+%32 MoeCombineGated F32 [2048]
+    %27
+    scratch 4 F32 [8]
+    %31
+    %22+1024 F32 [1] by [4]
+    %23 (Order)
+%33 GatedResidualWrite F32 [2048, 4]
+    %19
+    %20
+    %32
+after_ngram: %5
+attention_input: %7
+attention_output: %18
+moe_input: %21
+moe_output: %32
+the experts: %23
+
+# The layer with a sparse attention
+%0 Cont F32 [2048, 4]
+    the stream
+%1 GatedResidualDown { eps: 1e-6 } F32 [264]
+    %0
+    attention_residual.norm
+    attention_residual.down
+    attention_residual.inject
+%2 GatedResidualUp F32 [2048]
+    %0
+    attention_residual.norm
+    attention_residual.up
+    %1
+%3 Exl3Linear F32 [8192]
+    %2
+    q.trellis
+    q.suh
+    q.svh
+    the counters (Restoring)
+    scratch 0 F32 [65536] (Scratch)
+%4 RmsNormRope { eps: 1e-6 } F32 [256, 16]
+    %3+0 F32 [256, 16] by [4, 2048]
+    q_norm
+    rates
+    positions
+%5 Exl3Linear F32 [512]
+    %2
+    k.trellis
+    k.suh
+    k.svh
+    the counters (Restoring)
+    scratch 1 F32 [8192] (Scratch)
+%6 RmsNormRope { eps: 1e-6 } F32 [256, 2]
+    %5+0 F32 [256, 2] by [4, 1024]
+    k_norm
+    rates
+    positions
+%7 SetRows F16 [512, 96]
+    state keys (OutPart)
+    %6+0 F32 [512] by [4]
+    cells
+%8 Exl3Linear F32 [512]
+    %2
+    v.trellis
+    v.suh
+    v.svh
+    the counters (Restoring)
+    scratch 2 F32 [8192] (Scratch)
+%9 SetRows F16 [512, 96]
+    state values (OutPart)
+    %8
+    cells
+%10 Exl3Linear F32 [640]
+    %2
+    indexer.qk.trellis
+    indexer.qk.suh
+    indexer.qk.svh
+    the counters (Restoring)
+    scratch 3 F32 [16384] (Scratch)
+%11 RmsNormRope { eps: 1e-6 } F32 [128, 4]
+    %10+0 F32 [128, 4] by [4, 512]
+    indexer.q_norm
+    rates
+    positions
+%12 SetRows F16 [128, 96]
+    state index_keys (OutPart)
+    %10+2048 F32 [128] by [4]
+    cells
+%13 RowsMean F32 [128]
+    %12
+    keyed_cells
+%14 RmsNormRope { eps: 1e-6 } F32 [128]
+    %13+0 F32 [128] by [4]
+    indexer.k_norm
+    rates
+    keyed_positions
+%15 SetRows F16 [128, 24]
+    state block_keys (OutPart)
+    %14+0 F32 [128] by [4]
+    keyed_rows
+%16 BlockChoice { k: 24, blocks: 24, grouped: false } I32 [24]
+    %11
+    %15
+    positions
+    scratch 4 F32 [24] (Scratch)
+    first_block
+%17 SelExpand { mode: 0, kpool: 4 } I32 [99]
+    %16
+    block_cells
+    block_ends
+    tail
+    tail_positions
+    positions
+%18 SelExpand { mode: 1, kpool: 4 } F32 [99]
+    %16
+    block_cells
+    block_ends
+    tail
+    tail_positions
+    positions
+%19 SparseAttnKv F32 [256, 16]
+    %4
+    %3+1024 F32 [256, 16] by [4, 2048]
+    %7
+    %9
+    %17
+    %18
+%20 Exl3Linear F32 [2048]
+    %19+0 F32 [4096] by [4]
+    o.trellis
+    o.suh
+    o.svh
+    the counters (Restoring)
+    scratch 5 F32 [65536] (Scratch)
+%21 GatedResidualWrite F32 [2048, 4]
+    %0
+    %1
+    %20
+%22 GatedResidualDown { eps: 1e-6 } F32 [264]
+    %21
+    moe_residual.norm
+    moe_residual.down
+    moe_residual.inject
+%23 GatedResidualUp F32 [2048]
+    %21
+    moe_residual.norm
+    moe_residual.up
+    %22
+%24 Mmv F32 [257]
+    router
+    %23
+%25 SoftmaxRouter I32 [8]
+    %24+0 F32 [256] by [4]
+    scratch 6 F32 [8] (Out)
+%26 Exl3LinearIds { x_div: 8 } F32 [512, 8]
+    %23+0 F32 [2048] by [4]
+    experts.gate.trellis
+    experts.gate.suh
+    experts.gate.svh
+    the counters (Restoring)
+    scratch 7 F32 [65536] (Scratch)
+    %25
+%27 Exl3LinearIds { x_div: 8 } F32 [512, 8]
+    %23+0 F32 [2048] by [4]
+    experts.up.trellis
+    experts.up.suh
+    experts.up.svh
+    the counters (Restoring)
+    scratch 8 F32 [65536] (Scratch)
+    %25
+%28 Swiglu { limit: inf } F32 [512, 8]
+    %26
+    %27
+%29 Exl3LinearIds { x_div: 1 } F32 [2048, 8]
+    %28
+    experts.down.trellis
+    experts.down.suh
+    experts.down.svh
+    the counters (Restoring)
+    scratch 9 F32 [65536] (Scratch)
+    %25
+%30 Exl3Linear F32 [512]
+    %23
+    shared.gate.trellis
+    shared.gate.suh
+    shared.gate.svh
+    the counters (Restoring)
+    scratch 10 F32 [8192] (Scratch)
+%31 Exl3Linear F32 [512]
+    %23
+    shared.up.trellis
+    shared.up.suh
+    shared.up.svh
+    the counters (Restoring)
+    scratch 11 F32 [8192] (Scratch)
+%32 Swiglu { limit: inf } F32 [512]
+    %30
+    %31
+%33 Exl3Linear F32 [2048]
+    %32
+    shared.down.trellis
+    shared.down.suh
+    shared.down.svh
+    the counters (Restoring)
+    scratch 12 F32 [8192] (Scratch)
+%34 MoeCombineGated F32 [2048]
+    %29
+    scratch 6 F32 [8]
+    %33
+    %24+1024 F32 [1] by [4]
+    %25 (Order)
+%35 GatedResidualWrite F32 [2048, 4]
+    %21
+    %22
+    %34
+attention_input: %2
+attention_output: %20
+the chosen cells: %17
+their mask: %18
+moe_input: %23
+moe_output: %34
+the experts: %25
+
+# Before the first layer and after the last one
+%0 Spread F32 [2048, 4]
+    the embeddings
+%1 Cont F32 [2048, 4]
+    %0+0 F32 [2048, 4] by [4, 8192]
+%2 GatedResidualDown { eps: 1e-6 } F32 [260]
+    %1
+    mixer.norm
+    mixer.down
+%3 GatedResidualUp F32 [2048]
+    %1
+    mixer.norm
+    mixer.up
+    %2
+%4 Exl3Linear F32 [248320]
+    %3
+    head.trellis
+    head.suh
+    head.svh
+    the counters (Restoring)
+    scratch 0 F32 [248320] (Scratch)
+the stream: %0
+the vectors: %3

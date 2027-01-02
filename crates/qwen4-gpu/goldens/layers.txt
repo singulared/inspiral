@@ -133,21 +133,21 @@
     %31
 %39 SoftmaxRouter I32 [8, 64]
     %38+0 F32 [256, 64] by [4, 1028]
-    scratch 0 (Out)
+    scratch 0 F32 [8, 64] (Out)
 %40 Exl3MoeGemm { x_div: 8, v2: false } F32 [512, 8, 64]
     %30+0 F32 [2048, 1, 64] by [4, 8192, 8192]
     experts.gate.trellis
     %39
-    scratch 1 (Scratch)
-    scratch 2 (Scratch)
+    scratch 1 I32 [1034] (Scratch)
+    scratch 2 F16 [1048576] (Scratch)
     experts.gate.suh
     experts.gate.svh
 %41 Exl3MoeGemm { x_div: 8, v2: false } F32 [512, 8, 64]
     %30+0 F32 [2048, 1, 64] by [4, 8192, 8192]
     experts.up.trellis
     %39
-    scratch 3 (Scratch)
-    scratch 4 (Scratch)
+    scratch 3 I32 [1034] (Scratch)
+    scratch 4 F16 [1048576] (Scratch)
     experts.up.suh
     experts.up.svh
 %42 Swiglu { limit: inf } F32 [512, 8, 64]
@@ -157,8 +157,8 @@
     %42
     experts.down.trellis
     %39
-    scratch 5 (Scratch)
-    scratch 6 (Scratch)
+    scratch 5 I32 [1034] (Scratch)
+    scratch 6 F16 [262144] (Scratch)
     experts.down.suh
     experts.down.svh
 %44 Exl3Fold F16 [512, 2048]
@@ -170,7 +170,7 @@
     %37
 %46 MoeCombineGated F32 [2048, 64]
     %43
-    scratch 0
+    scratch 0 F32 [8, 64]
     %45
     %38+1024 F32 [1, 64] by [4, 1028]
     %39 (Order)
@@ -341,21 +341,21 @@ the experts: %39
     %37
 %45 SoftmaxRouter I32 [8, 64]
     %44+0 F32 [256, 64] by [4, 1028]
-    scratch 0 (Out)
+    scratch 0 F32 [8, 64] (Out)
 %46 Exl3MoeGemm { x_div: 8, v2: false } F32 [512, 8, 64]
     %36+0 F32 [2048, 1, 64] by [4, 8192, 8192]
     experts.gate.trellis
     %45
-    scratch 1 (Scratch)
-    scratch 2 (Scratch)
+    scratch 1 I32 [1034] (Scratch)
+    scratch 2 F16 [1048576] (Scratch)
     experts.gate.suh
     experts.gate.svh
 %47 Exl3MoeGemm { x_div: 8, v2: false } F32 [512, 8, 64]
     %36+0 F32 [2048, 1, 64] by [4, 8192, 8192]
     experts.up.trellis
     %45
-    scratch 3 (Scratch)
-    scratch 4 (Scratch)
+    scratch 3 I32 [1034] (Scratch)
+    scratch 4 F16 [1048576] (Scratch)
     experts.up.suh
     experts.up.svh
 %48 Swiglu { limit: inf } F32 [512, 8, 64]
@@ -365,8 +365,8 @@ the experts: %39
     %48
     experts.down.trellis
     %45
-    scratch 5 (Scratch)
-    scratch 6 (Scratch)
+    scratch 5 I32 [1034] (Scratch)
+    scratch 6 F16 [262144] (Scratch)
     experts.down.suh
     experts.down.svh
 %50 Exl3Fold F16 [512, 2048]
@@ -378,7 +378,7 @@ the experts: %39
     %43
 %52 MoeCombineGated F32 [2048, 64]
     %49
-    scratch 0
+    scratch 0 F32 [8, 64]
     %51
     %44+1024 F32 [1, 64] by [4, 1028]
     %45 (Order)
@@ -476,21 +476,21 @@ the experts: %45
     cells
 %22 RowsMean F32 [128, 16]
     %21
-    ended_cells
+    keyed_cells
 %23 RmsNormRope { eps: 1e-6 } F32 [128, 1, 16]
     %22+0 F32 [128, 1, 16] by [4, 512, 512]
     indexer.k_norm
     rates
-    ended_positions
+    keyed_positions
 %24 SetRows F16 [128, 24]
     state block_keys (OutPart)
     %23+0 F32 [128, 16] by [4, 512]
-    ended_rows
+    keyed_rows
 %25 BlockChoice { k: 23, blocks: 23, grouped: true } I32 [23, 64]
     %20
     %24
     positions
-    scratch 0 (Scratch)
+    scratch 0 F32 [1472] (Scratch)
     first_block
 %26 SelExpand { mode: 0, kpool: 4 } I32 [95, 64]
     %25
@@ -573,21 +573,21 @@ the experts: %45
     %39
 %47 SoftmaxRouter I32 [8, 64]
     %46+0 F32 [256, 64] by [4, 1028]
-    scratch 1 (Out)
+    scratch 1 F32 [8, 64] (Out)
 %48 Exl3MoeGemm { x_div: 8, v2: false } F32 [512, 8, 64]
     %38+0 F32 [2048, 1, 64] by [4, 8192, 8192]
     experts.gate.trellis
     %47
-    scratch 2 (Scratch)
-    scratch 3 (Scratch)
+    scratch 2 I32 [1034] (Scratch)
+    scratch 3 F16 [1048576] (Scratch)
     experts.gate.suh
     experts.gate.svh
 %49 Exl3MoeGemm { x_div: 8, v2: false } F32 [512, 8, 64]
     %38+0 F32 [2048, 1, 64] by [4, 8192, 8192]
     experts.up.trellis
     %47
-    scratch 4 (Scratch)
-    scratch 5 (Scratch)
+    scratch 4 I32 [1034] (Scratch)
+    scratch 5 F16 [1048576] (Scratch)
     experts.up.suh
     experts.up.svh
 %50 Swiglu { limit: inf } F32 [512, 8, 64]
@@ -597,8 +597,8 @@ the experts: %45
     %50
     experts.down.trellis
     %47
-    scratch 6 (Scratch)
-    scratch 7 (Scratch)
+    scratch 6 I32 [1034] (Scratch)
+    scratch 7 F16 [262144] (Scratch)
     experts.down.suh
     experts.down.svh
 %52 Exl3Fold F16 [512, 2048]
@@ -610,7 +610,7 @@ the experts: %45
     %45
 %54 MoeCombineGated F32 [2048, 64]
     %51
-    scratch 1
+    scratch 1 F32 [8, 64]
     %53
     %46+1024 F32 [1, 64] by [4, 1028]
     %47 (Order)
@@ -646,6 +646,6 @@ the experts: %47
     head.suh
     head.svh
     the counters (Restoring)
-    scratch 0 (Scratch)
+    scratch 0 F32 [496640] (Scratch)
 the stream: %0
 the vectors: %3

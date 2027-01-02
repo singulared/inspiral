@@ -1,7 +1,7 @@
 //! The graph of the model: its weights with the states that its layers have, and the launches of its parts.
 //!
 //! Before the first chunk the library needs [`Graph::tune`], and a text its memory, which [`Graph::text`] gives. Then
-//! each chunk is one recording: [`Graph::pass`] has the layers.
+//! each chunk is one recording: [`Graph::pass`] has the layers. Steps with the same number of tokens can share one.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -246,27 +246,27 @@ impl Graph {
         tune_in_model(&shapes, &TUNED_ROWS, Untuned::Nearest, cache)
     }
 
-    /// The memory of a text of up to `cells` tokens. It also records every layer once, over the last tokens of that
-    /// memory, where a token has the most blocks to choose from. So a model with sizes that the kernels do not have is
-    /// refused here, and not at a chunk of the text.
+    /// The memory of a text of up to `cells` tokens. It also records every layer as a step and, if the memory has
+    /// more tokens than a step, as a larger chunk. Both are over the last tokens of that memory, where a token has the
+    /// most blocks to choose from. So a model with sizes that the kernels do not have is refused here, and not at a
+    /// chunk of the text.
     ///
     /// # Errors
     ///
     /// Returns an [`Error::Model`] with the builder's reason for such a model, and an [`Error::Runtime`] if the device
-    /// has no memory, or if `cells` is not a whole number of blocks or less than the smallest chunk.
+    /// has no memory, or if `cells` is not a whole number of blocks.
     pub fn text(&self, be: &Backend, cells: usize) -> Result<Bound, Error> {
         let text = Bound::new(be, &self.states, cells)?;
-        let tokens = STEP_ROWS + 1;
-        let small = || format!("a text of {cells} tokens, and the smallest chunk has {tokens}");
-        let from = cells.checked_sub(tokens).ok_or_else(small)?;
-        let (r, chunk) = (Rec::new(), Chunk::new(Position(from), tokens)?);
-        // SAFETY: this recording ends here, and no plan is made of it.
-        let mut pass = unsafe { self.pass(&r, &text, chunk)? };
-        let x = r.input(Ty::F32, &[self.hidden as i64, self.branches as i64, chunk.rows()])?;
-        let mut x = stream_rows(&r, x).map_err(Error::Model)?;
-        for index in 0..self.layers.len() {
-            let refused = |reason| Error::Model(format!("layer {index}: {reason}"));
-            (x, _) = pass.layer(index, x).map_err(refused)?;
+        for tokens in [STEP_ROWS, STEP_ROWS + 1].map(|tokens| tokens.min(cells)) {
+            let (r, chunk) = (Rec::new(), Chunk::new(Position(cells - tokens), tokens)?);
+            // SAFETY: this recording ends here, and no plan is made of it.
+            let mut pass = unsafe { self.pass(&r, &text, chunk)? };
+            let x = r.input(Ty::F32, &[self.hidden as i64, self.branches as i64, chunk.rows()])?;
+            let mut x = stream_rows(&r, x).map_err(Error::Model)?;
+            for index in 0..self.layers.len() {
+                let refused = |reason| Error::Model(format!("layer {index}: {reason}"));
+                (x, _) = pass.layer(index, x).map_err(refused)?;
+            }
         }
         Ok(text)
     }
@@ -281,8 +281,16 @@ impl Graph {
     ///
     /// # Safety
     ///
-    /// Each run of a plan of `r` feeds the inputs that the layers make, and feeds them with what [`Pass::feeds`] of this
-    /// pass gives. Some of them are rows in the memory of the states. The kernels read and write there without a check.
+    /// Each run of a plan of `r` feeds the inputs that the parts of the pass make, and feeds them with what
+    /// [`Inputs::feeds`] of this pass gives for that run. Some of them are rows in the memory of the states. The
+    /// kernels read and write there without a check.
+    ///
+    /// Nothing else decides where the kernels read, so no launch that the caller adds to `r` writes to those inputs, or
+    /// to the cells and the mask of [`Parts::chosen`]. And nobody writes to [`Bound::block_cells`] or
+    /// [`Bound::block_ends`].
+    ///
+    /// [`Inputs::feeds`]: crate::layer::Inputs::feeds
+    /// [`Parts::chosen`]: crate::layer::Parts::chosen
     pub unsafe fn pass<'a>(&'a self, r: &'a Rec, text: &'a Bound, chunk: Chunk) -> Result<Pass<'a>, String> {
         Pass::new(self, r, text, chunk)
     }
@@ -329,11 +337,21 @@ impl Graph {
     ///
     /// Returns the runtime's reason if `x` is not such a tensor of `r`.
     pub fn head(&self, r: &Rec, x: Tn) -> Result<Tn, String> {
-        let head = self.weights.head.of(r)?;
+        self.few(r, &self.weights.head, x)
+    }
+
+    /// The product of 1 to [`STEP_ROWS`] rows `x` with a quantized matrix as it is.
+    pub(crate) fn few(&self, r: &Rec, matrix: &Matrix, x: Tn) -> Result<Tn, String> {
+        let matrix = matrix.of(r)?;
         // SAFETY: the builder asks for counters of zero, which `Exl3Counters` makes and which every launch leaves. It
         // refuses an `x` of another form, a matrix of other bits and too few counters, and `Exl3Matrix` holds the
         // tensors of the matrix to one another.
-        unsafe { exl3_linear(r, x, head, &self.counters) }
+        unsafe { exl3_linear(r, x, matrix, &self.counters) }
+    }
+
+    /// The counters of the products of quantized matrices.
+    pub(crate) fn counters(&self) -> &Exl3Counters {
+        &self.counters
     }
 }
 

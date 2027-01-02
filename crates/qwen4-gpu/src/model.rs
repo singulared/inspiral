@@ -6,12 +6,16 @@
 //! # use inspiral_qwen4_gpu::Error;
 //! # use inspiral_qwen4_gpu::model::Model;
 //! # use inspiral_runtime::backend::{Backend, ExecOpts};
-//! # fn first(tokens: &[i64]) -> Result<Vec<f32>, Error> {
+//! # fn write(prompt: &[i64], choose: impl Fn(&[f32]) -> Option<i64>) -> Result<(), Error> {
 //! let source = CheckpointSource::open("the directory of the pack")?;
 //! let be = Backend::new(true, ExecOpts::default())?;
 //! let model = Model::load(be, &source, Path::new("a file for the choices of the tuning"))?;
 //! let mut text = model.text(32_768)?;
-//! model.prefill(&mut text, tokens)
+//! let mut logits = model.prefill(&mut text, prompt)?;
+//! while let Some(token) = choose(&logits) {
+//!     model.step(&mut text, token, &mut logits)?;
+//! }
+//! # Ok(())
 //! # }
 //! ```
 
@@ -22,14 +26,14 @@ use inspiral_loader::LoaderError;
 use inspiral_qwen4::checkpoint::{CheckpointRows, CheckpointSource};
 use inspiral_qwen4::rows::Rows;
 use inspiral_runtime::backend::Backend;
-use inspiral_runtime::plan::Scratch;
+use inspiral_runtime::plan::{Plan, Scratch};
 use inspiral_runtime::rec::Rec;
 use inspiral_runtime::tensor::Ty;
 
 use crate::chunk::{Chunk, Tables, bytes};
 use crate::error::Error;
 use crate::graph::{CHUNK_ROWS, Graph, STEP_ROWS};
-use crate::layer::Pass;
+use crate::layer::{Inputs, Pass};
 use crate::states::{Bound, Position};
 use crate::weights::WeightPlan;
 
@@ -42,10 +46,17 @@ pub struct Model<T = CheckpointRows> {
     id: Rc<()>,
 }
 
+/// The plan that gives the logits after one more token, wherever that is in the text.
+struct One {
+    plan: Plan,
+    inputs: Inputs,
+}
+
 /// A text on the device: its tokens so far, and what they leave for the next one.
 pub struct Text {
     states: Bound,
-    /// The memory of a chunk while it runs, enough for each.
+    one: One,
+    /// The memory of a chunk while it runs, enough for each. That of `one` is in it too.
     scratch: Scratch,
     tokens: Vec<i64>,
     /// Whether the states are those after `tokens`. A chunk that fails may have written some of them.
@@ -83,6 +94,11 @@ impl Text {
         Ok(())
     }
 
+    /// The plan that it has already for `chunk`: for one token whose logits are wanted.
+    fn kept(&self, chunk: Chunk, wanted: Wanted) -> Option<&One> {
+        (chunk.tokens() == 1 && wanted == Wanted::Logits).then_some(&self.one)
+    }
+
     /// An `Err` unless `tokens`, of a vocabulary of `vocabulary`, can go on with the text as chunks of the model `of`.
     fn takes(&self, tokens: &[i64], vocabulary: usize, of: &Rc<()>) -> Result<(), Error> {
         let (before, more, cells) = (self.tokens.len(), tokens.len(), self.cells());
@@ -91,8 +107,8 @@ impl Text {
             "another model made it".to_owned()
         } else if !self.whole {
             "an error stopped a chunk of it, so it has to be cleared".to_owned()
-        } else if more <= STEP_ROWS {
-            format!("{more} tokens more, and a chunk has more than {STEP_ROWS}")
+        } else if more == 0 {
+            "no token to go on with".to_owned()
         } else if more > cells - before {
             format!("{more} tokens more after {before}, and it has memory for {cells}")
         } else if let Some(token) = tokens.iter().find(|&&token| !known(token)) {
@@ -145,34 +161,44 @@ impl<T: Rows<Error = LoaderError>> Model<T> {
     /// # Errors
     ///
     /// Returns an error if the device has no memory, if the kernels do not have a size of the model, or if `cells` is
-    /// not a whole number of blocks or less than the smallest chunk.
+    /// not a whole number of blocks.
     pub fn text(&self, cells: usize) -> Result<Text, Error> {
         let states = self.graph.text(&self.be, cells)?;
-        // The most tokens at the end of the memory, where there are the most blocks to choose from.
-        let tokens = cells.min(CHUNK_ROWS);
-        let chunk = Chunk::new(Position(cells - tokens), tokens)?;
         let mut most: Option<(usize, Rec)> = None;
-        for wanted in [Wanted::States, Wanted::Logits, Wanted::Vectors] {
-            let r = Rec::new();
-            // SAFETY: the recording is only measured, and no run has its plan.
-            unsafe { self.record(&r, &states, chunk, wanted)? };
-            let need = self.be.measure(&r)?;
-            if most.as_ref().is_none_or(|(most, _)| need > *most) {
-                most = Some((need, r));
+        // The most tokens at the end of the memory, where there are the most blocks to choose from. A step needs less
+        // in each memory that was tried, but nothing says that it has to.
+        for tokens in [CHUNK_ROWS, STEP_ROWS].map(|tokens| tokens.min(cells)) {
+            let chunk = Chunk::new(Position(cells - tokens), tokens)?;
+            for wanted in [Wanted::States, Wanted::Logits, Wanted::Vectors] {
+                let r = Rec::new();
+                // SAFETY: the recording is only measured, and no run has its plan.
+                unsafe { self.record(&r, &states, chunk, wanted)? };
+                let need = self.be.measure(&r)?;
+                if most.as_ref().is_none_or(|(most, _)| need > *most) {
+                    most = Some((need, r));
+                }
             }
         }
-        let (_, r) = most.expect("three recordings");
+        let (_, r) = most.expect("six recordings");
+        let scratch = self.be.reserve(&r)?;
+
+        let r = Rec::new();
+        // SAFETY: `run` alone runs the plan, each time with the feeds of these inputs for that run.
+        let inputs = unsafe { self.record(&r, &states, Chunk::new(Position(0), 1)?, Wanted::Logits)? }.into_inputs();
+        let mut plan = self.be.plan_with(r)?;
+        self.be.place_in(&scratch, &mut [&mut plan])?;
         Ok(Text {
-            scratch: self.be.reserve(&r)?,
             states,
+            one: One { plan, inputs },
+            scratch,
             tokens: Vec::new(),
             whole: true,
             of: Rc::clone(&self.id),
         })
     }
 
-    /// Adds `tokens` to `text`, more than [`STEP_ROWS`] of them, and gives the logits of the last one: a number for
-    /// each token of the vocabulary that can be the next.
+    /// Adds `tokens` to `text` and gives the logits of the last one: a number for each token of the vocabulary that can
+    /// be the next.
     ///
     /// # Errors
     ///
@@ -180,15 +206,23 @@ impl<T: Rows<Error = LoaderError>> Model<T> {
     /// then as it was. Any other error can stop a chunk halfway. The text then takes no more tokens until
     /// [`Text::clear`].
     pub fn prefill(&self, text: &mut Text, tokens: &[i64]) -> Result<Vec<f32>, Error> {
-        let mut logits = vec![0.0; self.graph.weights().head.svh.d.ne[0] as usize];
-        self.advance(text, tokens, |this, text, chunk, end| {
-            this.run(text, chunk, Wanted::in_prefill(chunk, end), &mut logits)
-        })?;
+        let mut logits = Vec::new();
+        self.advance_to(text, tokens, &mut logits)?;
         Ok(logits)
     }
 
-    /// The same, but gives what the output head reads, [`Graph::hidden`] numbers for each of `tokens`. Of these
-    /// [`Model::logits`] makes the logits.
+    /// Adds one token to `text` and leaves its logits in `logits`, in place of what is there. It is a
+    /// [`Model::prefill`] of that token, without new memory for the logits.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Model::prefill`].
+    pub fn step(&self, text: &mut Text, token: i64, logits: &mut Vec<f32>) -> Result<(), Error> {
+        self.advance_to(text, &[token], logits)
+    }
+
+    /// Adds `tokens` to `text`, as [`Model::prefill`] does, but gives what the output head reads, [`Graph::hidden`]
+    /// numbers for each of `tokens`. Of these [`Model::logits`] makes the logits.
     ///
     /// # Errors
     ///
@@ -240,6 +274,14 @@ impl<T: Rows<Error = LoaderError>> Model<T> {
         &self.be
     }
 
+    /// Adds `tokens` to `text` and leaves the logits of the last one in `logits`.
+    fn advance_to(&self, text: &mut Text, tokens: &[i64], logits: &mut Vec<f32>) -> Result<(), Error> {
+        logits.resize(self.graph.weights().head.svh.d.ne[0] as usize, 0.0);
+        self.advance(text, tokens, |this, text, chunk, end| {
+            this.run(text, chunk, Wanted::in_prefill(chunk, end), logits)
+        })
+    }
+
     /// Adds `tokens` to `text` and gives each of their chunks to `run`, with the end of the last one.
     fn advance(
         &self,
@@ -263,11 +305,14 @@ impl<T: Rows<Error = LoaderError>> Model<T> {
     /// Runs the model over `chunk`, whose tokens `text` has already, with the states of the tokens before it. What is
     /// wanted goes to `out`, which stays as it is where that is nothing.
     fn run(&self, text: &Text, chunk: Chunk, wanted: Wanted, out: &mut [f32]) -> Result<(), Error> {
-        let rows = self.tables.rows(&text.tokens, chunk)?;
+        let rows = self.tables.rows(&text.tokens, &text.states, chunk)?;
+        if let Some(One { plan, inputs }) = text.kept(chunk, wanted) {
+            return Ok(self.be.run_into(plan, &inputs.feeds(&rows)?, &mut [out])?);
+        }
         let r = Rec::new();
         // SAFETY: the one run of this recording is the one below, with the feeds of this pass.
-        let pass = unsafe { self.record(&r, &text.states, chunk, wanted)? };
-        let feeds = pass.feeds(&rows)?;
+        let inputs = unsafe { self.record(&r, &text.states, chunk, wanted)? }.into_inputs();
+        let feeds = inputs.feeds(&rows)?;
         let mut outs: Vec<&mut [f32]> = match wanted {
             Wanted::States => Vec::new(),
             Wanted::Logits | Wanted::Vectors => vec![out],
@@ -386,8 +431,8 @@ mod tests {
         let r = Rec::new();
         // SAFETY: there is no device, so no plan runs.
         let pass = unsafe { model.record(&r, &text.states, chunk, wanted).unwrap() };
-        let feeds = model.tables.rows(&vec![7; chunk.end().0], chunk).unwrap();
-        pass.feeds(&feeds).unwrap();
+        let rows = model.tables.rows(&vec![7; chunk.end().0], &text.states, chunk);
+        pass.into_inputs().feeds(&rows.unwrap()).unwrap();
         let mut planned = Planned::default();
         r.finish(None, &mut planned).unwrap();
         r.effects(&planned, &mut Effects::default()).unwrap();
@@ -411,7 +456,7 @@ mod tests {
     fn every_chunk_leaves_all_states() {
         let model = published();
         let text = model.text(128).unwrap();
-        for chunk in [chunk(0, 9), chunk(30, 64)] {
+        for chunk in [chunk(0, 1), chunk(5, 1), chunk(61, 8), chunk(0, 9), chunk(30, 64)] {
             let launches = KINDS.map(|wanted| {
                 let (launches, missing) = plan(&model, &text, chunk, wanted);
                 assert!(missing.is_empty(), "{wanted:?} of {chunk:?} does not write {missing:?}");
@@ -447,15 +492,20 @@ mod tests {
         let model = published();
         let text = model.text(64).unwrap();
         // Without an output nothing needs the experts of the last layer.
-        for wanted in [Wanted::Logits, Wanted::Vectors] {
+        let passes = [64, 8, 1].map(|tokens| [(tokens, Wanted::Logits), (tokens, Wanted::Vectors)]);
+        for (tokens, wanted) in passes.into_iter().flatten() {
             let r = Rec::new();
             // SAFETY: there is no device, so no plan runs.
-            unsafe { model.record(&r, &text.states, chunk(0, 64), wanted).unwrap() };
+            unsafe { model.record(&r, &text.states, chunk(0, tokens), wanted).unwrap() };
             let mut planned = Planned::default();
             r.finish(None, &mut planned).unwrap();
             // The product with a layer's router needs all that the layer reads from the stream before its experts.
             let routers = model.graph.weights().layers.iter().map(|layer| {
-                let router = r.external(&layer.moe.router_f16);
+                let router = match tokens {
+                    64 => &layer.moe.router_f16,
+                    _ => &layer.moe.router,
+                };
+                let router = r.external(router);
                 let reads = |&t: &Tn| {
                     let mut sources = r.recorded(t).src.into_iter().flatten();
                     sources.any(|source| root(&r, source) == router)
@@ -491,10 +541,12 @@ mod tests {
             assert!(text.whole);
             (chunks, text.tokens().len())
         };
-        let first = vec![(0, 2040, Wanted::States), (2040, 9, Wanted::Logits)];
+        let first = vec![(0, 2048, Wanted::States), (2048, 1, Wanted::Logits)];
         assert_eq!(advance(2049), (first, 2049));
-        assert_eq!(advance(9), (vec![(2049, 9, Wanted::Logits)], 2058));
-        assert_eq!(advance(2038), (vec![(2058, 2038, Wanted::Logits)], 4096));
+        assert_eq!(advance(1), (vec![(2049, 1, Wanted::Logits)], 2050));
+        let steps = vec![(2050, 8, Wanted::States), (2058, 2, Wanted::Logits)];
+        assert_eq!(advance(10), (steps, 2060));
+        assert_eq!(advance(2036), (vec![(2060, 2036, Wanted::Logits)], 4096));
     }
 
     #[test]
@@ -529,11 +581,8 @@ mod tests {
 
     #[test]
     fn a_text_has_the_memory_for_each_chunk() {
-        let model = published();
-        let text = model.text(4096).unwrap();
-        let [states, scratch] = text.bytes();
-        println!("{} MiB of states, {} for a chunk", states >> 20, scratch >> 20);
-        for (from, tokens) in [
+        let steps = || (1..=8).map(|tokens| (0, tokens));
+        let long = [
             (0, 9),
             (0, 2048),
             (2048, 2048),
@@ -541,8 +590,17 @@ mod tests {
             (4087, 9),
             (3000, 1025),
             (2000, 1500),
-        ] {
-            for wanted in KINDS {
+        ];
+        let passes = [
+            (4096, steps().chain(long).collect::<Vec<_>>()),
+            (12, steps().chain([(0, 9), (0, 12), (4, 8)]).collect()),
+        ];
+        let model = published();
+        for (cells, passes) in passes {
+            let text = model.text(cells).unwrap();
+            let [states, scratch] = text.bytes();
+            println!("{} MiB of states, {} for a chunk", states >> 20, scratch >> 20);
+            for ((from, tokens), wanted) in passes.into_iter().flat_map(|pass| KINDS.map(|wanted| (pass, wanted))) {
                 let r = Rec::new();
                 // SAFETY: as above.
                 unsafe { model.record(&r, &text.states, chunk(from, tokens), wanted).unwrap() };
@@ -560,7 +618,7 @@ mod tests {
         let model = published();
         let mut text = model.text(32).unwrap();
         for (tokens, expected) in [
-            (vec![1; 8], "the text: 8 tokens more, and a chunk has more than 8"),
+            (vec![], "the text: no token to go on with"),
             (
                 vec![1; 33],
                 "the text: 33 tokens more after 0, and it has memory for 32",
@@ -584,8 +642,36 @@ mod tests {
         let stopped = "the text: an error stopped a chunk of it, so it has to be cleared";
         assert_eq!(reason(model.prefill(&mut text, &[1; 9])), stopped);
         text.clear().unwrap();
+        // The same for one token, whose plan the text has already.
+        let mut logits = vec![1.0];
+        assert_eq!(
+            reason(model.step(&mut text, -1, &mut logits)),
+            "the text: the token -1, and the vocabulary has 248320"
+        );
+        assert!(text.whole);
+        assert_eq!(reason(model.step(&mut text, 1, &mut logits)), no_device);
+        assert_eq!(text.tokens(), [1]);
+        assert_eq!(logits.len(), VOCABULARY);
+        assert_eq!(reason(model.step(&mut text, 1, &mut logits)), stopped);
+        text.clear().unwrap();
         assert!(text.tokens().is_empty());
         assert_eq!(reason(model.vectors(&mut text, &[1; 32])), no_device);
+    }
+
+    #[test]
+    fn a_text_keeps_the_plan_for_the_logits_of_one_token() {
+        let model = published();
+        let text = model.text(32).unwrap();
+        for (from, wanted) in [0, 7, 31]
+            .into_iter()
+            .flat_map(|from| KINDS.map(|wanted| (from, wanted)))
+        {
+            let kept = text.kept(chunk(from, 1), wanted).is_some();
+            assert_eq!(kept, wanted == Wanted::Logits, "{wanted:?}");
+        }
+        for tokens in [2, 8, 9] {
+            assert!(text.kept(chunk(0, tokens), Wanted::Logits).is_none());
+        }
     }
 
     #[test]

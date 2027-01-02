@@ -3,22 +3,33 @@
 //! A layer adds to the stream twice: the output of its attention, then that of its experts. Each of the two reads the
 //! stream through a gated residual. A layer with an n-gram embedding adds that before both.
 //!
-//! The dense matrices of a chunk go through the library's product in `f16`, but for the small one of the two gates of
-//! Gated DeltaNet, which is in `f32`. Those of the pack that are quantized are decoded right before their product, so
-//! only one of them has memory at a time. The next chunk decodes them again. The experts' matrices stay as they are:
-//! their kernel decodes what it multiplies.
+//! The number of tokens says which kernels a chunk runs on:
+//!
+//! - In a step, which has up to 8 tokens, the kernels of the quantized matrices decode what they multiply. The other
+//!   products are in `f32`, but for the matrix of the n-gram embedding. The state of a Gated DeltaNet is changed in
+//!   place.
+//! - In a larger chunk the dense matrices go through the library's product in `f16`, but for the small one of the two
+//!   gates of Gated DeltaNet, which is in `f32`. Those of the pack that are quantized are decoded right before their
+//!   product, so only one of them has memory at a time. The next chunk decodes them again. The experts' matrices stay
+//!   as they are: their kernel decodes what it multiplies.
+//!
+//! The plan of a step does not say where its tokens are in the text. So one plan can run for each step with that number
+//! of tokens, with the [`Inputs`] of its pass.
+
+use std::rc::Rc;
 
 use inspiral_runtime::lk::Eff;
 use inspiral_runtime::ops::blas::{dense_gemm, sgemm};
-use inspiral_runtime::ops::copy::{copy, set_rows};
-use inspiral_runtime::ops::elem::swiglu;
-use inspiral_runtime::ops::exl3::exl3_fold;
-use inspiral_runtime::ops::kda::{gdn_gate, gdn_scan, kda_conv, kda_keep};
+use inspiral_runtime::ops::copy::{cont, copy, set_rows};
+use inspiral_runtime::ops::elem::{mmv, swiglu};
+use inspiral_runtime::ops::exl3::{exl3_fold, exl3_linear_ids};
+use inspiral_runtime::ops::kda::{gdn_gate, gdn_scan, kda_conv, kda_conv_win, kda_keep, kda_put, kda_scan, kda_win};
 use inspiral_runtime::ops::moe::{Routing, exl3_moe_gemm, moe_combine_gated, softmax_router};
 use inspiral_runtime::ops::ngram::{ngram_embedding, ngram_keep};
 use inspiral_runtime::ops::norm::{l2_norm_add_eps, rms_norm_gate};
 use inspiral_runtime::ops::residual::{
-    Branches, gated_residual_mix, gated_residual_read_blas, gated_residual_write, spread, stream_rows,
+    Branches, Site, gated_residual_mix, gated_residual_read, gated_residual_read_blas, gated_residual_write, spread,
+    stream_rows,
 };
 use inspiral_runtime::ops::sparse::{
     Chosen, NormRope, block_choice, chosen_cells, rms_norm_rope, rows_mean, sparse_attn_kv,
@@ -26,10 +37,10 @@ use inspiral_runtime::ops::sparse::{
 use inspiral_runtime::rec::{Ext, Mem, Rec, Tn};
 use inspiral_runtime::tensor::Ty;
 
-use crate::chunk::{Chunk, HostRows, Places, Value};
+use crate::chunk::{Chunk, Form, HostRows, Place, Places};
 use crate::graph::{AttentionStates, DeltaNetStates, Graph, SparseStates};
 use crate::states::{Bound, Lane, State};
-use crate::weights::{Attention, DeltaNet, Matrix, Moe, Ngram, Sparse, Stack};
+use crate::weights::{Attention, DeltaNet, GatedResidual, Matrix, Moe, Ngram, Sparse, Stack};
 
 /// The bytes of an `f32`.
 const F: usize = 4;
@@ -39,16 +50,17 @@ const F: usize = 4;
 const UNIT_EPS: f32 = 1e-6;
 
 /// Where the values of an input come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Input {
-    /// The places of the chunk's tokens: these bytes.
-    Places(Vec<u8>),
+    /// The places of the chunk's tokens.
+    Place(Place),
     /// The n-gram embeddings of this layer, from the pack.
     Ngram(usize),
     /// The embeddings of the tokens, from the pack.
     Embedding,
 }
 
-/// The places of the chunk's tokens as inputs of the recording: the fields of [`Places`].
+/// The places of the chunk's tokens as inputs of the recording: the fields of [`Places`] that a sparse attention reads.
 #[derive(Clone, Copy)]
 struct PlaceInputs {
     positions: Tn,
@@ -56,9 +68,68 @@ struct PlaceInputs {
     first_block: Tn,
     tail: Tn,
     tail_positions: Tn,
-    ended_cells: Tn,
-    ended_positions: Tn,
-    ended_rows: Tn,
+    keyed_cells: Tn,
+    keyed_positions: Tn,
+    keyed_rows: Tn,
+}
+
+/// The inputs that the parts of a pass made in its recording. Each run of a plan of that recording has to feed them.
+/// [`Pass::into_inputs`] gives them, to run a plan that is made once for many steps.
+#[derive(Debug)]
+pub struct Inputs {
+    chunk: Chunk,
+    /// The memory of the text that the plan reads, and the number of its tokens.
+    text: Rc<()>,
+    cells: usize,
+    /// Each with its number of bytes.
+    list: Vec<(Tn, usize, Input)>,
+}
+
+impl Inputs {
+    /// The inputs with their values for a run over the chunk that `rows` are for: that of the pass, or for a step any
+    /// other with as many tokens.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason if the plan does not fit that chunk, if the chunk ends after the memory of the text, or if
+    /// `rows` were made for another memory or have none for a layer.
+    pub fn feeds<'a>(&self, rows: &'a HostRows) -> Result<Vec<(Tn, &'a [u8])>, String> {
+        let (own, chunk) = (self.chunk, rows.chunk());
+        if !rows.is_of(&self.text) {
+            return Err("what the CPU made is for the memory of another text".to_owned());
+        }
+        let fits = match own.form() {
+            Form::Step => chunk.tokens() == own.tokens(),
+            Form::Large => chunk == own,
+        };
+        if !fits {
+            return Err(format!("a run over {chunk:?}, with a plan for {own:?}"));
+        }
+        within(chunk, self.cells)?;
+        let of = |&(tensor, expected, input): &(Tn, usize, Input)| {
+            let bytes = match input {
+                Input::Place(place) => rows.place(place),
+                Input::Embedding => rows.embedding(),
+                Input::Ngram(index) => {
+                    let missing = || format!("no n-gram embeddings for layer {index}");
+                    rows.ngram(index).ok_or_else(missing)?
+                }
+            };
+            if bytes.len() != expected {
+                return Err(format!("{} bytes, for an input of {expected}", bytes.len()));
+            }
+            Ok((tensor, bytes))
+        };
+        self.list.iter().map(of).collect()
+    }
+}
+
+/// An `Err` if `chunk` ends after the `cells` rows that the states have.
+fn within(chunk: Chunk, cells: usize) -> Result<(), String> {
+    match chunk.end().0 {
+        end if end > cells => Err(format!("a chunk up to token {end}, and the states have {cells} rows")),
+        _ => Ok(()),
+    }
 }
 
 /// Tensors of a recorded layer, for a check to read. A run gives back those that the recording has as its outputs.
@@ -86,7 +157,8 @@ pub struct Pass<'a> {
     text: &'a Bound,
     chunk: Chunk,
     places: Option<PlaceInputs>,
-    inputs: Vec<(Tn, Input)>,
+    lanes: Option<Tn>,
+    inputs: Vec<(Tn, usize, Input)>,
 }
 
 impl<'a> Pass<'a> {
@@ -94,16 +166,14 @@ impl<'a> Pass<'a> {
         if text.states() != graph.states() {
             return Err("the memory of a text with other states than the model has".to_owned());
         }
-        if chunk.end().0 > text.cells() {
-            let (end, cells) = (chunk.end().0, text.cells());
-            return Err(format!("a chunk up to token {end}, and the states have {cells} rows"));
-        }
+        within(chunk, text.cells())?;
         Ok(Self {
             graph,
             r,
             text,
             chunk,
             places: None,
+            lanes: None,
             inputs: Vec::new(),
         })
     }
@@ -115,8 +185,7 @@ impl<'a> Pass<'a> {
     /// Returns the runtime's reason.
     pub fn embedding(&mut self) -> Result<Branches, String> {
         let hidden = self.graph.hidden() as i64;
-        let embedding = self.r.input(Ty::F32, &[hidden, self.chunk.rows()])?;
-        self.inputs.push((embedding, Input::Embedding));
+        let embedding = self.input(Ty::F32, &[hidden, self.chunk.rows()], Input::Embedding)?;
         spread(self.r, embedding)
     }
 
@@ -181,8 +250,7 @@ impl<'a> Pass<'a> {
             }
             _ => return Err(others()),
         };
-        let residual = layer.attention_residual.of(r, graph.eps())?;
-        let (attention_input, site) = gated_residual_read_blas(r, x, &residual)?;
+        let (attention_input, site) = self.read(x, &layer.attention_residual)?;
         let (attention_output, chosen) = match (&layer.attention, &states.attention) {
             (Attention::DeltaNet(weights), AttentionStates::DeltaNet(states)) => {
                 (self.delta_net(weights, states, attention_input)?, None)
@@ -194,8 +262,7 @@ impl<'a> Pass<'a> {
             _ => return Err(others()),
         };
         let x = gated_residual_write(r, site, attention_output)?;
-        let residual = layer.moe_residual.of(r, graph.eps())?;
-        let (moe_input, site) = gated_residual_read_blas(r, x, &residual)?;
+        let (moe_input, site) = self.read(x, &layer.moe_residual)?;
         let (moe_output, routing) = self.moe(&layer.moe, moe_input)?;
         let x = gated_residual_write(r, site, moe_output)?;
         self.stores_its_states(index)?;
@@ -211,37 +278,26 @@ impl<'a> Pass<'a> {
         Ok((x, parts))
     }
 
-    /// The inputs of the recording that the layers made, with their values: the places of the chunk's tokens, and those
-    /// of `rows`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the reason if `rows` has none for a layer, or rows of another size or of another number of tokens.
-    pub fn feeds<'b>(&'b self, rows: &'b HostRows) -> Result<Vec<(Tn, &'b [u8])>, String> {
-        let of = |(tensor, input): &'b (Tn, Input)| {
-            let bytes = match input {
-                Input::Places(bytes) => bytes,
-                Input::Embedding => rows.embedding(),
-                Input::Ngram(index) => {
-                    let missing = || format!("no n-gram embeddings for layer {index}");
-                    rows.ngram(*index).ok_or_else(missing)?
-                }
-            };
-            let expected = self.r.d(*tensor).nbytes();
-            if bytes.len() != expected {
-                return Err(format!("{} bytes, for an input of {expected}", bytes.len()));
-            }
-            Ok((*tensor, bytes))
-        };
-        self.inputs.iter().map(of).collect()
+    /// The inputs that the parts recorded so far made.
+    pub fn into_inputs(self) -> Inputs {
+        Inputs {
+            chunk: self.chunk,
+            text: Rc::clone(self.text.id()),
+            cells: self.text.cells(),
+            list: self.inputs,
+        }
     }
 
-    /// An input of the dims `ne` with the places `values`.
-    fn places_of<V: Value>(&mut self, ne: &[i64], values: &[V]) -> Result<Tn, String> {
-        let tensor = self.r.input(V::TY, ne)?;
-        let bytes = values.iter().flat_map(|value| value.bytes()).collect();
-        self.inputs.push((tensor, Input::Places(bytes)));
+    /// An input of the type `ty` and the dims `ne`, with the values that `input` says.
+    fn input(&mut self, ty: Ty, ne: &[i64], input: Input) -> Result<Tn, String> {
+        let tensor = self.r.input(ty, ne)?;
+        self.inputs.push((tensor, self.r.d(tensor).nbytes(), input));
         Ok(tensor)
+    }
+
+    /// An input of the dims `ne` for a field of `places`.
+    fn place(&mut self, ne: &[i64], places: &Places, place: Place) -> Result<Tn, String> {
+        self.input(places.of(place).0, ne, Input::Place(place))
     }
 
     /// The places of the chunk's tokens. The first layer that reads them makes the inputs, as a plan refuses an input
@@ -251,21 +307,32 @@ impl<'a> Pass<'a> {
             return Ok(places);
         }
         let block = self.graph.states().tokens_per_block();
-        let places = Places::new(self.chunk, self.text, block);
+        let of = Places::new(self.chunk, self.text, block);
         let (rows, block) = (self.chunk.rows(), block as i64);
-        let ended = places.ended_rows.len() as i64;
+        let keyed = of.keyed_rows.len() as i64;
         let places = PlaceInputs {
-            positions: self.places_of(&[rows], &places.positions)?,
-            cells: self.places_of(&[rows], &places.cells)?,
-            first_block: self.places_of(&[rows], &places.first_block)?,
-            tail: self.places_of(&[block - 1, rows], &places.tail)?,
-            tail_positions: self.places_of(&[block - 1, rows], &places.tail_positions)?,
-            ended_cells: self.places_of(&[block, ended], &places.ended_cells)?,
-            ended_positions: self.places_of(&[ended], &places.ended_positions)?,
-            ended_rows: self.places_of(&[ended], &places.ended_rows)?,
+            positions: self.place(&[rows], &of, Place::Positions)?,
+            cells: self.place(&[rows], &of, Place::Cells)?,
+            first_block: self.place(&[rows], &of, Place::FirstBlock)?,
+            tail: self.place(&[block - 1, rows], &of, Place::Tail)?,
+            tail_positions: self.place(&[block - 1, rows], &of, Place::TailPositions)?,
+            keyed_cells: self.place(&[block, keyed], &of, Place::KeyedCells)?,
+            keyed_positions: self.place(&[keyed], &of, Place::KeyedPositions)?,
+            keyed_rows: self.place(&[keyed], &of, Place::KeyedRows)?,
         };
         self.places = Some(places);
         Ok(places)
+    }
+
+    /// The descriptor of the lanes of a step, made with the first layer that reads it.
+    fn lanes(&mut self) -> Result<Tn, String> {
+        if let Some(lanes) = self.lanes {
+            return Ok(lanes);
+        }
+        let of = Places::new(self.chunk, self.text, self.graph.states().tokens_per_block());
+        let lanes = self.place(&[4, 8], &of, Place::Lanes)?;
+        self.lanes = Some(lanes);
+        Ok(lanes)
     }
 
     /// The tensor of a running value.
@@ -321,7 +388,17 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// The product of `x` F32 [inputs, tokens] with a matrix in `f16`, [inputs, outputs]: F32 [outputs, tokens].
+    /// What a block reads from the stream `x`, and where its output goes.
+    fn read(&self, x: Branches, residual: &GatedResidual) -> Result<(Tn, Site), String> {
+        let residual = residual.of(self.r, self.graph.eps())?;
+        match self.chunk.form() {
+            Form::Step => gated_residual_read(self.r, x, &residual),
+            Form::Large => gated_residual_read_blas(self.r, x, &residual),
+        }
+    }
+
+    /// The product of `x` F32 [inputs, tokens] with a matrix in `f16`, [inputs, outputs]: F32 [outputs, tokens]. It is
+    /// the library's, for a large chunk.
     fn product(&self, weight: Tn, x: Tn) -> Result<Tn, String> {
         // SAFETY: the builder holds both tensors to the sizes of the product that it asks the library for, and the
         // library reads and writes no more than those.
@@ -336,23 +413,31 @@ impl<'a> Pass<'a> {
         Ok(x)
     }
 
-    /// The product of `x` with a quantized matrix, which is decoded for it with its scales folded in.
+    /// The product of `x` with a quantized matrix. For a large chunk the matrix is decoded with its scales folded in.
     fn quantized(&self, matrix: &Matrix, x: Tn) -> Result<Tn, String> {
-        self.half(x)?;
-        // SAFETY: the builder refuses a matrix of other bits than its kernels take and one that they cannot cut in
-        // whole blocks, and `Exl3Matrix` holds the tensors of the matrix to one another.
-        let weight = unsafe { exl3_fold(self.r, matrix.of(self.r)?)? };
-        self.product(weight, x)
+        match self.chunk.form() {
+            Form::Step => self.graph.few(self.r, matrix, x),
+            Form::Large => {
+                self.half(x)?;
+                // SAFETY: the builder refuses a matrix of other bits than its kernels take and one that they cannot cut
+                // in whole blocks, and `Exl3Matrix` holds the tensors of the matrix to one another.
+                let weight = unsafe { exl3_fold(self.r, matrix.of(self.r)?)? };
+                self.product(weight, x)
+            }
+        }
     }
 
     /// The stream after the n-gram embedding of layer `index`.
     fn ngram(&mut self, index: usize, w: &Ngram, window: State<Lane>, x: Branches) -> Result<Branches, String> {
         let (r, rows) = (self.r, self.chunk.rows());
         let [embed, outputs, ..] = w.key_value.d.ne;
-        let embedding = r.input(Ty::F32, &[embed, rows])?;
-        self.inputs.push((embedding, Input::Ngram(index)));
+        let embedding = self.input(Ty::F32, &[embed, rows], Input::Ngram(index))?;
         // The key and the value are one product, the key's outputs first.
-        let product = self.product(r.external(&w.key_value), embedding)?;
+        let key_value = r.external(&w.key_value);
+        let product = match self.chunk.form() {
+            Form::Step => mmv(r, key_value, embedding)?,
+            Form::Large => self.product(key_value, embedding)?,
+        };
         let (width, row) = (w.key_norm.d.ne[0], outputs as usize * F);
         let key = r.view_2d(product, width, rows, row, 0)?;
         let value = r.view_2d(product, outputs - width, rows, row, width as usize * F)?;
@@ -362,8 +447,31 @@ impl<'a> Pass<'a> {
         Ok(x)
     }
 
+    /// The convolution of a Gated DeltaNet over `mixed` F32 [channels, tokens], of the same dims, with the launch that
+    /// stores its window after them.
+    fn convolution(&mut self, w: &DeltaNet, mixed: Tn, window: Tn) -> Result<Tn, String> {
+        let (r, rows) = (self.r, self.chunk.rows());
+        if self.chunk.form() == Form::Large {
+            // SAFETY: the builders hold the tensors to one another's sizes, and the kernels take no index from one.
+            let conv = unsafe { kda_conv(r, mixed, window, r.external(&w.conv))? };
+            // SAFETY: as above; `conv` has read the window before this one's store writes it.
+            let after = unsafe { kda_keep(r, mixed, window, conv, rows)? };
+            self.store(copy(r, after, window)?);
+            return Ok(conv);
+        }
+        let lanes = self.lanes()?;
+        // SAFETY: each run has in the one entry the lane 0, the one window here, by the condition of `Graph::pass`.
+        let gathered = unsafe { kda_win(r, mixed, window, lanes, 1)? };
+        // SAFETY: as above, the entry has the rows from 0 on, as many as there are tokens. Without `restore` the launch
+        // does not touch the two tensors that are there for a state, so `gathered` stands for them.
+        let store = unsafe { kda_put(r, window, gathered, gathered, gathered, lanes, 1, 1, false, None)? };
+        self.store(store);
+        // SAFETY: as for the other convolution.
+        unsafe { kda_conv_win(r, gathered, r.external(&w.conv)) }
+    }
+
     /// The output of a Gated DeltaNet for its input `x`.
-    fn delta_net(&self, w: &DeltaNet, states: &DeltaNetStates, x: Tn) -> Result<Tn, String> {
+    fn delta_net(&mut self, w: &DeltaNet, states: &DeltaNetStates, x: Tn) -> Result<Tn, String> {
         let (r, rows) = (self.r, self.chunk.rows());
         let (window, state) = (self.lane(states.window), self.lane(states.state));
         let ([key, value, heads, _], channels) = (r.d(state).ne, w.conv.d.ne[1]);
@@ -373,11 +481,7 @@ impl<'a> Pass<'a> {
         let keys = (2 * key_heads * key) as usize * F;
 
         let mixed = self.quantized(&w.qkv, x)?;
-        // SAFETY: the builders hold the tensors to one another's sizes, and the kernels take no index from a tensor.
-        let conv = unsafe { kda_conv(r, mixed, window, r.external(&w.conv))? };
-        // SAFETY: as above; `conv` has read the window before this one's store writes it.
-        let after = unsafe { kda_keep(r, mixed, window, conv, rows)? };
-        self.store(copy(r, after, window)?);
+        let conv = self.convolution(w, mixed, window)?;
 
         // A key head serves several heads: a dim at a stride of 0 reads its query and its key again for each.
         let ne = [key, heads / key_heads, 2 * key_heads, rows];
@@ -389,8 +493,11 @@ impl<'a> Pass<'a> {
         let values = r.view_3d(conv, [value, heads, rows], head, channels as usize * F, keys)?;
 
         // Both gates are one product, the decay's rows first.
-        // SAFETY: the builder holds both tensors to the sizes of the product.
-        let gates = unsafe { sgemm(r, r.external(&w.gates), x)? };
+        let gates = match self.chunk.form() {
+            Form::Step => mmv(r, r.external(&w.gates), x)?,
+            // SAFETY: the builder holds both tensors to the sizes of the product.
+            Form::Large => unsafe { sgemm(r, r.external(&w.gates), x)? },
+        };
         let (half, both) = (heads as usize * F, 2 * heads as usize * F);
         let decay = r.view_2d(gates, heads, rows, both, 0)?;
         let rate = r.view_2d(gates, heads, rows, both, half)?;
@@ -398,24 +505,39 @@ impl<'a> Pass<'a> {
         let decay = r.view_3d(gates, [value, heads, rows], head, row, 0)?;
         let rate = r.view_3d(gates, [1, heads, rows], F, half, row * rows as usize)?;
 
-        // SAFETY: as for the convolution.
-        let scores = unsafe { gdn_scan(r, query, key, values, decay, rate, state, 1)? };
-        // After the rows of the tokens lies the state after the last one.
-        let d = r.d(state);
-        let after = r.view_3d(
-            scores,
-            [d.ne[0], d.ne[1], d.ne[2]],
-            d.nb[1],
-            d.nb[2],
-            row * rows as usize,
-        )?;
-        self.store(copy(r, after, state)?);
-
+        let scores = self.scan([query, key, values, decay, rate], state)?;
         let scores = r.view_3d(scores, [value, heads, rows], head, row, 0)?;
         let gate = self.quantized(&w.z, x)?;
         let gate = r.view_3d(gate, [value, heads, rows], head, row, 0)?;
         let y = rms_norm_gate(r, scores, r.external(&w.norm), gate, self.graph.eps())?;
         self.quantized(&w.out, r.view_2d(y, heads * value, rows, row, 0)?)
+    }
+
+    /// The scan of a Gated DeltaNet: its scores, those of a token side by side, with the launch that leaves the state
+    /// after the last one. It takes the queries, the keys and the values, the gate of the decay and the rate.
+    fn scan(&mut self, [query, key, values, decay, rate]: [Tn; 5], state: Tn) -> Result<Tn, String> {
+        let r = self.r;
+        let (d, [value, heads, rows, _]) = (r.d(state), r.d(values).ne);
+        if self.chunk.form() == Form::Large {
+            // SAFETY: as for the convolution.
+            let scores = unsafe { gdn_scan(r, query, key, values, decay, rate, state, 1)? };
+            // After the rows of the tokens lies the state after the last one.
+            let after = (heads * value * rows) as usize * F;
+            let after = r.view_3d(scores, [d.ne[0], d.ne[1], d.ne[2]], d.nb[1], d.nb[2], after)?;
+            self.store(copy(r, after, state)?);
+            return Ok(scores);
+        }
+        // The kernel of a step wants the queries without a gap, and the keys. Those of one token are.
+        let close = |x: Tn| if r.d(x).contiguous() { Ok(x) } else { cont(r, x) };
+        let (query, key, lanes) = (close(query)?, close(key)?, self.lanes()?);
+        // It leaves the state after each token but the last there, to take tokens back. Nothing reads them yet.
+        let planes = r.leaf(Ty::F32, &[d.nelements(), (rows - 1).max(1)])?;
+        // SAFETY: each run has in the one entry the lane 0, the one state here, the rows from 0 on, as many as there
+        // are tokens, and the planes from 0 on, which are one fewer, by the condition of `Graph::pass`.
+        let scores = unsafe { kda_scan(r, query, key, values, decay, rate, state, planes, lanes, 1, 0, 0)? };
+        // It changes the state itself, and a chunk without an output needs no scores of its last layer.
+        self.store(scores);
+        Ok(scores)
     }
 
     /// The output of a sparse attention for its input `x`, and the cells that each token attended to.
@@ -440,8 +562,8 @@ impl<'a> Pass<'a> {
         let key = rms_norm_rope(r, key, &norm(&w.k_norm)?, places.positions)?;
         let key = r.view_2d(key, width, rows, width as usize * F, 0)?;
         let value = self.quantized(&w.v, x)?;
-        // SAFETY: each run has the rows of the chunk's tokens here, by the condition of `Graph::pass`, and `Pass::new`
-        // holds those to the rows that the states have.
+        // SAFETY: each run has the rows of its chunk's tokens here, by the condition of `Graph::pass`. `Inputs::feeds`
+        // refuses a chunk that ends after the rows that the states have.
         let keys = unsafe { self.store_rows(states.keys, key, places.cells)? };
         // SAFETY: as above.
         let values = unsafe { self.store_rows(states.values, value, places.cells)? };
@@ -456,19 +578,25 @@ impl<'a> Pass<'a> {
         let key_index = r.view_2d(product, index_head, rows, row, heads as usize * head_bytes)?;
         // SAFETY: as above.
         let index_keys = unsafe { self.store_rows(states.index_keys, key_index, places.cells)? };
-        // The key of each block that is complete now: the mean of its tokens' keys, at the place of its first token.
-        // SAFETY: as above. The cells are of blocks that end in the chunk, so they are rows of the cache, and the chunk
-        // or one before it wrote them.
-        let mean = unsafe { rows_mean(r, index_keys, places.ended_cells)? };
-        let ended = r.d(mean).ne[1];
-        let mean = r.view_3d(mean, [index_head, 1, ended], head_bytes, head_bytes, 0)?;
-        let key_block = rms_norm_rope(r, mean, &norm(&w.indexer.k_norm)?, places.ended_positions)?;
-        let key_block = r.view_2d(key_block, index_head, ended, head_bytes, 0)?;
+        // The key of a block: the mean of its tokens' keys, at the place of its first token.
+        // SAFETY: as above. The cells are of blocks that have a token of the chunk, so they are rows of the cache,
+        // which has whole blocks. In a block that is not complete some of them have no value yet, and nothing reads
+        // its key.
+        let mean = unsafe { rows_mean(r, index_keys, places.keyed_cells)? };
+        let keyed = r.d(mean).ne[1];
+        let mean = r.view_3d(mean, [index_head, 1, keyed], head_bytes, head_bytes, 0)?;
+        let key_block = rms_norm_rope(r, mean, &norm(&w.indexer.k_norm)?, places.keyed_positions)?;
+        let key_block = r.view_2d(key_block, index_head, keyed, head_bytes, 0)?;
         // SAFETY: as above, with the rows of those blocks.
-        let block_keys = unsafe { self.store_rows(states.block_keys, key_block, places.ended_rows)? };
+        let block_keys = unsafe { self.store_rows(states.block_keys, key_block, places.keyed_rows)? };
 
-        // No token of the chunk sees a later block than the last complete one, so the others need no score.
-        let blocks = self.chunk.end().0 / graph.states().tokens_per_block();
+        // No token of the chunk sees a later block than the last complete one, so the others need no score. The plan of
+        // a step is for each place in the text, so it has all blocks that the memory holds.
+        let end = match self.chunk.form() {
+            Form::Step => self.text.cells(),
+            Form::Large => self.chunk.end().0,
+        };
+        let blocks = end / graph.states().tokens_per_block();
         let most = graph.blocks_a_token().min(blocks) as u32;
         let (positions, first) = (places.positions, places.first_block);
         // SAFETY: as above, each run has 0 in `first`, where the text's rows begin. They are as many as the states have
@@ -487,16 +615,24 @@ impl<'a> Pass<'a> {
     fn moe(&self, w: &Moe, x: Tn) -> Result<(Tn, Routing), String> {
         let (r, rows) = (self.r, self.chunk.rows());
         let [hidden, outputs, ..] = w.router_f16.d.ne;
+        let form = self.chunk.form();
         // One product gives the logits of the experts and, as its last output, the gate of the shared expert.
-        let product = self.product(r.external(&w.router_f16), x)?;
+        let product = match form {
+            Form::Step => mmv(r, r.external(&w.router), x)?,
+            Form::Large => self.product(r.external(&w.router_f16), x)?,
+        };
         let (experts, row) = (outputs - 1, outputs as usize * F);
         let logits = r.view_2d(product, experts, rows, row, 0)?;
         let gate = r.view_2d(product, 1, rows, row, experts as usize * F)?;
         let routing = softmax_router(r, logits, self.graph.experts_a_token() as i64)?;
 
-        // SAFETY: the ids are the routing's, which are below the number of its logits, the experts of the stack. The
-        // builder holds the other sizes to one another.
-        let stack = |stack: &Stack, x: Tn| unsafe { exl3_moe_gemm(r, x, routing.ids(), stack.of(r)?, false) };
+        let stack = |stack: &Stack, x: Tn| match form {
+            // SAFETY: the ids are the routing's, which are below the number of its logits, the experts of the stack.
+            // The builder holds the other sizes to one another, and the counters are as in `Graph::few`.
+            Form::Step => unsafe { exl3_linear_ids(r, x, routing.ids(), stack.of(r)?, self.graph.counters()) },
+            // SAFETY: as above, without counters.
+            Form::Large => unsafe { exl3_moe_gemm(r, x, routing.ids(), stack.of(r)?, false) },
+        };
         let each = r.view_3d(x, [hidden, 1, rows], hidden as usize * F, hidden as usize * F, 0)?;
         let inner = swiglu(r, stack(&w.gate, each)?, stack(&w.up, each)?, f32::INFINITY)?;
         let chosen = stack(&w.down, inner)?;
@@ -528,8 +664,8 @@ mod tests {
     use inspiral_runtime::rec::{Desc, Effects, Ext, Leaf, Mem, Name, Op, Planned, Rec, Tn};
     use inspiral_runtime::tensor::Ty::{F32, I32};
 
-    use super::{Input, Parts, Pass, PlaceInputs};
-    use crate::chunk::{Chunk, HostRows};
+    use super::{Input, Parts, Pass};
+    use crate::chunk::{Chunk, HostRows, Place, Places};
     use crate::graph::{AttentionStates, CHUNK_ROWS, Graph};
     use crate::states::{Bound, Kind, Position, StateList};
     use crate::weights::published::{config, weights};
@@ -658,33 +794,22 @@ mod tests {
     /// The names of the inputs of `pass`.
     fn inputs(pass: &Pass, x: Tn) -> HashMap<Tn, &'static str> {
         let mut names = HashMap::from([(x, "the stream")]);
-        names.extend(pass.inputs.iter().filter_map(|(tensor, input)| match input {
-            Input::Embedding => Some((*tensor, "the embeddings")),
-            Input::Ngram(_) => Some((*tensor, "the n-gram embeddings")),
-            Input::Places(_) => None,
+        names.extend(pass.inputs.iter().map(|&(tensor, _, input)| {
+            let name = match input {
+                Input::Embedding => "the embeddings",
+                Input::Ngram(_) => "the n-gram embeddings",
+                Input::Place(Place::Positions) => "positions",
+                Input::Place(Place::Cells) => "cells",
+                Input::Place(Place::FirstBlock) => "first_block",
+                Input::Place(Place::Tail) => "tail",
+                Input::Place(Place::TailPositions) => "tail_positions",
+                Input::Place(Place::KeyedCells) => "keyed_cells",
+                Input::Place(Place::KeyedPositions) => "keyed_positions",
+                Input::Place(Place::KeyedRows) => "keyed_rows",
+                Input::Place(Place::Lanes) => "lanes",
+            };
+            (tensor, name)
         }));
-        if let Some(PlaceInputs {
-            positions,
-            cells,
-            first_block,
-            tail,
-            tail_positions,
-            ended_cells,
-            ended_positions,
-            ended_rows,
-        }) = pass.places
-        {
-            names.extend([
-                (positions, "positions"),
-                (cells, "cells"),
-                (first_block, "first_block"),
-                (tail, "tail"),
-                (tail_positions, "tail_positions"),
-                (ended_cells, "ended_cells"),
-                (ended_positions, "ended_positions"),
-                (ended_rows, "ended_rows"),
-            ]);
-        }
         names
     }
 
@@ -726,7 +851,7 @@ mod tests {
                             scratch.push(root);
                             scratch.len() - 1
                         });
-                        format!("scratch {number}")
+                        format!("scratch {number} {}", dims(&r.d(root)).0)
                     }
                     _ => match persistent.get(&r.ext(root).unwrap().at.0.get()) {
                         Some(name) => name.clone(),
@@ -769,11 +894,11 @@ mod tests {
         text
     }
 
-    /// The plan of layer `index` over 64 tokens that begin within a block, without the layer's number.
-    fn plan(graph: &Graph, text: &Bound, names: &HashMap<u64, String>, index: usize) -> String {
+    /// The plan of layer `index` over `chunk`, without the layer's number.
+    fn plan(graph: &Graph, text: &Bound, names: &HashMap<u64, String>, index: usize, chunk: Chunk) -> String {
         let r = Rec::new();
-        let mut pass = begin(graph, &r, text, chunk(30, 64)).unwrap();
-        let input = r.input(F32, &[2048, 4, 64]).unwrap();
+        let mut pass = begin(graph, &r, text, chunk).unwrap();
+        let input = r.input(F32, &[2048, 4, chunk.rows()]).unwrap();
         let (x, parts) = pass.layer(index, stream_rows(&r, input).unwrap()).unwrap();
         r.out(x.tensor());
         let Parts {
@@ -799,24 +924,26 @@ mod tests {
         text.replace(&format!("layer {index} "), "")
     }
 
-    /// The plan of what is around the layers, without a layer: the stream from the embeddings of 64 tokens, and the
-    /// logits of the last two.
-    fn plan_around(graph: &Graph, text: &Bound, names: &HashMap<u64, String>) -> String {
+    /// The plan of what is around the layers, without a layer: the stream from the embeddings of `chunk`, and the
+    /// logits of the last `tokens`.
+    fn plan_around(graph: &Graph, text: &Bound, names: &HashMap<u64, String>, chunk: Chunk, tokens: usize) -> String {
         let r = Rec::new();
-        let mut pass = begin(graph, &r, text, chunk(30, 64)).unwrap();
+        let mut pass = begin(graph, &r, text, chunk).unwrap();
         let x = pass.embedding().unwrap();
         let stream = x.tensor();
-        let vectors = pass.vectors(x, 2).unwrap();
+        let vectors = pass.vectors(x, tokens).unwrap();
         r.out(graph.head(&r, vectors).unwrap());
         let parts = [("the stream", Some(stream)), ("the vectors", Some(vectors))];
         launches(&r, names, &inputs(&pass, Tn::default()), &parts)
     }
 
-    #[test]
-    fn the_plans_of_the_layers_are_as_frozen() {
+    /// The plans of the three kinds of layers over `chunk`, which each layer of the kind has, and that of what is
+    /// around the layers, with the logits of the last `tokens`.
+    fn plans(chunk: Chunk, tokens: usize) -> String {
         let (_, graph, text) = published(96);
         let names = names(&graph, &text);
-        let plans: Vec<String> = (0..40).map(|index| plan(&graph, &text, &names, index)).collect();
+        let plans = (0..40).map(|index| plan(&graph, &text, &names, index, chunk));
+        let plans: Vec<String> = plans.collect();
         for (index, plan) in plans.iter().enumerate() {
             // A tensor of another layer still has that layer's number.
             assert!(
@@ -838,18 +965,54 @@ mod tests {
         let mut found = found
             .map(|(what, index)| format!("# The layer with {what}\n{}", plans[index]))
             .to_vec();
-        let around = plan_around(&graph, &text, &names);
+        let around = plan_around(&graph, &text, &names, chunk, tokens);
         found.push(format!("# Before the first layer and after the last one\n{around}"));
-        let found = found.join("\n");
+        found.join("\n")
+    }
+
+    /// Holds `found` to the plans in the file `name`.
+    fn frozen(found: &str, name: &str) {
         let crate_ = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let frozen = fs::read_to_string(crate_.join("goldens/layers.txt")).unwrap_or_default();
+        let frozen = fs::read_to_string(crate_.join("goldens").join(name)).unwrap_or_default();
         if found != frozen {
             let new = crate_.join("target/goldens-new");
             fs::create_dir_all(&new).unwrap();
-            fs::write(new.join("layers.txt"), &found).unwrap();
+            fs::write(new.join(name), found).unwrap();
             let mut lines = found.lines().zip(frozen.lines()).enumerate();
             let first = lines.find(|(_, (found, frozen))| found != frozen);
-            panic!("another plan than goldens/layers.txt, from {first:?} on; it is in target/goldens-new/layers.txt");
+            panic!("another plan than goldens/{name}, from {first:?} on; it is in target/goldens-new/{name}");
+        }
+    }
+
+    #[test]
+    fn the_plans_of_a_chunk_are_as_frozen() {
+        // 64 tokens that begin within a block.
+        frozen(&plans(chunk(30, 64), 2), "layers.txt");
+    }
+
+    #[test]
+    fn the_plans_of_one_token_are_as_frozen() {
+        frozen(&plans(chunk(30, 1), 1), "step-1.txt");
+    }
+
+    #[test]
+    fn the_plans_of_eight_tokens_are_as_frozen() {
+        frozen(&plans(chunk(30, 8), 8), "step-8.txt");
+    }
+
+    #[test]
+    fn a_step_has_one_plan_for_each_place_in_a_text() {
+        let (_, graph, text) = published(64);
+        let names = names(&graph, &text);
+        for tokens in 1..=8 {
+            for index in [0, 1, 3] {
+                let of = |from| plan(&graph, &text, &names, index, chunk(from, tokens));
+                let first = of(0);
+                // Each place in a block, and the last tokens of the memory.
+                for from in [1, 2, 3, 4, 64 - tokens] {
+                    assert!(of(from) == first, "layer {index} over {tokens} tokens from {from}");
+                }
+            }
         }
     }
 
@@ -936,8 +1099,9 @@ mod tests {
         let mut pass = begin(&graph, &r, &text, chunk(6, 11)).unwrap();
         let x = r.input(F32, &[2048, 4, 11]).unwrap();
         let _ = pass.layer(3, stream_rows(&r, x).unwrap()).unwrap();
-        let (rows, names) = (HostRows::given(1, Vec::new()), inputs(&pass, x));
-        let feeds = pass.feeds(&rows).unwrap();
+        let rows = HostRows::given(&text, chunk(6, 11), 1, Vec::new());
+        let (names, inputs) = (inputs(&pass, x), pass.into_inputs());
+        let feeds = inputs.feeds(&rows).unwrap();
         let found: HashMap<_, _> = feeds
             .iter()
             .map(|(tensor, bytes)| {
@@ -956,21 +1120,66 @@ mod tests {
             ("first_block", (I32, vec![0; 11])),
             ("tail", (I32, tail.clone())),
             ("tail_positions", (F32, tail)),
-            ("ended_cells", (I32, (4..16).collect())),
-            ("ended_positions", (F32, vec![4, 8, 12])),
-            ("ended_rows", (I32, vec![1, 2, 3])),
+            ("keyed_cells", (I32, (4..16).collect())),
+            ("keyed_positions", (F32, vec![4, 8, 12])),
+            ("keyed_rows", (I32, vec![1, 2, 3])),
         ]);
         assert_eq!(found, expected);
     }
 
     #[test]
+    fn a_plan_of_a_step_runs_for_each_step_of_its_size() {
+        let (_, graph, text) = published(32);
+        let inputs = |of: Chunk| {
+            let r = Rec::new();
+            let mut pass = begin(&graph, &r, &text, of).unwrap();
+            let x = stream(&r, of.tokens());
+            let (x, _) = pass.layer(2, x).unwrap();
+            let _ = pass.layer(3, x).unwrap();
+            pass.into_inputs()
+        };
+        let rows = |of: Chunk| HostRows::given(&text, of, 1, Vec::new());
+        for tokens in 1..=8 {
+            let inputs = inputs(chunk(5, tokens));
+            for from in 0..=32 - tokens {
+                // The eight places of a sparse attention and the lanes, each with as many bytes as its input has.
+                let (at, rows) = (chunk(from, tokens), rows(chunk(from, tokens)));
+                let feeds = inputs.feeds(&rows).unwrap();
+                assert_eq!(feeds.len(), 9);
+                let right = Places::new(at, &text, 4);
+                for (&(tensor, _, input), (fed, bytes)) in inputs.list.iter().zip(feeds) {
+                    let Input::Place(place) = input else {
+                        panic!("{input:?}")
+                    };
+                    assert_eq!((tensor, right.of(place).1), (fed, bytes), "{place:?} of {at:?}");
+                }
+            }
+            let reason = inputs.feeds(&rows(chunk(33 - tokens, tokens))).unwrap_err();
+            assert_eq!(reason, "a chunk up to token 33, and the states have 32 rows");
+            let reason = inputs.feeds(&rows(chunk(0, tokens % 8 + 1))).unwrap_err();
+            assert!(reason.starts_with("a run over Chunk"), "{reason}");
+        }
+        // The plan of more tokens is for its own only, and no plan is for another text.
+        let large = inputs(chunk(4, 16));
+        assert!(large.feeds(&rows(chunk(4, 16))).is_ok());
+        let reason = large.feeds(&rows(chunk(8, 16))).unwrap_err();
+        assert!(reason.starts_with("a run over Chunk { from: 8"), "{reason}");
+        let (_, _, other) = published(32);
+        let rows = HostRows::given(&other, chunk(5, 1), 1, Vec::new());
+        let reason = inputs(chunk(5, 1)).feeds(&rows).unwrap_err();
+        assert_eq!(reason, "what the CPU made is for the memory of another text");
+    }
+
+    #[test]
     fn a_text_needs_memory_for_a_chunk() {
         let (be, graph, _) = published(64);
-        let text = graph.text(&be, 32).unwrap();
-        assert_eq!((text.cells(), text.bytes()[1]), (32, 32 * 23_680));
-        // The smallest chunk has 9 tokens.
-        let reason = graph.text(&be, 8).err().unwrap().to_string();
-        assert_eq!(reason, "the runtime: a text of 8 tokens, and the smallest chunk has 9");
+        for cells in [4, 8, 32] {
+            let text = graph.text(&be, cells).unwrap();
+            assert_eq!((text.cells(), text.bytes()[1]), (cells, cells * 23_680));
+        }
+        // A text has whole blocks.
+        let reason = graph.text(&be, 10).err().unwrap().to_string();
+        assert_eq!(reason, "the runtime: states for 10 tokens, which are not blocks of 4");
     }
 
     #[test]
@@ -982,16 +1191,15 @@ mod tests {
         for index in 0..8 {
             (x, _) = pass.layer(index, x).unwrap();
         }
-        let reason = |rows: HostRows| pass.feeds(&rows).err().unwrap();
-        assert_eq!(
-            reason(HostRows::given(0, Vec::new())),
-            "no n-gram embeddings for layer 1"
-        );
-        let reason = reason(HostRows::given(1, vec![0; 4 * 2048 * 11]));
+        let inputs = pass.into_inputs();
+        let given = |index, rows| HostRows::given(&text, chunk(0, 12), index, rows);
+        let reason = |rows: HostRows| inputs.feeds(&rows).unwrap_err();
+        assert_eq!(reason(given(0, Vec::new())), "no n-gram embeddings for layer 1");
+        let reason = reason(given(1, vec![0; 4 * 2048 * 11]));
         assert_eq!(reason, "90112 bytes, for an input of 98304");
         // The embeddings, and the eight places once for the two sparse attentions.
-        let rows = HostRows::given(1, vec![0; 4 * 2048 * 12]);
-        assert_eq!(pass.feeds(&rows).unwrap().len(), 1 + 8);
+        let rows = given(1, vec![0; 4 * 2048 * 12]);
+        assert_eq!(inputs.feeds(&rows).unwrap().len(), 1 + 8);
     }
 
     #[test]

@@ -25,6 +25,7 @@
 //! ```
 
 use std::marker::PhantomData;
+use std::rc::Rc;
 
 use inspiral_runtime::backend::Backend;
 use inspiral_runtime::mem::{Packed, fill, h2d, pack};
@@ -189,6 +190,8 @@ pub struct Bound {
     lanes: Packed,
     rows: Packed,
     tables: Packed,
+    /// Which memory it is. What the CPU makes for its tokens has it too.
+    id: Rc<()>,
 }
 
 impl Bound {
@@ -242,6 +245,7 @@ impl Bound {
             lanes,
             rows,
             tables,
+            id: Rc::new(()),
         };
         let numbers: Vec<u8> = (0..cells)
             .flat_map(|cell| bound.cell(Position(cell)).number().to_le_bytes())
@@ -324,6 +328,11 @@ impl Bound {
             "a state of another list"
         );
         &self.tensors[state.at]
+    }
+
+    /// Which memory it is.
+    pub(crate) fn id(&self) -> &Rc<()> {
+        &self.id
     }
 
     /// The list that this memory was made for.
