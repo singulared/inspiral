@@ -769,7 +769,7 @@ mod lk {
     use super::ngram::{ngram_embedding, ngram_embedding_lanes, ngram_keep, ngram_put, NgramEmbedding, NgramRows};
     use super::norm::{l2_norm, l2_norm_add_eps, layer_norm, rms_norm, rms_norm_gate, rms_norm_pair};
     use super::residual::{gated_residual_mix, gated_residual_mix_blas, gated_residual_read, gated_residual_read_blas,
-                          gated_residual_write, spread, Branches, GatedResidual, Mixer};
+                          gated_residual_write, spread, stream_rows, Branches, GatedResidual, Mixer};
     use super::sparse::{block_choice, chosen_cells, rms_norm_rope, rows_mean, sparse_attn_kv, Choice, Chosen, NormRope};
     use super::weights::{Exl3Dims, Exl3Matrix, Exl3Stack};
     use crate::SOURCES;
@@ -1316,6 +1316,21 @@ mod lk {
                        spread(&b.r, x).map(|y| y.tensor())
                    },
                    line: "spread p=- d=F32[2048,4,1027,1][4,8192,32768,33652736] s0=x v=- n=spread" },
+            Case { what: "stream_rows of the last token of Qwen4", run: Run::Here, lks: &[Lk::Cont], decl: NEW,
+                   call: |b| {
+                       let all = b.t("all", F32, &[2048, 4, 1027]);
+                       let last = b.r.view_3d(all, [2048, 4, 1], 8192, 32768, 1026 * 32768)?;
+                       let x = b.label("x", last);
+                       stream_rows(&b.r, x).map(|y| y.tensor())
+                   },
+                   line: "cont p=- d=F32[2048,4,1,1][4,8192,32768,32768] s0=x v=- n=cont" },
+            Case { what: "stream_rows of rows with gaps", run: Run::Here, lks: &[Lk::Cont], decl: NEW,
+                   call: |b| {
+                       let wide = b.t("wide", F32, &[51, 25]);
+                       let x = b.strided("x", wide, [48, 4, 5, 1], [204, 1020, 5100]);
+                       stream_rows(&b.r, x).map(|y| y.tensor())
+                   },
+                   line: "cont p=- d=F32[48,4,5,1][4,192,768,3840] s0=x v=- n=cont" },
             Case { what: "gated_residual_read", run: Run::Here,
                    lks: &[Lk::GatedResidualDown { eps: 3e-6 }, Lk::GatedResidualUp], decl: NEW,
                    call: |b| {
@@ -2985,8 +3000,9 @@ mod lk {
         let safe = ["add", "scale", "mmv", "softmax_rows", "swiglu", "rms_norm", "rms_norm_gate", "l2_norm",
                     "l2_norm_add_eps", "layer_norm", "rms_norm_pair", "to_f16", "copy", "cast", "widen", "cont",
                     "concat_rows", "exl3_share", "softmax_router", "moe_combine_gated", "gdn_gate", "spread",
-                    "gated_residual_read", "gated_residual_mix", "gated_residual_read_blas", "gated_residual_mix_blas",
-                    "gated_residual_write", "ngram_embedding", "ngram_keep", "rms_norm_rope", "chosen_cells"];
+                    "stream_rows", "gated_residual_read", "gated_residual_mix", "gated_residual_read_blas",
+                    "gated_residual_mix_blas", "gated_residual_write", "ngram_embedding", "ngram_keep", "rms_norm_rope",
+                    "chosen_cells"];
         let (mut found, mut builders, mut proved) = (Vec::new(), 0, Vec::new());
         for (f, text) in SOURCES.iter().filter(|(f, _)| f.starts_with("ops/")) {
             let mut doc: Vec<&str> = Vec::new();
@@ -3005,7 +3021,7 @@ mod lk {
                 doc.clear();
             }
         }
-        assert_eq!(builders, 74, "the builders read");
+        assert_eq!(builders, 75, "the builders read");
         assert_eq!(proved, safe, "the safe ones");
         assert_eq!(found.iter().map(|(f, _)| *f).collect::<Vec<_>>(), rules.map(|(f, _)| f), "who has a rule");
         for ((f, rule), (_, said)) in found.iter().zip(rules) {
@@ -3585,7 +3601,7 @@ mod lk {
             // SAFETY: nothing runs it
             unsafe { ngram_embedding_lanes(&b.r, x, key, value, &w, windows, desc, 1) }.map(|(x, _)| x.tensor())
         }
-        let calls: [(&str, Call); 58] = [
+        let calls: [(&str, Call); 62] = [
             ("elem::add: ", |b, n| { let x = b.t("x", F32, &[n]); add(&b.r, x, x) }),
             ("elem::scale: ", |b, n| { let x = b.t("x", F32, &[n]); scale(&b.r, x, 2.0) }),
             ("elem::swiglu: ", |b, n| { let x = b.t("x", F32, &[n]); swiglu(&b.r, x, x, 1.0) }),
@@ -3748,6 +3764,23 @@ mod lk {
             ("copy::concat_rows: ", |b, n| embed(b, 8, n / 16, [0; 2], false)),
             ("ngram::ngram_embedding: ", |b, n| embed(b, 8, 2, [n, 0], false)),
             ("ngram::ngram_embedding: ", |b, n| embed(b, 8, 2, [0, n], false)),
+            // the floats of a branch, the tokens, and the strides of both
+            ("residual::stream_rows: ", |b, n| {
+                let x = b.t("x", F32, &[n, 4]);
+                stream_rows(&b.r, x).map(|y| y.tensor())
+            }),
+            ("residual::stream_rows: ", |b, n| {
+                let x = b.t("x", F32, &[1, 4, n]);
+                stream_rows(&b.r, x).map(|y| y.tensor())
+            }),
+            ("residual::stream_rows: ", |b, n| {
+                let x = apart(b, F32, [8, 4, 1, 1], 1, n);
+                stream_rows(&b.r, x).map(|y| y.tensor())
+            }),
+            ("residual::stream_rows: ", |b, n| {
+                let x = apart(b, F32, [8, 4, 2, 1], 2, n);
+                stream_rows(&b.r, x).map(|y| y.tensor())
+            }),
         ];
         for (i, (what, call)) in calls.into_iter().enumerate() {
             let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
@@ -3758,7 +3791,7 @@ mod lk {
             let steps: Vec<String> = (0..p.tape().ops.len()).flat_map(|op| p.tape().step_lines(op)).collect();
             let few = !steps.is_empty() && !steps.iter().any(|l| l.starts_with("refused"));
             let along_x =
-                [0, 1, 2, 3, 4, 5, 7, 10, 12, 17, 24, 28, 33, 34, 35, 38, 40, 41, 42, 45, 49, 50, 55].contains(&i);
+                [0, 1, 2, 3, 4, 5, 7, 10, 12, 17, 24, 28, 33, 34, 35, 38, 40, 41, 42, 45, 49, 50, 55, 58].contains(&i);
             let refused = steps.iter().any(|l| l.ends_with("threads: more than a launch takes"));
             assert!(if along_x { refused } else { few }, "{i}, {what}{steps:?}");
             let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
@@ -4124,7 +4157,7 @@ mod lk {
         const BYTES: [usize; 16] = [0, 2, 4, 8, 12, 16, 32, 40, 64, 96, 4096, (1 << 34) - 8, (1 << 34) - 4, 1 << 34,
                                     (1 << 34) + 32, usize::MAX - 31];
         type Call = fn(&Rec, &[Tn], i64) -> Result<Tn, String>;
-        let builders: [(&str, Call); 31] = [
+        let builders: [(&str, Call); 32] = [
             ("add", |r, t, _| add(r, t[0], t[1])), ("scale", |r, t, _| scale(r, t[0], 2.0)),
             ("swiglu", |r, t, _| swiglu(r, t[0], t[1], 7.0)),
             ("softmax_rows", |r, t, n| softmax_rows(r, t[0], t[1], 1.0, n)), ("mmv", |r, t, _| mmv(r, t[0], t[1])),
@@ -4192,11 +4225,12 @@ mod lk {
                 ngram_keep(r, &rows, t[3], n)
             }),
             ("exl3_share", |r, t, _| exl3_share(r, t[0]).map(|shared| shared.table())),
+            ("stream_rows", |r, t, _| stream_rows(r, t[0]).map(|y| y.tensor())),
         ];
-        let mut launched = [0; 31];
-        for round in 0..186_000usize {
+        let mut launched = [0; 32];
+        for round in 0..192_000usize {
             let mut below = dice(round);
-            let (which, r) = (round % 31, Rec::new());
+            let (which, r) = (round % 32, Rec::new());
             let ne: [i64; 4] = from_fn(|k| match below(8) {
                 0 if k < 3 => DIMS[below(16)],
                 _ => [1, 2, 3, 4, 6, 8][below(6)],
@@ -4236,6 +4270,7 @@ mod lk {
                          (F32, [9, d + 8, 1, 1])]
                 }
                 30 => vec![(I32, [ne[0], ne[1], 1, 1])],
+                31 => vec![(F32, [ne[0], 4, ne[1], 1])],
                 _ => vec![(F32, [ne[0], ne[1], 1, 1]), (F32, [ne[0], ne[2], 1, 1])],
             };
             let mut made: Vec<Tn> = Vec::new();
@@ -5322,7 +5357,7 @@ mod lk {
             all.push((k, (of, ne, Steps([2 * size, 1 << 12, 1 << 18]))));
             all
         }
-        let tables: [Table; 47] = [
+        let tables: [Table; 48] = [
             ("exl3::exl3_share: ", |r, t| exl3_share(r, t[0]).map(|shared| shared.table()), &[slots],
              &[(0, plain(F32, slots.1)), (0, plain(I16, slots.1)), (0, plain(I32, [0, 3, 1, 1])),
                (0, plain(I32, [8, 0, 1, 1])), (0, plain(I32, [8, 33, 1, 1])), (0, plain(I32, [257, 1, 1, 1])),
@@ -5399,6 +5434,12 @@ mod lk {
             ("residual::spread: ", |r, t| spread(r, t[0]).map(|y| y.tensor()), &[x],
              &[(0, plain(I32, x.1)), (0, plain(F16, x.1)), (0, uneven), (0, odd), (0, loose),
                (0, plain(F32, [8, 0, 2, 1])), (0, plain(F32, [0, 6, 2, 1]))]),
+            ("residual::stream_rows: ", |r, t| stream_rows(r, t[0]).map(|y| y.tensor()), &[site[0]],
+             &[(0, plain(I32, site[0].1)), (0, plain(F16, site[0].1)), (0, plain(F32, [16, 3, 6, 1])),
+               (0, plain(F32, [16, 5, 6, 1])), (0, plain(F32, [16, 4, 6, 2])), (0, plain(F32, [16, 4, 0, 1])),
+               (0, plain(F32, [0, 4, 6, 1])), (0, plain(F32, [64, 6, 1, 1])),
+               (0, (F32, site[0].1, Rows([66, 264, 1584]))), (0, (F32, site[0].1, Rows([64, 258, 1548]))),
+               (0, (F32, site[0].1, Steps([6, 96, 384])))]),
             ("residual::Branches: ", residual, &site,
              &[(0, plain(I32, site[0].1)), (0, plain(F16, site[0].1)), (0, plain(F32, [16, 3, 6, 1])),
                (0, plain(F32, [16, 5, 6, 1])), (0, plain(F32, [16, 4, 6, 2])), (0, plain(F32, [16, 4, 0, 1])),
@@ -5855,6 +5896,31 @@ mod lk {
             let words: Vec<&str> = lines[i].split(' ').collect();
             assert!(fields.split(' ').all(|f| words.contains(&f)), "{fields}: {}", lines[i]);
         }
+    }
+
+    /// The last of 9 tokens alone goes from a block to the output head: its copy is made of what the block's write
+    /// left, from the last token's place, and the mixer reads the copy
+    #[test]
+    fn the_last_token_goes_to_the_head() {
+        let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+        let embedding = b.t("embedding", F32, &[2048, 9]);
+        let x = spread(&b.r, embedding).expect("a stream");
+        let w = residual_of(&b.r, 2048, 256).expect("weights");
+        let (input, site) = gated_residual_read(&b.r, x, &w).expect("a read");
+        let x = gated_residual_write(&b.r, site, input).expect("a write").tensor();
+        let last = b.r.view_3d(x, [2048, 4, 1], 8192, 32768, 8 * 32768).expect("a view");
+        let last = stream_rows(&b.r, last).expect("a stream");
+        assert_eq!(b.r.d(last.tensor()), Desc::new(F32, &[2048, 4, 1]));
+        b.r.sink(gated_residual_mix(&b.r, last, &mixer_of(&b.r, 2048, 256).expect("weights")).expect("a vector"));
+        let mut p = Planned::default();
+        b.r.finish(None, &mut p).expect("a plan");
+        let ops = &p.tape().ops;
+        let names: Vec<&str> = ops.iter().map(|op| op.lk.name()).collect();
+        let read = ["gated_residual_down", "gated_residual_up"];
+        assert_eq!(names, [&["spread"][..], &read, &["gated_residual_write", "cont"], &read].concat());
+        assert!(ops[5].srcs[0] == ops[4].dst && ops[6].srcs[0] == ops[4].dst, "the mixer reads the copy");
+        let source = p.tape().tensors[ops[4].srcs[0] as usize];
+        assert_eq!((source.root, source.offs), (ops[3].dst, 8 * 32768), "the last token of what the write left");
     }
 
     /// The same stream over a block and 9 tokens where a library makes the products: the roots are made first and go to

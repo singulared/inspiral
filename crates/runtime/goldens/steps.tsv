@@ -38,6 +38,8 @@ gdn_gate over one row	gdn_gate	0/1	gdn_gate grid 1x1x1 block 256 lds 0 x=0x82000
 gdn_gate of a chunk of Qwen4	gdn_gate	0/1	gdn_gate grid 16561x1x1 block 256 lds 0 x=0x8200000000000000 dt_bias=0x8300000000000000 a=0x8400000000000000 b=0x8500000000000000 y=0x8100000000000000 heads=0x20 rows=0x403 head_dim=0x80 x_stride=0x40 b_stride=0x40
 spread of rows with gaps	spread	0/1	permute3 grid 1x4x105 block 256 lds 0 x=0x8200000000000000 y=0x8100000000000000 n0=0x30 n1=0x4 s0=0x1 s1=0x0 s2=0x33
 spread of a chunk of Qwen4	spread	0/1	permute3 grid 8x4x1027 block 256 lds 0 x=0x8200000000000000 y=0x8100000000000000 n0=0x800 n1=0x4 s0=0x1 s1=0x0 s2=0x800
+stream_rows of the last token of Qwen4	cont	0/1	permute3 grid 8x4x1 block 256 lds 0 x=0x8200000000000000 y=0x8100000000000000 n0=0x800 n1=0x4 s0=0x1 s1=0x800 s2=0x2000
+stream_rows of rows with gaps	cont	0/1	permute3 grid 1x4x5 block 256 lds 0 x=0x8200000000000000 y=0x8100000000000000 n0=0x30 n1=0x4 s0=0x1 s1=0x33 s2=0xff
 gated_residual_read	gated_residual_down	0/1	gated_residual_down_r8 grid 9x2x1 block 32 lds 0 x=0x8200000000000000 norm=0x8300000000000000 down=0x8400000000000000 inject=0x8500000000000000 y=0x8100000000000000 d=0x50 rank=0x20 nt=0xb eps=0x3649539c
 gated_residual_read	gated_residual_up	0/1	gated_residual_up_r8 grid 2x2x1 block 256 lds 8192 x=0x8200000000000000 norm=0x8300000000000000 up=0x8400000000000000 low=0x8500000000000000 y=0x8100000000000000 d=0x50 rank=0x20 nt=0xb row=0x28
 gated_residual_read of one token of Qwen4	gated_residual_down	0/1	gated_residual_down_r1 grid 65x1x1 block 32 lds 0 x=0x8200000000000000 norm=0x8300000000000000 down=0x8400000000000000 inject=0x8500000000000000 y=0x8100000000000000 d=0x800 rank=0x100 nt=0x1 eps=0x358637bd

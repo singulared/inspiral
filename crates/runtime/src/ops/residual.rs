@@ -4,14 +4,16 @@
 //! The stream is a value that moves. `gated_residual_read` takes it and gives the block's input and a `Site`, which
 //! holds the stream and the scales of the block's output; `gated_residual_write` takes the `Site` and that output, and
 //! gives the stream after the block. Only these builders make such a value. So an output goes into the stream that its
-//! block read, at the scales read there, and once; and no block reads the stream of before another's write. One thing
-//! is the caller's: that no other launch writes to the stream's tensor (`Branches::tensor`).
+//! block read, at the scales read there, and once; and no block reads the stream of before another's write. Two things
+//! are the caller's: that no other launch writes to the stream's tensor (`Branches::tensor`), and which values
+//! `stream_rows` starts a stream from.
 
 use inspiral_kernel_abi::gated_residual::{row, BRANCHES, CHUNK};
 
 use super::blas::dense_gemm;
+use super::copy::cont;
 use super::weights::same_recording;
-use super::{fits, ins, product, row_stride};
+use super::{fits, ins, product, row_stride, strided};
 use crate::lk::{DstEff, Lk};
 use crate::rec::{Desc, Out, Rec, Recording, Tn};
 use crate::tensor::Ty;
@@ -19,9 +21,9 @@ use crate::tensor::Ty;
 /// The branches of the stream, as a dim.
 const B: i64 = BRANCHES as i64;
 
-/// The stream between two blocks: F32 [d, 4, rows] contiguous, of one recording. `spread` makes the first, and
-/// `gated_residual_write` the one after each block. A read takes it, so a second one of the same stream does not
-/// compile:
+/// The stream between two blocks: F32 [d, 4, rows] contiguous, of one recording. `spread` makes the first,
+/// `gated_residual_write` the one after each block, and `stream_rows` one of given values. A read takes it, so a second
+/// one of the same stream does not compile:
 ///
 /// ```compile_fail,E0382
 /// # use inspiral_runtime::ops::residual::{gated_residual_read, Branches, GatedResidual, Site};
@@ -165,6 +167,20 @@ pub fn spread(ctx: &Rec, x: Tn) -> Result<Branches, String> {
         ctx.node(Lk::Spread, Ty::F32, &[d.ne[0], B, rows], &ins(&[x]), Out::New, DstEff::Full, "spread")
     }?;
     Branches::new(ctx, x)
+}
+
+/// A stream of given values, a copy of them: x F32 [d, 4, rows], at any strides of whole floats. It is for some of a
+/// stream's tokens, as the last one of a prompt, which alone goes to the output head, and for a stream that comes from
+/// elsewhere, as a reference's. The copy is a tensor of its own. A launch that writes to x must be after it in the
+/// plan, as with every read of a tensor. Too many floats are an Err, here or at the run, as `cont`'s are.
+pub fn stream_rows(ctx: &Rec, x: Tn) -> Result<Branches, String> {
+    let d = ctx.d(x);
+    let ok = d.ty == Ty::F32 && d.ne[1] == B && d.ne[3] == 1 && d.ne[0] > 0 && d.ne[2] > 0 && strided(&d);
+    if !ok {
+        return Err(format!("residual::stream_rows: x F32 [d, {B}, rows] with float strides, sizes and strides a u32, d \
+                            and rows above 0; got {d:?}"));
+    }
+    Branches::new(ctx, cont(ctx, x)?)
 }
 
 /// What a block reads from the stream: its input, F32 [d, rows], and the site that its output goes to. For each token,
