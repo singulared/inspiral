@@ -15,12 +15,19 @@
 //! fn wrong(window: State<Lane>) { keys(window); }
 //! ```
 //!
-//! [`Bound`] is the memory of the states of one text.
+//! [`Bound`] is the memory of the states of one text. It alone says which row belongs to which token: a [`Position`] in
+//! the text is not a [`CellRow`] or a [`BlockRow`], even where the numbers are the same.
+//!
+//! ```compile_fail,E0308
+//! # use inspiral_qwen4_gpu::states::{CellRow, Position};
+//! fn row(_: CellRow) {}
+//! fn wrong(token: Position) { row(token); }
+//! ```
 
 use std::marker::PhantomData;
 
 use inspiral_runtime::backend::Backend;
-use inspiral_runtime::mem::{Packed, fill, pack};
+use inspiral_runtime::mem::{Packed, fill, h2d, pack};
 use inspiral_runtime::rec::{Desc, Ext};
 use inspiral_runtime::tensor::Ty;
 
@@ -140,6 +147,35 @@ impl StateList {
     }
 }
 
+/// The place of a token in its text, counted from 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Position(pub usize);
+
+/// The row of a token in the states of the kind [`Cell`]. [`Bound::cell`] gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellRow(i32);
+
+impl CellRow {
+    /// Its number, as the kernels take it.
+    pub fn number(self) -> i32 {
+        self.0
+    }
+}
+
+/// The row of a block of tokens in the states of the kind [`Block`]. [`Bound::block`] gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockRow(i32);
+
+impl BlockRow {
+    /// Its number, as the kernels take it.
+    pub fn number(self) -> i32 {
+        self.0
+    }
+}
+
+/// The most tokens of a text: the kernels have a position in `f32`, which holds the whole numbers up to here.
+const MOST_CELLS: usize = 1 << 24;
+
 /// The memory of the states of one text of up to [`Bound::cells`] tokens.
 ///
 /// The running values are zero at first, as the model takes them at the start of a text. The rows of the others have no
@@ -148,8 +184,11 @@ pub struct Bound {
     states: StateList,
     cells: usize,
     tensors: Vec<Ext>,
+    block_cells: Ext,
+    block_ends: Ext,
     lanes: Packed,
     rows: Packed,
+    tables: Packed,
 }
 
 impl Bound {
@@ -157,12 +196,17 @@ impl Bound {
     ///
     /// # Errors
     ///
-    /// Returns the reason if `cells` is 0 or not a whole number of blocks, if `states` has no running value or no
-    /// other, or if the device has no memory for them.
+    /// Returns the reason if `cells` is 0, above 2^24 or not a whole number of blocks, if `states` has no running value
+    /// or no other, or if the device has no memory for them.
     pub fn new(be: &Backend, states: &StateList, cells: usize) -> Result<Self, String> {
         let block = states.block;
         if cells == 0 || !cells.is_multiple_of(block) {
             return Err(format!("states for {cells} tokens, which are not blocks of {block}"));
+        }
+        if cells > MOST_CELLS {
+            return Err(format!(
+                "states for {cells} tokens, and a text has at most {MOST_CELLS}"
+            ));
         }
         let region = |lanes: bool, what: &str| {
             let of = states.specs.iter().filter(|spec| (spec.kind == Kind::Lane) == lanes);
@@ -186,15 +230,66 @@ impl Bound {
             *end = pack(*end, &d);
             tensor
         });
+        let tensors = tensors.collect();
+        let [of_cells, of_ends] = [Ty::I32, Ty::F32].map(|ty| Desc::new(ty, &[block as i64, (cells / block) as i64]));
+        let tables = be.packed([of_cells, of_ends], "the cells of the blocks", true)?;
         let bound = Self {
             states: states.clone(),
             cells,
-            tensors: tensors.collect(),
+            tensors,
+            block_cells: tables.ext(0, of_cells).named("block_cells"),
+            block_ends: tables.ext(pack(0, &of_cells), of_ends).named("block_ends"),
             lanes,
             rows,
+            tables,
         };
+        let numbers: Vec<u8> = (0..cells)
+            .flat_map(|cell| bound.cell(Position(cell)).number().to_le_bytes())
+            .collect();
+        h2d(&bound.block_cells, 0, &numbers)?;
+        let ends: Vec<u8> = (0..cells)
+            .flat_map(|cell| ((cell / block * block + block - 1) as f32).to_le_bytes())
+            .collect();
+        h2d(&bound.block_ends, 0, &ends)?;
         bound.clear()?;
         Ok(bound)
+    }
+
+    /// The row of the token at `position`. Past the end of the memory there is none: such a number may only stand where
+    /// the token is masked.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `position` is not a number that an `i32` holds.
+    pub fn cell(&self, position: Position) -> CellRow {
+        CellRow(i32::try_from(position.0).expect("a position of a text"))
+    }
+
+    /// The row of the block that the token at `position` is in, with the same limits as [`Bound::cell`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `position` is not a number that an `i32` holds.
+    pub fn block(&self, position: Position) -> BlockRow {
+        BlockRow(i32::try_from(position.0 / self.states.block).expect("a position of a text"))
+    }
+
+    /// The cells of the tokens of each block, I32 [tokens of a block, blocks].
+    pub fn block_cells(&self) -> &Ext {
+        &self.block_cells
+    }
+
+    /// The position of the last token of each block, for each of its tokens, F32 [tokens of a block, blocks].
+    pub fn block_ends(&self) -> &Ext {
+        &self.block_ends
+    }
+
+    /// The running values of layer `index`.
+    pub fn lanes(&self, index: usize) -> impl Iterator<Item = &Ext> {
+        let lanes = self.states.specs.iter().zip(&self.tensors);
+        lanes
+            .filter(move |(spec, _)| spec.kind == Kind::Lane && spec.layer == index)
+            .map(|(_, tensor)| tensor)
     }
 
     /// Sets the running values to zero, for a new text. The rows of the last text stay until they are written again.
@@ -223,14 +318,19 @@ impl Bound {
         &self.tensors[state.at]
     }
 
+    /// The list that this memory was made for.
+    pub fn states(&self) -> &StateList {
+        &self.states
+    }
+
     /// The most tokens of a text.
     pub fn cells(&self) -> usize {
         self.cells
     }
 
-    /// The bytes of the running values, and those of the rows.
-    pub fn bytes(&self) -> [usize; 2] {
-        [self.lanes.size(), self.rows.size()]
+    /// The bytes of the running values, those of the rows, and those of the two tables of the blocks.
+    pub fn bytes(&self) -> [usize; 3] {
+        [self.lanes.size(), self.rows.size(), self.tables.size()]
     }
 }
 
@@ -240,9 +340,9 @@ mod tests {
     use inspiral_runtime::mem::{d2h, h2d};
     use inspiral_runtime::ops::copy::cont;
     use inspiral_runtime::rec::{Desc, Ext, Rec};
-    use inspiral_runtime::tensor::Ty::{F16, F32};
+    use inspiral_runtime::tensor::Ty::{F16, F32, I32};
 
-    use super::{Bound, StateList};
+    use super::{Bound, Position, StateList};
 
     fn backend() -> Backend {
         Backend::new(false, ExecOpts::default()).unwrap()
@@ -276,7 +376,7 @@ mod tests {
             assert!(bytes(tensor).iter().all(|&found| found == byte), "{}", tensor.name);
         }
         // Each tensor is rounded up to 128 bytes.
-        assert_eq!(bound.bytes(), [128 + 256, 640 + 128]);
+        assert_eq!(bound.bytes(), [128 + 256, 640 + 128, 128 + 128]);
         assert_eq!(bound.cells(), 12);
 
         bound.clear().unwrap();
@@ -340,6 +440,31 @@ mod tests {
     }
 
     #[test]
+    fn the_tables_have_the_cells_and_the_end_of_each_block() {
+        let mut list = StateList::new(4);
+        let [window, state] = ["window", "state"].map(|name| list.lane(2, name, F32, &[5]));
+        list.lane(1, "window", F32, &[5]);
+        list.block(2, "block_keys", F16, 7);
+        let bound = Bound::new(&backend(), &list, 12).unwrap();
+        let (cells, ends) = (bound.block_cells(), bound.block_ends());
+        assert_eq!([cells.d, ends.d], [I32, F32].map(|ty| Desc::new(ty, &[4, 3])));
+        let words = |tensor: &Ext| -> Vec<[u8; 4]> { bytes(tensor).as_chunks().0.to_vec() };
+        let cells: Vec<i32> = words(cells).into_iter().map(i32::from_le_bytes).collect();
+        assert_eq!(cells, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        let ends: Vec<f32> = words(ends).into_iter().map(f32::from_le_bytes).collect();
+        assert_eq!(ends, [3.0, 3.0, 3.0, 3.0, 7.0, 7.0, 7.0, 7.0, 11.0, 11.0, 11.0, 11.0]);
+
+        for (position, cell, block) in [(0, 0, 0), (3, 3, 0), (4, 4, 1), (11, 11, 2)] {
+            let position = Position(position);
+            assert_eq!(bound.cell(position).number(), cell);
+            assert_eq!(bound.block(position).number(), block);
+        }
+        let lanes: Vec<&Ext> = bound.lanes(2).collect();
+        assert_eq!(lanes, [bound.tensor(window), bound.tensor(state)]);
+        assert_eq!(bound.lanes(0).count(), 0);
+    }
+
+    #[test]
     fn a_text_has_whole_blocks() {
         let mut list = StateList::new(4);
         list.lane(0, "state", F32, &[5]);
@@ -349,5 +474,8 @@ mod tests {
             let expected = format!("states for {cells} tokens, which are not blocks of 4");
             assert_eq!(reason, Some(expected));
         }
+        let reason = Bound::new(&backend(), &list, (1 << 24) + 4).err();
+        let expected = "states for 16777220 tokens, and a text has at most 16777216";
+        assert_eq!(reason.as_deref(), Some(expected));
     }
 }

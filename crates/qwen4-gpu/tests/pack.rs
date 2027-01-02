@@ -327,6 +327,10 @@ fn the_graph_of_a_small_model_has_its_states_and_its_head() {
     assert_eq!(r.d(logits), Desc::new(F32, &[256, 2]));
     r.out(logits);
     be.plan_with(r).unwrap();
+
+    // The kernels of the layers have the sizes of the published model only, and a text says so before its first chunk.
+    let error = graph.text(&be, 128).err().expect("a refused model").to_string();
+    assert!(error.starts_with("the model: layer 0: residual::Mixer: "), "{error}");
 }
 
 #[test]

@@ -1,7 +1,7 @@
 [package]
 name = "inspiral-qwen4-gpu"
 version = "0.0.0"
-description = "Qwen4-35B-A3B on inspiral's GPU runtime: the weights of an EXL3 pack, the states and the output head"
+description = "Qwen4-35B-A3B on inspiral's GPU runtime: the weights of an EXL3 pack, states, layers and output head"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -22,6 +22,7 @@ inspiral-runtime = { path = "../runtime" }
 
 [dev-dependencies]
 half = "2"
+ndarray = "0.17"
 # A backend without a GPU, whose device memory is host memory.
 inspiral-runtime = { path = "../runtime", features = ["test-support"] }
 safetensors = { version = "0.8", default-features = false }

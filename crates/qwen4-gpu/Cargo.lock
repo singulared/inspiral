@@ -112,6 +112,7 @@ dependencies = [
  "inspiral-loader",
  "inspiral-qwen4",
  "inspiral-runtime",
+ "ndarray",
  "safetensors",
  "serde_json",
 ]

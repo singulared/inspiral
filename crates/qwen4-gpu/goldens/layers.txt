@@ -1,0 +1,627 @@
+# The layer with a Gated DeltaNet
+%0 Cont F32 [2048, 4, 64]
+    the stream
+%1 GatedResidualScales { eps: 1e-6 } F32 [8, 64]
+    %0
+    attention_residual.norm
+    attention_residual.inject
+%2 GatedResidualWide F16 [8192, 64]
+    %0
+    attention_residual.norm
+    %1
+%3 DenseGemm F32 [256, 64]
+    attention_residual.down
+    %2
+%4 GatedResidualLow F16 [256, 64]
+    %3
+%5 DenseGemm F32 [8192, 64]
+    attention_residual.up
+    %4
+%6 GatedResidualGates F32 [2048, 64]
+    %0
+    attention_residual.norm
+    %5
+    %1
+%7 Copy F16 [2048, 64]
+    %6
+%8 Exl3Fold F16 [2048, 8192]
+    qkv.trellis
+    qkv.suh
+    qkv.svh
+%9 DenseGemm F32 [8192, 64]
+    %8
+    %7
+%10 KdaConv F32 [8192, 64]
+    %9
+    state window
+    conv
+%11 KdaKeep { end: 64 } F32 [3, 8192]
+    %9
+    state window
+    %10 (Order)
+%12 Copy F32 [3, 8192]
+    %11
+    state window (Out)
+%13 L2NormAddEps { eps: 1e-6 } F32 [128, 2, 32, 64]
+    %10+0 F32 [128, 2, 32, 64] by [4, 0, 512, 32768]
+%14 Sgemm F32 [64, 64]
+    gates
+    %6
+%15 GdnGate { head_dim: 128 } F32 [264192]
+    %14+0 F32 [32, 64] by [4, 256]
+    dt_bias
+    decay
+    %14+128 F32 [32, 64] by [4, 256]
+%16 GdnScan { kslots: 1 } F32 [4096, 192]
+    %13+0 F32 [128, 32, 64] by [4, 512, 32768]
+    %13+16384 F32 [128, 32, 64] by [4, 512, 32768]
+    %10+16384 F32 [128, 32, 64] by [4, 512, 32768]
+    %15+0 F32 [128, 32, 64] by [4, 512, 16384]
+    %15+1048576 F32 [1, 32, 64] by [4, 4, 128]
+    state state
+%17 Copy F32 [128, 128, 32]
+    %16+1048576 F32 [128, 128, 32] by [4, 512, 65536]
+    state state (Out)
+%18 Exl3Fold F16 [2048, 4096]
+    z.trellis
+    z.suh
+    z.svh
+%19 DenseGemm F32 [4096, 64]
+    %18
+    %7
+%20 RmsNorm { eps: 1e-6 } F32 [128, 32, 64]
+    %16+0 F32 [128, 32, 64] by [4, 512, 16384]
+    norm
+    %19+0 F32 [128, 32, 64] by [4, 512, 16384]
+%21 Copy F16 [4096, 64]
+    %20+0 F32 [4096, 64] by [4, 16384]
+%22 Exl3Fold F16 [4096, 2048]
+    out.trellis
+    out.suh
+    out.svh
+%23 DenseGemm F32 [2048, 64]
+    %22
+    %21
+%24 GatedResidualWrite F32 [2048, 4, 64]
+    %0
+    %1
+    %23
+%25 GatedResidualScales { eps: 1e-6 } F32 [8, 64]
+    %24
+    moe_residual.norm
+    moe_residual.inject
+%26 GatedResidualWide F16 [8192, 64]
+    %24
+    moe_residual.norm
+    %25
+%27 DenseGemm F32 [256, 64]
+    moe_residual.down
+    %26
+%28 GatedResidualLow F16 [256, 64]
+    %27
+%29 DenseGemm F32 [8192, 64]
+    moe_residual.up
+    %28
+%30 GatedResidualGates F32 [2048, 64]
+    %24
+    moe_residual.norm
+    %29
+    %25
+%31 Copy F16 [2048, 64]
+    %30
+%32 Exl3Fold F16 [2048, 512]
+    shared.gate.trellis
+    shared.gate.suh
+    shared.gate.svh
+%33 DenseGemm F32 [512, 64]
+    %32
+    %31
+%34 Exl3Fold F16 [2048, 512]
+    shared.up.trellis
+    shared.up.suh
+    shared.up.svh
+%35 DenseGemm F32 [512, 64]
+    %34
+    %31
+%36 Swiglu { limit: inf } F32 [512, 64]
+    %33
+    %35
+%37 Copy F16 [512, 64]
+    %36
+%38 DenseGemm F32 [257, 64]
+    router_f16
+    %31
+%39 SoftmaxRouter I32 [8, 64]
+    %38+0 F32 [256, 64] by [4, 1028]
+    scratch 0 (Out)
+%40 Exl3MoeGemm { x_div: 8, v2: false } F32 [512, 8, 64]
+    %30+0 F32 [2048, 1, 64] by [4, 8192, 8192]
+    experts.gate.trellis
+    %39
+    scratch 1 (Scratch)
+    scratch 2 (Scratch)
+    experts.gate.suh
+    experts.gate.svh
+%41 Exl3MoeGemm { x_div: 8, v2: false } F32 [512, 8, 64]
+    %30+0 F32 [2048, 1, 64] by [4, 8192, 8192]
+    experts.up.trellis
+    %39
+    scratch 3 (Scratch)
+    scratch 4 (Scratch)
+    experts.up.suh
+    experts.up.svh
+%42 Swiglu { limit: inf } F32 [512, 8, 64]
+    %40
+    %41
+%43 Exl3MoeGemm { x_div: 1, v2: false } F32 [2048, 8, 64]
+    %42
+    experts.down.trellis
+    %39
+    scratch 5 (Scratch)
+    scratch 6 (Scratch)
+    experts.down.suh
+    experts.down.svh
+%44 Exl3Fold F16 [512, 2048]
+    shared.down.trellis
+    shared.down.suh
+    shared.down.svh
+%45 DenseGemm F32 [2048, 64]
+    %44
+    %37
+%46 MoeCombineGated F32 [2048, 64]
+    %43
+    scratch 0
+    %45
+    %38+1024 F32 [1, 64] by [4, 1028]
+    %39 (Order)
+%47 GatedResidualWrite F32 [2048, 4, 64]
+    %24
+    %25
+    %46
+attention_input: %6
+attention_output: %23
+moe_input: %30
+moe_output: %46
+the experts: %39
+
+# The layer with a Gated DeltaNet after the n-gram embedding
+%0 Copy F16 [2048, 64]
+    the n-gram embeddings
+%1 Cont F32 [2048, 4, 64]
+    the stream
+%2 DenseGemm F32 [10240, 64]
+    ngram.key_value
+    %0
+%3 NgramGates { eps: 1e-6 } F32 [2056, 64]
+    %1
+    %2+0 F32 [8192, 64] by [4, 40960]
+    %2+32768 F32 [2048, 64] by [4, 40960]
+    ngram.query_norm
+    ngram.key_norm
+%4 ConcatRows F32 [2056, 73]
+    state ngram_window+0 F32 [2056, 9] by [36, 4]
+    %3
+%5 Copy F32 [9, 2056]
+    %4+526336 F32 [9, 2056] by [8224, 4]
+    state ngram_window (Out)
+%6 NgramConv { gathered: false } F32 [2048, 4, 64]
+    %1
+    %4
+    ngram.conv
+    ngram.conv_norm
+%7 GatedResidualScales { eps: 1e-6 } F32 [8, 64]
+    %6
+    attention_residual.norm
+    attention_residual.inject
+%8 GatedResidualWide F16 [8192, 64]
+    %6
+    attention_residual.norm
+    %7
+%9 DenseGemm F32 [256, 64]
+    attention_residual.down
+    %8
+%10 GatedResidualLow F16 [256, 64]
+    %9
+%11 DenseGemm F32 [8192, 64]
+    attention_residual.up
+    %10
+%12 GatedResidualGates F32 [2048, 64]
+    %6
+    attention_residual.norm
+    %11
+    %7
+%13 Copy F16 [2048, 64]
+    %12
+%14 Exl3Fold F16 [2048, 8192]
+    qkv.trellis
+    qkv.suh
+    qkv.svh
+%15 DenseGemm F32 [8192, 64]
+    %14
+    %13
+%16 KdaConv F32 [8192, 64]
+    %15
+    state window
+    conv
+%17 KdaKeep { end: 64 } F32 [3, 8192]
+    %15
+    state window
+    %16 (Order)
+%18 Copy F32 [3, 8192]
+    %17
+    state window (Out)
+%19 L2NormAddEps { eps: 1e-6 } F32 [128, 2, 32, 64]
+    %16+0 F32 [128, 2, 32, 64] by [4, 0, 512, 32768]
+%20 Sgemm F32 [64, 64]
+    gates
+    %12
+%21 GdnGate { head_dim: 128 } F32 [264192]
+    %20+0 F32 [32, 64] by [4, 256]
+    dt_bias
+    decay
+    %20+128 F32 [32, 64] by [4, 256]
+%22 GdnScan { kslots: 1 } F32 [4096, 192]
+    %19+0 F32 [128, 32, 64] by [4, 512, 32768]
+    %19+16384 F32 [128, 32, 64] by [4, 512, 32768]
+    %16+16384 F32 [128, 32, 64] by [4, 512, 32768]
+    %21+0 F32 [128, 32, 64] by [4, 512, 16384]
+    %21+1048576 F32 [1, 32, 64] by [4, 4, 128]
+    state state
+%23 Copy F32 [128, 128, 32]
+    %22+1048576 F32 [128, 128, 32] by [4, 512, 65536]
+    state state (Out)
+%24 Exl3Fold F16 [2048, 4096]
+    z.trellis
+    z.suh
+    z.svh
+%25 DenseGemm F32 [4096, 64]
+    %24
+    %13
+%26 RmsNorm { eps: 1e-6 } F32 [128, 32, 64]
+    %22+0 F32 [128, 32, 64] by [4, 512, 16384]
+    norm
+    %25+0 F32 [128, 32, 64] by [4, 512, 16384]
+%27 Copy F16 [4096, 64]
+    %26+0 F32 [4096, 64] by [4, 16384]
+%28 Exl3Fold F16 [4096, 2048]
+    out.trellis
+    out.suh
+    out.svh
+%29 DenseGemm F32 [2048, 64]
+    %28
+    %27
+%30 GatedResidualWrite F32 [2048, 4, 64]
+    %6
+    %7
+    %29
+%31 GatedResidualScales { eps: 1e-6 } F32 [8, 64]
+    %30
+    moe_residual.norm
+    moe_residual.inject
+%32 GatedResidualWide F16 [8192, 64]
+    %30
+    moe_residual.norm
+    %31
+%33 DenseGemm F32 [256, 64]
+    moe_residual.down
+    %32
+%34 GatedResidualLow F16 [256, 64]
+    %33
+%35 DenseGemm F32 [8192, 64]
+    moe_residual.up
+    %34
+%36 GatedResidualGates F32 [2048, 64]
+    %30
+    moe_residual.norm
+    %35
+    %31
+%37 Copy F16 [2048, 64]
+    %36
+%38 Exl3Fold F16 [2048, 512]
+    shared.gate.trellis
+    shared.gate.suh
+    shared.gate.svh
+%39 DenseGemm F32 [512, 64]
+    %38
+    %37
+%40 Exl3Fold F16 [2048, 512]
+    shared.up.trellis
+    shared.up.suh
+    shared.up.svh
+%41 DenseGemm F32 [512, 64]
+    %40
+    %37
+%42 Swiglu { limit: inf } F32 [512, 64]
+    %39
+    %41
+%43 Copy F16 [512, 64]
+    %42
+%44 DenseGemm F32 [257, 64]
+    router_f16
+    %37
+%45 SoftmaxRouter I32 [8, 64]
+    %44+0 F32 [256, 64] by [4, 1028]
+    scratch 0 (Out)
+%46 Exl3MoeGemm { x_div: 8, v2: false } F32 [512, 8, 64]
+    %36+0 F32 [2048, 1, 64] by [4, 8192, 8192]
+    experts.gate.trellis
+    %45
+    scratch 1 (Scratch)
+    scratch 2 (Scratch)
+    experts.gate.suh
+    experts.gate.svh
+%47 Exl3MoeGemm { x_div: 8, v2: false } F32 [512, 8, 64]
+    %36+0 F32 [2048, 1, 64] by [4, 8192, 8192]
+    experts.up.trellis
+    %45
+    scratch 3 (Scratch)
+    scratch 4 (Scratch)
+    experts.up.suh
+    experts.up.svh
+%48 Swiglu { limit: inf } F32 [512, 8, 64]
+    %46
+    %47
+%49 Exl3MoeGemm { x_div: 1, v2: false } F32 [2048, 8, 64]
+    %48
+    experts.down.trellis
+    %45
+    scratch 5 (Scratch)
+    scratch 6 (Scratch)
+    experts.down.suh
+    experts.down.svh
+%50 Exl3Fold F16 [512, 2048]
+    shared.down.trellis
+    shared.down.suh
+    shared.down.svh
+%51 DenseGemm F32 [2048, 64]
+    %50
+    %43
+%52 MoeCombineGated F32 [2048, 64]
+    %49
+    scratch 0
+    %51
+    %44+1024 F32 [1, 64] by [4, 1028]
+    %45 (Order)
+%53 GatedResidualWrite F32 [2048, 4, 64]
+    %30
+    %31
+    %52
+after_ngram: %6
+attention_input: %12
+attention_output: %29
+moe_input: %36
+moe_output: %52
+the experts: %45
+
+# The layer with a sparse attention
+%0 Cont F32 [2048, 4, 64]
+    the stream
+%1 GatedResidualScales { eps: 1e-6 } F32 [8, 64]
+    %0
+    attention_residual.norm
+    attention_residual.inject
+%2 GatedResidualWide F16 [8192, 64]
+    %0
+    attention_residual.norm
+    %1
+%3 DenseGemm F32 [256, 64]
+    attention_residual.down
+    %2
+%4 GatedResidualLow F16 [256, 64]
+    %3
+%5 DenseGemm F32 [8192, 64]
+    attention_residual.up
+    %4
+%6 GatedResidualGates F32 [2048, 64]
+    %0
+    attention_residual.norm
+    %5
+    %1
+%7 Copy F16 [2048, 64]
+    %6
+%8 Exl3Fold F16 [2048, 8192]
+    q.trellis
+    q.suh
+    q.svh
+%9 DenseGemm F32 [8192, 64]
+    %8
+    %7
+%10 RmsNormRope { eps: 1e-6 } F32 [256, 16, 64]
+    %9+0 F32 [256, 16, 64] by [4, 2048, 32768]
+    q_norm
+    rates
+    positions
+%11 Exl3Fold F16 [2048, 512]
+    k.trellis
+    k.suh
+    k.svh
+%12 DenseGemm F32 [512, 64]
+    %11
+    %7
+%13 RmsNormRope { eps: 1e-6 } F32 [256, 2, 64]
+    %12+0 F32 [256, 2, 64] by [4, 1024, 2048]
+    k_norm
+    rates
+    positions
+%14 SetRows F16 [512, 96]
+    state keys (OutPart)
+    %13+0 F32 [512, 64] by [4, 2048]
+    cells
+%15 Exl3Fold F16 [2048, 512]
+    v.trellis
+    v.suh
+    v.svh
+%16 DenseGemm F32 [512, 64]
+    %15
+    %7
+%17 SetRows F16 [512, 96]
+    state values (OutPart)
+    %16
+    cells
+%18 Exl3Fold F16 [2048, 640]
+    indexer.qk.trellis
+    indexer.qk.suh
+    indexer.qk.svh
+%19 DenseGemm F32 [640, 64]
+    %18
+    %7
+%20 RmsNormRope { eps: 1e-6 } F32 [128, 4, 64]
+    %19+0 F32 [128, 4, 64] by [4, 512, 2560]
+    indexer.q_norm
+    rates
+    positions
+%21 SetRows F16 [128, 96]
+    state index_keys (OutPart)
+    %19+2048 F32 [128, 64] by [4, 2560]
+    cells
+%22 RowsMean F32 [128, 16]
+    %21
+    ended_cells
+%23 RmsNormRope { eps: 1e-6 } F32 [128, 1, 16]
+    %22+0 F32 [128, 1, 16] by [4, 512, 512]
+    indexer.k_norm
+    rates
+    ended_positions
+%24 SetRows F16 [128, 24]
+    state block_keys (OutPart)
+    %23+0 F32 [128, 16] by [4, 512]
+    ended_rows
+%25 BlockChoice { k: 23, blocks: 23, grouped: true } I32 [23, 64]
+    %20
+    %24
+    positions
+    scratch 0 (Scratch)
+    first_block
+%26 SelExpand { mode: 0, kpool: 4 } I32 [95, 64]
+    %25
+    block_cells
+    block_ends
+    tail
+    tail_positions
+    positions
+%27 SelExpand { mode: 1, kpool: 4 } F32 [95, 64]
+    %25
+    block_cells
+    block_ends
+    tail
+    tail_positions
+    positions
+%28 SparseAttnKv F32 [256, 16, 64]
+    %10
+    %9+1024 F32 [256, 16, 64] by [4, 2048, 32768]
+    %14
+    %17
+    %26
+    %27
+%29 Copy F16 [4096, 64]
+    %28+0 F32 [4096, 64] by [4, 16384]
+%30 Exl3Fold F16 [4096, 2048]
+    o.trellis
+    o.suh
+    o.svh
+%31 DenseGemm F32 [2048, 64]
+    %30
+    %29
+%32 GatedResidualWrite F32 [2048, 4, 64]
+    %0
+    %1
+    %31
+%33 GatedResidualScales { eps: 1e-6 } F32 [8, 64]
+    %32
+    moe_residual.norm
+    moe_residual.inject
+%34 GatedResidualWide F16 [8192, 64]
+    %32
+    moe_residual.norm
+    %33
+%35 DenseGemm F32 [256, 64]
+    moe_residual.down
+    %34
+%36 GatedResidualLow F16 [256, 64]
+    %35
+%37 DenseGemm F32 [8192, 64]
+    moe_residual.up
+    %36
+%38 GatedResidualGates F32 [2048, 64]
+    %32
+    moe_residual.norm
+    %37
+    %33
+%39 Copy F16 [2048, 64]
+    %38
+%40 Exl3Fold F16 [2048, 512]
+    shared.gate.trellis
+    shared.gate.suh
+    shared.gate.svh
+%41 DenseGemm F32 [512, 64]
+    %40
+    %39
+%42 Exl3Fold F16 [2048, 512]
+    shared.up.trellis
+    shared.up.suh
+    shared.up.svh
+%43 DenseGemm F32 [512, 64]
+    %42
+    %39
+%44 Swiglu { limit: inf } F32 [512, 64]
+    %41
+    %43
+%45 Copy F16 [512, 64]
+    %44
+%46 DenseGemm F32 [257, 64]
+    router_f16
+    %39
+%47 SoftmaxRouter I32 [8, 64]
+    %46+0 F32 [256, 64] by [4, 1028]
+    scratch 1 (Out)
+%48 Exl3MoeGemm { x_div: 8, v2: false } F32 [512, 8, 64]
+    %38+0 F32 [2048, 1, 64] by [4, 8192, 8192]
+    experts.gate.trellis
+    %47
+    scratch 2 (Scratch)
+    scratch 3 (Scratch)
+    experts.gate.suh
+    experts.gate.svh
+%49 Exl3MoeGemm { x_div: 8, v2: false } F32 [512, 8, 64]
+    %38+0 F32 [2048, 1, 64] by [4, 8192, 8192]
+    experts.up.trellis
+    %47
+    scratch 4 (Scratch)
+    scratch 5 (Scratch)
+    experts.up.suh
+    experts.up.svh
+%50 Swiglu { limit: inf } F32 [512, 8, 64]
+    %48
+    %49
+%51 Exl3MoeGemm { x_div: 1, v2: false } F32 [2048, 8, 64]
+    %50
+    experts.down.trellis
+    %47
+    scratch 6 (Scratch)
+    scratch 7 (Scratch)
+    experts.down.suh
+    experts.down.svh
+%52 Exl3Fold F16 [512, 2048]
+    shared.down.trellis
+    shared.down.suh
+    shared.down.svh
+%53 DenseGemm F32 [2048, 64]
+    %52
+    %45
+%54 MoeCombineGated F32 [2048, 64]
+    %51
+    scratch 1
+    %53
+    %46+1024 F32 [1, 64] by [4, 1028]
+    %47 (Order)
+%55 GatedResidualWrite F32 [2048, 4, 64]
+    %32
+    %33
+    %54
+attention_input: %6
+attention_output: %31
+the chosen cells: %26
+their mask: %27
+moe_input: %38
+moe_output: %54
+the experts: %47
