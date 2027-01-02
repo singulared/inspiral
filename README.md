@@ -118,8 +118,9 @@ of Qwen4 with random weights and compares them with `crates/qwen4`: a Gated Delt
 and then over one to three at a time; the gated residual, over three blocks and the last mixer; the n-gram embedding,
 whose results must have the same bits for a whole text, for chunks of it and for a few tokens at a time; the sparse
 attention with its block indexer, also with blocks whose scores are equal; and the mixture of experts, whose router is
-also held to the order of every kind of float. It needs a gfx1151 GPU and the HIP runtime of ROCm; its own tests need
-neither:
+also held to the order of every kind of float. The sparse attention that splits the cells of each token over several
+workgroups is held to its formula, and a token alone must have the same bits as among others. The program needs a
+gfx1151 GPU and the HIP runtime of ROCm; its own tests need neither:
 
 ```sh
 cargo test --manifest-path kernels-rs/check/Cargo.toml

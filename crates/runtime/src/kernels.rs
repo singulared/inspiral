@@ -356,6 +356,34 @@ pub fn sparse_attn_wmma(out: *mut f32, q16: *const u16, kv: *const u16, cells: *
     Dispatches::one(KernelId::sparse_attn_wmma, geom, &args, "hipModuleLaunchKernel")
 }
 
+/// Floats `sparse_attn_split` needs in `part`.
+pub fn sparse_attn_part_floats(n_sel: u32, n_tok: u32) -> usize {
+    use abi::sparse_attn_part::{PART, PIECE};
+    scratch(&[n_tok, n_sel.div_ceil(PIECE as u32), PART as u32])
+}
+
+/// The sparse attention of a few tokens, each token's cells split over several blocks: the pieces' sums to `part`, then
+/// those put together, out [LATENT, n_tok, HEADS] (see `abi::sparse_attn_part` and `abi::sparse_attn_fold`).
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_attn_split(q: *const f32, kv: *const u16, cells: *const i32, mask: *const f32, part: *mut f32,
+                         out: *mut f32, n_sel: u32, n_tok: u32, scale: f32) -> Result<Dispatches<2>, String> {
+    use abi::sparse_attn_part::{BLOCK, HEADS, LDS_BYTES, PARTS, PIECE};
+    if n_sel == 0 || n_tok == 0 { return Err(format!("sparse_attn_split: {n_tok} tokens over {n_sel} cells")); }
+    let pieces = n_sel.div_ceil(PIECE as u32);
+    let geom = Geom { grid: [pieces, n_tok, 1], block: BLOCK, lds: LDS_BYTES };
+    let args = k::sparse_attn_part::Args { q: In(q), kv: In(kv.cast()), cells: In(cells), mask: In(mask),
+                                           part: Out(part), n_sel, pieces, scale };
+    let mut ds = Dispatches::new();
+    ds.add(KernelId::sparse_attn_part, geom, &args, "sparse_attn_part")?;
+    let fold = abi::sparse_attn_fold::BLOCK;
+    // a wave for each head and part of the latent values
+    let geom = Geom { grid: [(HEADS * PARTS * 32) as u32 / fold, n_tok, 1], block: fold,
+                      lds: abi::sparse_attn_fold::LDS_BYTES };
+    let args = k::sparse_attn_fold::Args { part: In(part), out: Out(out), pieces, n_tok };
+    ds.add(KernelId::sparse_attn_fold, geom, &args, "sparse_attn_fold")?;
+    Ok(ds)
+}
+
 /// How many ways the fused indexer splits a query's scan: enough blocks to fill the GPU (~80) when the
 /// queries alone do not, each split keeping 2,048 pools or more; prefill chunks take one.
 pub fn indexer_splits(p: i64, t: i64) -> u32 {

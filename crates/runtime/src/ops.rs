@@ -550,6 +550,13 @@ pub fn sparse_attn_wmma(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), Stri
     lower_noted(sink, attn, NoteOp::SparseAttn, word(p, 1))
 }
 
+pub fn sparse_attn_split(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
+    let cells = &s[2];
+    let attn = kernels::sparse_attn_split(s[0].f32(), s[1].u16(), cells.i32(), s[3].f32(), s[4].f32_mut(), d.f32_mut(),
+                                          fits(cells.ne[0])?, fits(cells.ne[1])?, real(p, 0));
+    lower_noted(sink, attn, NoteOp::SparseAttn, word(p, 1))
+}
+
 pub fn rms_norm_rope(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     let (x, rates) = (&s[0], &s[2]);
     lower_into(sink, kernels::rms_norm_rope(x.f32(), s[1].f32(), rates.f32(), s[3].f32(), d.f32_mut(), fits(x.ne[0])?,
@@ -703,12 +710,12 @@ mod tests {
 
     use super::readers::launches;
 
-    /// The launches of this file, each a `pub fn` over a sink, an output, its sources and its params: 71, no name twice
+    /// The launches of this file, each a `pub fn` over a sink, an output, its sources and its params: 72, no name twice
     /// (a tape names a launch by it)
     #[test]
     fn every_launch_is_named_once() {
         let all = launches();
-        assert_eq!((all.len(), all.iter().collect::<BTreeSet<_>>().len()), (71, 71));
+        assert_eq!((all.len(), all.iter().collect::<BTreeSet<_>>().len()), (72, 72));
     }
 }
 
@@ -750,7 +757,7 @@ mod lk {
     use super::blas::{dense_gemm, dense_gemm_rb, hgemm, mm_f16, sgemm};
     use super::counters::Exl3Counters;
     use super::copy::{cast, concat_rows, cont, copy, set_rows, to_f16, widen};
-    use super::dsa::{sel_expand, sparse_attn, sparse_attn_wmma};
+    use super::dsa::{sel_expand, sparse_attn, sparse_attn_split, sparse_attn_wmma};
     use super::elem::{add, embed_q8, gather_rows, mmv, scale, softmax_rows, swiglu};
     use super::exl3::{exl3_dequant, exl3_fold, exl3_fold_t, exl3_linear, exl3_linear_ids, exl3_linear_shared, exl3_rot,
                       exl3_share, SharedExperts};
@@ -2059,6 +2066,18 @@ mod lk {
                    line: "sparse_attn_wmma p=0ad7233d15 d=F32[512,64,2048,1][4,2048,131072,268435456] s0=(copy p=- \
                           d=F16[512,64,2048,1][2,1024,65536,134217728] s0=q v=- n=cast) s1=kv s2=cells s3=mask v=- \
                           n=" },
+            Case { what: "sparse_attn_split, one piece", run: Run::Here,
+                   lks: &[Lk::SparseAttnSplit { scale: 0.04, layer: 7 }],
+                   decl: Decl { eff: &[(4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { attention_split(b, 20, 2, 100, 7) },
+                   line: "sparse_attn_split p=0ad7233d07 d=F32[512,2,64,1][4,2048,4096,262144] s0=q s1=kv s2=cells \
+                          s3=mask s4=leaf:F32[65792,1,1,1] v=- n=sparse_attn_split" },
+            Case { what: "sparse_attn_split of a round of the model", run: Run::Here,
+                   lks: &[Lk::SparseAttnSplit { scale: 0.04, layer: 21 }],
+                   decl: Decl { eff: &[(4, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { attention_split(b, 2051, 3, 131072, 21) },
+                   line: "sparse_attn_split p=0ad7233d15 d=F32[512,3,64,1][4,2048,6144,393216] s0=q s1=kv s2=cells \
+                          s3=mask s4=leaf:F32[986880,1,1,1] v=- n=sparse_attn_split" },
             Case { what: "kda_win", run: Run::Here, lks: &[Lk::KdaWin { entries: 8 }],
                    decl: Decl { dst: DstEff::Part, ..NEW },
                    call: |b| unsafe {
@@ -2470,6 +2489,13 @@ mod lk {
         hc_mix(&b.r, x, fnw, scale, base, 1e-6, 2e-5, 20)
     }
 
+    /// sparse_attn_split for `n_tok` tokens over `n_sel` cells of `n_ctx`
+    unsafe fn attention_split(b: &mut Tensors, n_sel: i64, n_tok: i64, n_ctx: i64, layer: u32) -> Result<Tn, String> {
+        let (q, kv) = (b.t("q", F32, &[512, 64, n_tok]), b.t("kv", F16, &[512, n_ctx]));
+        let (cells, mask) = (b.t("cells", I32, &[n_sel, n_tok]), b.t("mask", F32, &[n_sel, n_tok]));
+        sparse_attn_split(&b.r, q, kv, cells, mask, 0.04, layer)
+    }
+
     /// sel_expand's tensors for `mode`, a cbase or not: 6 selections a query of 4 cells a pool, 9 pools, 315 queries
     /// (5 · 7 · 9); the queries' cbase, tails and pos, which the builder checks only by their counts, each over two
     /// dims of its own
@@ -2785,6 +2811,10 @@ mod lk {
                 (eff[5], eff[6]) = (Eff::InOut, Eff::OutPart);
                 (Out::New, DstEff::Part)
             }
+            ("sparse_attn_split", _) => {
+                eff[4] = Eff::Scratch;
+                (Out::New, DstEff::Full)
+            }
             (_, Lk::KdaWin { .. }) => (Out::New, DstEff::Part),
             (_, Lk::BlockChoice { .. }) => {
                 eff[3] = Eff::Scratch;
@@ -2911,7 +2941,7 @@ mod lk {
     /// shown to be enough, each of those listed here with its proof beside its launch
     #[test]
     fn the_unchecked_indices_have_their_rules() {
-        let rules: [(&str, &str); 19] = [
+        let rules: [(&str, &str); 20] = [
             ("embed_q8", "In every run, each of `ids` is a row of `table`: 0 <= id < vocab."),
             ("gather_rows", "In every run, each of `idx` is a row of `x`: 0 <= idx < n."),
             ("set_rows", "In every run, each of `idx` is a row of `a`: 0 <= idx < a's dim 1."),
@@ -2939,6 +2969,8 @@ mod lk {
                                `mask` is −inf."),
             ("sparse_attn_wmma", "In every run, each of `cells` is a row of `kv`: 0 <= cell < `kv`'s dim 1, also \
                                     where `mask` is −inf."),
+            ("sparse_attn_split", "In every run, each of `cells` whose mask is not −inf is a row of `kv`: 0 <= cell < \
+                                     `kv`'s dim 1."),
             ("ngram_embedding_lanes", "In every run, each of the first `entries` entries of `desc` whose row count is \
                                          not 0 names a lane of `windows`: 0 <= lane < lanes."),
             ("ngram_put", "In every run, for each of the first `entries` entries of `desc`, (lane, row0, n, plane0), \
@@ -2973,7 +3005,7 @@ mod lk {
                 doc.clear();
             }
         }
-        assert_eq!(builders, 73, "the builders read");
+        assert_eq!(builders, 74, "the builders read");
         assert_eq!(proved, safe, "the safe ones");
         assert_eq!(found.iter().map(|(f, _)| *f).collect::<Vec<_>>(), rules.map(|(f, _)| f), "who has a rule");
         for ((f, rule), (_, said)) in found.iter().zip(rules) {
@@ -4728,6 +4760,42 @@ mod lk {
         }
     }
 
+    /// The split attention has a block for each piece of a token's cells, the last one's too, and a wave of the second
+    /// launch for each head and part of its values; its scratch has room for the pieces that the first launch writes
+    #[test]
+    fn a_split_attention_has_all_cells() {
+        let (f, h, i) = (without_provenance_mut::<f32>(64), without_provenance_mut::<u16>(512),
+                         without_provenance_mut::<i32>(256));
+        let split = |n_sel, n_tok| kernels::sparse_attn_split(f, h, i, f, f, f, n_sel, n_tok, 0.5);
+        let sizes = [(1, 1, 1), (208, 2, 1), (209, 2, 2), (416, 1, 2), (2051, 3, 10), (2081, 15, 11)];
+        for (n_sel, n_tok, pieces) in sizes {
+            let ds = split(n_sel, n_tok).expect("the launches");
+            let [part, fold] = [0, 1].map(|k| Step::Kernel(ds[k]).text());
+            let says = |made: &str, all: &[String]| {
+                let words: Vec<&str> = made.split(' ').collect();
+                assert!(all.iter().all(|w| words.contains(&w.as_str())), "{all:?}: {made}");
+            };
+            let pieces_are = format!("pieces={pieces:#x}");
+            assert!(part.starts_with(&format!("sparse_attn_part grid {pieces}x{n_tok}x1 block 512 ")), "{part}");
+            says(&part, &[format!("n_sel={n_sel:#x}"), pieces_are.clone()]);
+            assert!(fold.starts_with(&format!("sparse_attn_fold grid 32x{n_tok}x1 block 256 lds 0 ")), "{fold}");
+            says(&fold, &[format!("n_tok={n_tok:#x}"), pieces_are]);
+            let floats = kernels::sparse_attn_part_floats(n_sel, n_tok);
+            assert_eq!(floats, (pieces * n_tok) as usize * (64 * 512 + 64 * 2), "{n_sel} {n_tok}");
+        }
+        for (n_sel, n_tok) in [(0, 1), (2051, 0)] {
+            assert!(split(n_sel, n_tok).is_err_and(|e| e.starts_with("sparse_attn_split: ")), "{n_sel} {n_tok}");
+        }
+        // and the builder refuses them while it records
+        for (n_sel, n_tok, taken) in [(1, 1, true), (0, 1, false), (2051, 0, false)] {
+            let mut b = Tensors { r: Rec::new(), labels: HashMap::new() };
+            // SAFETY: nothing runs it
+            let made = unsafe { attention_split(&mut b, n_sel, n_tok, 100, 0) };
+            assert!(made.is_ok() == taken, "{n_sel} {n_tok}: {made:?}");
+        }
+        assert_eq!(kernels::sparse_attn_part_floats(u32::MAX, u32::MAX), usize::MAX, "past a usize");
+    }
+
     /// The blocks that a choice is of are at least its k, which is at most 512, and no more than the cache has or the
     /// cells have, and its cache begins where the kernel can read 16 values at once; the values of a mean are a u32;
     /// and the epsilon and the pairs of a norm's rotation
@@ -5190,6 +5258,9 @@ mod lk {
                       plain(F32, [5, 1, 1, 1]), plain(I32, [3, 5, 1, 1]), plain(F32, [3, 5, 1, 1]),
                       plain(F32, [256, 16, 5, 1]), (F32, [256, 16, 5, 1], Rows([2048, 32768, 163840])),
                       plain(F16, [512, 70, 1, 1]), plain(F16, [512, 70, 1, 1])];
+        // the queries of 5 tokens, a cache of 70 rows, and 30 cells a token with their mask
+        let split = [plain(F32, [512, 64, 5, 1]), plain(F16, [512, 70, 1, 1]), plain(I32, [30, 5, 1, 1]),
+                     plain(F32, [30, 5, 1, 1])];
         let attention: Call = |r, t| unsafe {
             let choice = block_choice(r, t[0], t[1], t[2], t[3], 40, 24)?;
             let chosen = chosen_cells(r, &choice, t[4], t[5], Some(t[6]), t[7], t[8])?;
@@ -5251,7 +5322,7 @@ mod lk {
             all.push((k, (of, ne, Steps([2 * size, 1 << 12, 1 << 18]))));
             all
         }
-        let tables: [Table; 46] = [
+        let tables: [Table; 47] = [
             ("exl3::exl3_share: ", |r, t| exl3_share(r, t[0]).map(|shared| shared.table()), &[slots],
              &[(0, plain(F32, slots.1)), (0, plain(I16, slots.1)), (0, plain(I32, [0, 3, 1, 1])),
                (0, plain(I32, [8, 0, 1, 1])), (0, plain(I32, [8, 33, 1, 1])), (0, plain(I32, [257, 1, 1, 1])),
@@ -5404,6 +5475,13 @@ mod lk {
                  // the gate may lie at any strides
                  .filter(|&(k, (ty, ne, how))| k != 10 || ty != F32 || ne != sparse[10].1 || matches!(how, Steps(_)))
                  .collect::<Vec<_>>()),
+            ("dsa::sparse_attn_split: ", |r, t| unsafe { sparse_attn_split(r, t[0], t[1], t[2], t[3], 0.5, 0) }, &split,
+             &[near(0, split[0], F16), near(1, split[1], F32), near(2, split[2], F32), near(3, split[3], I32),
+               vec![(1, plain(F16, [512, 0, 1, 1])), (2, plain(I32, [0, 5, 1, 1])), (2, plain(I32, [29, 5, 1, 1])),
+                    (3, plain(F32, [31, 5, 1, 1]))]].concat().into_iter()
+                 // a cache of other rows is as good
+                 .filter(|&(k, (ty, ne, how))| !(k == 1 && ty == F16 && matches!(how, Packed) && ne[0] == 512
+                                                 && ne[1] > 0 && ne[2] * ne[3] == 1)).collect::<Vec<_>>()),
             ("moe::softmax_router: ", |r, t| softmax_router(r, t[0], 4).map(|routing| routing.ids()), &[routed[0]],
              &[(0, plain(F16, routed[0].1)), (0, plain(I32, routed[0].1)), (0, plain(F32, [255, 5, 1, 1])),
                (0, plain(F32, [257, 5, 1, 1])), (0, plain(F32, [256, 0, 1, 1])), (0, plain(F32, [256, 5, 2, 1])),

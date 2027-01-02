@@ -81,6 +81,7 @@ mod norm;
 mod residual;
 mod sparse;
 mod sparse_attn;
+mod sparse_split;
 mod topk;
 mod wmma;
 
@@ -1303,6 +1304,20 @@ sparse_attn_kv! {
             n_sel, s_head, s_row }) => {
     gpu::guard(abi::sparse_attn_kv::BLOCK, abi::sparse_attn_kv::LDS_BYTES);
     unsafe { sparse::attention(q, gate, k.cast(), v.cast(), cells, mask, out, n_sel, s_head, s_row) }
+} }
+
+sparse_attn_part! {
+    /// A piece of a token's sparse attention, `abi::sparse_attn_part`.
+    (Args { q: In(q), kv: In::<F16>(kv), cells: In(cells), mask: In(mask), part: Out(part), n_sel, pieces, scale }) => {
+    gpu::guard(abi::sparse_attn_part::BLOCK, abi::sparse_attn_part::LDS_BYTES);
+    unsafe { sparse_split::part(q, kv.cast(), cells, mask, part, n_sel, pieces, scale) }
+} }
+
+sparse_attn_fold! {
+    /// The pieces of each token's sparse attention put together, `abi::sparse_attn_fold`.
+    (Args { part: In(part), out: Out(out), pieces, n_tok }) => {
+    gpu::guard(abi::sparse_attn_fold::BLOCK, abi::sparse_attn_fold::LDS_BYTES);
+    unsafe { sparse_split::fold(part, out, pieces, n_tok) }
 } }
 
 lid_select! {

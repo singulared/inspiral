@@ -1,9 +1,10 @@
-//! The dsa builders: the DSA layers' selection expansion and their sparse attention, plain and on the tensor cores.
-//! Their launches are ops.rs's.
+//! The dsa builders: the DSA layers' selection expansion and their sparse attention: plain, on the tensor cores, and
+//! with a token's cells split over several blocks. Their launches are ops.rs's.
 
 use super::copy::cast;
 use super::{fits, ins};
-use crate::lk::{DstEff, Lk};
+use crate::kernels::sparse_attn_part_floats;
+use crate::lk::{DstEff, Eff, Lk};
 use crate::rec::{Out, Rec, Tn};
 use crate::tensor::Ty;
 
@@ -74,4 +75,38 @@ pub unsafe fn sparse_attn_wmma(ctx: &Rec, q: Tn, kv: Tn, cells: Tn, mask: Tn, sc
     let q16 = cast(ctx, q, Ty::F16)?;
     ctx.node(Lk::SparseAttnWmma { scale, layer }, Ty::F32, &[dq.ne[0], dq.ne[1], dq.ne[2]],
              &ins(&[q16, kv, cells, mask]), Out::New, DstEff::Full, "")
+}
+
+/// The sparse attention of a decode round's few tokens: a token's cells are split over several blocks, where
+/// `sparse_attn_wmma`'s one block a token leaves most of the GPU idle, and a second launch puts the pieces
+/// together. q F32 [512, 64, n_tok], which the kernel rounds to f16, kv F16 [512, n_ctx], cells I32 and mask F32
+/// [n_sel, n_tok], the mask 0 or −inf; all contiguous. Out F32 [512, n_tok, 64], a head's tokens beside each other,
+/// unlike the other two; zeros for a token without a cell that counts.
+///
+/// A token has the same bits alone and beside others. They hang on the kernel's cut of the cells
+/// (`abi::sparse_attn_part::PIECE`), and are not `sparse_attn_wmma`'s. It takes 1.3 MB of scratch a token at 2,051
+/// cells. `layer` is where the run is counted, as the other two's.
+///
+/// # Safety
+/// In every run, each of `cells` whose mask is not −inf is a row of `kv`: 0 <= cell < `kv`'s dim 1. The kernel does not
+/// check it. Of the other cells it reads neither the number nor the row.
+pub unsafe fn sparse_attn_split(ctx: &Rec, q: Tn, kv: Tn, cells: Tn, mask: Tn, scale: f32, layer: u32)
+                                -> Result<Tn, String> {
+    use inspiral_kernel_abi::sparse_attn_part::{HEADS, LATENT};
+    let (latent, heads) = (LATENT as i64, HEADS as i64);
+    let [n_sel, n_tok, ..] = ctx.d(cells).ne;
+    let (dq, dkv) = (ctx.d(q), ctx.d(kv));
+    let a_list = |t, ty| { let d = ctx.d(t); d.ty == ty && d.ne == [n_sel, n_tok, 1, 1] && d.contiguous() };
+    // a cell that does not count has the cache's first row read in its place
+    let ok = dq.ty == Ty::F32 && dq.ne == [latent, heads, n_tok, 1] && dq.contiguous()
+        && dkv.ty == Ty::F16 && dkv.ne[0] == latent && dkv.ne[1] > 0 && dkv.ne[2..] == [1, 1] && dkv.contiguous()
+        && a_list(cells, Ty::I32) && a_list(mask, Ty::F32) && n_sel > 0 && n_tok > 0;
+    if !ok {
+        return Err("dsa::sparse_attn_split: q F32 [512, 64, n_tok], kv F16 [512, n_ctx], cells I32 and mask F32 \
+                    [n_sel, n_tok], all contiguous".into());
+    }
+    let part = ctx.leaf(Ty::F32, &[sparse_attn_part_floats(fits(n_sel)?, fits(n_tok)?) as i64])?;
+    let src = [(q, Eff::In), (kv, Eff::In), (cells, Eff::In), (mask, Eff::In), (part, Eff::Scratch)];
+    ctx.node(Lk::SparseAttnSplit { scale, layer }, Ty::F32, &[latent, n_tok, heads], &src, Out::New, DstEff::Full,
+             "sparse_attn_split")
 }

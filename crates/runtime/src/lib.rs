@@ -438,7 +438,7 @@ pub(crate) mod tests {
         let lowered: Vec<&str> = ops.split("\npub fn ").skip(1)
             .filter(|f| f.split_once('(').is_some_and(|(_, args)| args.starts_with("sink: Sink, ")))
             .map(|f| f.split("\n}\n").next().unwrap_or(f)).collect();
-        assert_eq!(lowered.len(), 71, "ops.rs's launches");
+        assert_eq!(lowered.len(), 72, "ops.rs's launches");
         for f in &lowered {
             let lowers = ["lower_into(sink, ", "lower_noted(sink, ", "lower_blas(sink, "].iter().any(|l| f.contains(l));
             assert!(holding(f, "unsafe").is_empty() && lowers, "a lowered launch: {f}");

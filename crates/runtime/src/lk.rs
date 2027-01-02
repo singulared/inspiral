@@ -95,6 +95,7 @@ pub enum Lk {
     /// `layer` counts the launch (its note)
     SparseAttn { scale: f32, layer: u32 },
     SparseAttnWmma { scale: f32, layer: u32 },
+    SparseAttnSplit { scale: f32, layer: u32 },
     RmsNormRope { eps: f32 },
     RowsMean,
     /// the best `k` of a slot's `blocks`, the queries scored in groups or each alone
@@ -200,6 +201,7 @@ impl Lk {
             Lk::Exl3MoeDown { .. } => lower!(exl3_moe_down),
             Lk::SparseAttn { .. } => lower!(sparse_attn),
             Lk::SparseAttnWmma { .. } => lower!(sparse_attn_wmma),
+            Lk::SparseAttnSplit { .. } => lower!(sparse_attn_split),
             Lk::RmsNormRope { .. } => lower!(rms_norm_rope),
             Lk::RowsMean => lower!(rows_mean),
             Lk::BlockChoice { .. } => lower!(block_choice),
@@ -241,7 +243,8 @@ impl Lk {
             Lk::Swiglu { limit } | Lk::Exl3MoeDown { limit } => words(&[limit.to_bits()]),
             Lk::DenseGemmRb { nn, f32acc } => bytes(&[nn as u8, f32acc as u8]),
             Lk::Exl3MoeGu { n_used } => words(&[n_used]),
-            Lk::SparseAttn { scale, layer } | Lk::SparseAttnWmma { scale, layer } => words(&[scale.to_bits(), layer]),
+            Lk::SparseAttn { scale, layer } | Lk::SparseAttnWmma { scale, layer }
+            | Lk::SparseAttnSplit { scale, layer } => words(&[scale.to_bits(), layer]),
             Lk::KdaWin { entries } => words(&[entries]),
             Lk::KdaScan { entries, layer, variant } => words(&[entries, layer, variant]),
             Lk::KdaPut { entries, state_len, restore } => words(&[entries, state_len, restore as u32]),
@@ -330,7 +333,8 @@ mod tests {
             Lk::MoeCombineGated, Lk::Swiglu { limit: 7.0 }, Lk::DenseGemm,
             Lk::DenseGemmRb { nn: true, f32acc: false }, Lk::DenseGemmRb { nn: false, f32acc: true },
             Lk::Exl3MoeGu { n_used: 6 }, Lk::Exl3MoeDown { limit: 10.0 }, Lk::SparseAttn { scale: 0.04, layer: 2 },
-            Lk::SparseAttnWmma { scale: 0.05, layer: 3 }, Lk::RmsNormRope { eps: 6e-6 }, Lk::RowsMean,
+            Lk::SparseAttnWmma { scale: 0.05, layer: 3 }, Lk::SparseAttnSplit { scale: 0.06, layer: 4 },
+            Lk::RmsNormRope { eps: 6e-6 }, Lk::RowsMean,
             Lk::BlockChoice { k: 512, blocks: 8192, grouped: true },
             Lk::BlockChoice { k: 1, blocks: 2, grouped: false }, Lk::SparseAttnKv, Lk::KdaWin { entries: 6 },
             Lk::KdaScan { entries: 3, layer: 44, variant: 2 },
@@ -376,6 +380,7 @@ mod tests {
             Lk::Exl3MoeDown { .. } => (Lk::Exl3MoeDown { limit: real(p, 0) }, 4),
             Lk::SparseAttn { .. } => (Lk::SparseAttn { scale: real(p, 0), layer: word(p, 1) }, 8),
             Lk::SparseAttnWmma { .. } => (Lk::SparseAttnWmma { scale: real(p, 0), layer: word(p, 1) }, 8),
+            Lk::SparseAttnSplit { .. } => (Lk::SparseAttnSplit { scale: real(p, 0), layer: word(p, 1) }, 8),
             Lk::RmsNormRope { .. } => (Lk::RmsNormRope { eps: real(p, 0) }, 4),
             Lk::BlockChoice { .. } => {
                 (Lk::BlockChoice { k: word(p, 0), blocks: word(p, 1), grouped: word(p, 2) != 0 }, 12)

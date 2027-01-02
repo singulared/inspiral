@@ -216,6 +216,11 @@ macro_rules! for_each_kernel {
     sparse_attn_wmma [sparse_attn_wmma] {
         out: $crate::Out<f32>, q16: $crate::In<u16>, kv: $crate::In<u16>, cells: $crate::In<i32>,
         mask: $crate::In<f32>, n_sel: i32, scale: f32 }
+    sparse_attn_part [sparse_attn_part] {
+        q: $crate::In<f32>, kv: $crate::In<$crate::F16>, cells: $crate::In<i32>, mask: $crate::In<f32>,
+        part: $crate::Out<f32>, n_sel: u32, pieces: u32, scale: f32 }
+    sparse_attn_fold [sparse_attn_fold] {
+        part: $crate::In<f32>, out: $crate::Out<f32>, pieces: u32, n_tok: u32 }
 
     // ---- Qwen4's sparse attention: queries and keys, the blocks' keys and scores, the attention ----
     rms_norm_rope [rms_norm_rope] {

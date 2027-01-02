@@ -540,7 +540,7 @@ fn count(note: Option<(NoteOp, u16)>) {
 /// The run's per-layer launches of the sparse attention. Host side, after the last graph.
 pub fn sa_report() -> Result<String, String> { report(NoteOp::SparseAttn, "sparse attention") }
 
-/// Launches of the Rust sparse attention (either kernel) over every layer so far.
+/// Runs of the sparse attention over every layer so far, whichever of its kernels made them.
 pub fn sa_launches() -> u64 {
     (0..MAX_LAYERS).map(|l| NOTES[slot(NoteOp::SparseAttn, l)].load(Ordering::Relaxed)).sum()
 }
