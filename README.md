@@ -8,8 +8,9 @@ exact model can run a large mixture-of-experts model faster than a general engin
 
 Early. The CPU reference has five components: Gated DeltaNet, the sparse attention with its block indexer, the
 gated residual, the n-gram embedding and the mixture-of-experts block. Together they give the logits of a small
-random model. The tokenizer gives the ids of the model's reference tokenizer on every text tested. The loader
-reads the headers and tensors of safetensors checkpoints. The reference reads a model in the published layout from
+random model. The tokenizers of Qwen4 and GLM-5.3-Flash give the ids of their references on every text tested, but
+nothing in this repository runs GLM yet. The loader reads the headers and tensors of safetensors checkpoints. The
+reference reads a model in the published layout from
 its directory, one layer at a time, and gives the logits of the chosen tokens; on a small random model in that
 layout, they differ from those of transformers by at most 1e-5 of the largest logit. The EXL3 decoder, for the
 codebook `mul1`, agrees with two decoders in PyTorch on tensors of random bits. The reference also reads the model
@@ -47,7 +48,7 @@ implementation that runs it. A GGUF loader and a Rust converter for EXL3, the qu
 | `crates/qwen4-gpu` | `inspiral-qwen4-gpu`: Qwen4 on the GPU, and the program that runs it              |
 | `crates/replay`    | `inspiral-replay`: runs token sequences with experts of two precisions            |
 | `crates/runtime`   | `inspiral-runtime`: the GPU runtime: recorder, plans, executor, memory, libraries |
-| `crates/tokenizer` | `inspiral-tokenizer`: the tokenizer of Qwen4                                      |
+| `crates/tokenizer` | `inspiral-tokenizer`: the tokenizers of Qwen4 and GLM-5.3-Flash                   |
 | `kernels-rs/gpu`   | `inspiral-kernels`: the runtime's GPU kernels for gfx1151, in Rust                |
 | `kernels-rs/abi`   | `inspiral-kernel-abi`: the launch geometry that the kernels and launchers share   |
 | `kernels-rs/check` | `inspiral-kernel-check`: runs some of the kernels and compares them with the CPU  |
@@ -87,6 +88,7 @@ uv run --locked ngram_embedding.py
 uv run --locked model.py
 uv run --locked sharded.py
 uv run --locked tokenizer.py
+uv run --locked tokenizer_glm.py
 uv run --locked checkpoint.py
 uv run --locked exl3.py
 uv run --locked pack.py
@@ -95,7 +97,9 @@ uv run --locked pack.py
 On another CPU, the last bits of the results can differ from the committed files. `sharded.py` writes a small
 model in the layout of the published checkpoint, in three shards, and reads it back with transformers to check the
 layout. `tokenizer.py` downloads the tokenizer of Qwen4-35B-A3B from Hugging Face at a fixed revision, and runs its
-Python code (`trust_remote_code`) as the reference. `checkpoint.py` reads the configuration of the published
+Python code (`trust_remote_code`) as the reference. `tokenizer_glm.py` downloads the `tokenizer.json` of
+GLM-5.3-Flash at a fixed revision, and Hugging Face tokenizers is the reference. `checkpoint.py`
+reads the configuration of the published
 checkpoint and the headers of its files at the same revision, without the weights. It also reads the headers of a
 published EXL3 pack. `exl3.py` and `pack.py` download two Python files, from ExLlamaV3 and Kyojin, at fixed commits,
 check their hashes and run them.
@@ -204,7 +208,9 @@ as defined in the Apache-2.0 license, shall be dual licensed as above, without a
 
 The vocabulary file of Qwen4-35B-A3B in `crates/tokenizer/tests/data/qwen4` and its configuration in
 `crates/qwen4/tests/data/qwen4` come from the model's repository and are licensed under the Apache License,
-Version 2.0, as its own licence file there states.
+Version 2.0, as its own licence file there states. The vocabulary of GLM-5.3-Flash in
+`crates/tokenizer/tests/data/glm` is made from the `tokenizer.json` of the model's repository, which is under the
+MIT license; the notice is beside it.
 
 Parts of `kernels-rs` are derived from ggml, Piotr Wilkin's fork of llama.cpp, ExLlamaV3 and Kyojin, all under the
 MIT license. `kernels-rs/ORIGINS.md` lists them file by file, and `kernels-rs/licenses` holds their notices.

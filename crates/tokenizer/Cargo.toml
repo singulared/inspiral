@@ -1,7 +1,7 @@
 [package]
 name = "inspiral-tokenizer"
 version = "0.0.0"
-description = "The tokenizer of Qwen4-35B-A3B for inspiral: a byte-pair encoding in the style of tiktoken"
+description = "The tokenizers of Qwen4-35B-A3B and GLM-5.3-Flash for inspiral: byte-pair encodings in the style of tiktoken"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,3 +14,5 @@ workspace = true
 [dependencies]
 base64.workspace = true
 fancy-regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true

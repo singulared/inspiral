@@ -1,15 +1,15 @@
-//! The tokenizer of Qwen4-35B-A3B for inspiral.
+//! The tokenizers of Qwen4-35B-A3B and GLM-5.3-Flash for inspiral.
 //!
-//! The model's tokenizer is a byte-pair encoding in the style of tiktoken. Its vocabulary file (`tiktoken.model`)
-//! gives each base token, a sequence of bytes, a rank, and the rank is also the token's id ([`Vocabulary`]). The
-//! control tokens follow the base tokens: strings such as `<|im_start|>` or `<think>` that mark the structure of a
-//! conversation, each with one id.
+//! Both are byte-pair encodings in the style of tiktoken. A vocabulary gives each base token, a sequence of bytes, a
+//! rank, and the rank is also the token's id ([`Vocabulary`]). Qwen4's is in the file `tiktoken.model`, GLM's in
+//! `tokenizer.json` ([`glm::from_json`]). The control tokens follow the base tokens: strings such as `<|im_start|>` or
+//! `<think>` that mark the structure of a conversation, each with one id.
 //!
 //! To encode text:
 //!
 //! 1. A pattern splits the text into pieces, for example words with the space before them, single digits, runs of
-//!    punctuation and runs of white space ([`qwen4::PATTERN`]). Text that no match covers gives no tokens; the
-//!    model's pattern covers every character.
+//!    punctuation and runs of white space ([`qwen4::PATTERN`], [`glm::PATTERN`]). Text that no match covers gives no
+//!    tokens; the patterns of both models cover every character.
 //! 2. A piece that is a base token as a whole gives that token. Any other piece starts as its single bytes. Then,
 //!    again and again, the two neighbouring parts whose join is the base token of the lowest rank become one part,
 //!    the leftmost pair first when ranks are equal, until no join of two neighbours is a base token. Each part
@@ -28,10 +28,12 @@
 //! Decoding gives the bytes of the tokens one after the other ([`Tokenizer::decode`]). A base token can hold a part
 //! of a UTF-8 character, so the bytes of a few tokens need not be valid UTF-8.
 //!
-//! The reference is the tokenizer in the model's repository (`tokenization_qwen4.py`, on tiktoken).
+//! The reference of Qwen4 is the tokenizer in the model's repository (`tokenization_qwen4.py`, on tiktoken). The
+//! reference of GLM is the library Hugging Face tokenizers with the model's `tokenizer.json`.
 
 #![forbid(unsafe_code)]
 
+pub mod glm;
 pub mod qwen4;
 
 use std::cmp::Reverse;
@@ -67,6 +69,11 @@ pub enum TokenizerError {
     Byte {
         /// The byte.
         byte: u8,
+    },
+    /// A `tokenizer.json` is not in its format, or describes a tokenizer that this crate does not compute.
+    File {
+        /// What does not fit.
+        message: String,
     },
     /// The vocabulary does not have the number of base tokens of the model.
     Size {
@@ -109,6 +116,7 @@ impl Display for TokenizerError {
                 "the rank on line {line} of the vocabulary is too large or is on an earlier line"
             ),
             Self::Byte { byte } => write!(f, "the vocabulary has no token for the byte {byte:#04x}"),
+            Self::File { message } => write!(f, "the tokenizer file is refused: {message}"),
             Self::Size { expected, found } => {
                 write!(f, "the vocabulary has {found} base tokens, expected {expected}")
             }
@@ -167,7 +175,17 @@ impl Vocabulary {
             *slot = Some(token);
         }
         // The ranks are distinct and each is below the number of tokens, so every slot is filled.
-        let tokens: Vec<Vec<u8>> = tokens.into_iter().flatten().collect();
+        Self::checked(tokens.into_iter().flatten().collect(), ranks)
+    }
+
+    /// The vocabulary of `tokens`, which are distinct, each with its place as its rank.
+    fn from_tokens(tokens: Vec<Vec<u8>>) -> Result<Self, TokenizerError> {
+        let ranks = (0..).zip(&tokens).map(|(rank, token)| (token.clone(), rank)).collect();
+        Self::checked(tokens, ranks)
+    }
+
+    /// The vocabulary, if every single byte is a token.
+    fn checked(tokens: Vec<Vec<u8>>, ranks: HashMap<Vec<u8>, u32>) -> Result<Self, TokenizerError> {
         let vocabulary = Self { tokens, ranks };
         if let Some(byte) = (0..=u8::MAX).find(|&byte| vocabulary.rank(&[byte]).is_none()) {
             return Err(TokenizerError::Byte { byte });
