@@ -32,7 +32,7 @@ use inspiral_runtime::ops::residual::{
     stream_rows,
 };
 use inspiral_runtime::ops::sparse::{
-    Chosen, NormRope, block_choice, chosen_cells, rms_norm_rope, rows_mean, sparse_attn_kv,
+    Chosen, NormRope, block_choice, chosen_cells, rms_norm_rope, rows_mean, sparse_attn_kv, sparse_attn_kv_split,
 };
 use inspiral_runtime::rec::{Ext, Mem, Rec, Tn};
 use inspiral_runtime::tensor::Ty;
@@ -606,7 +606,10 @@ impl<'a> Pass<'a> {
         let chosen = chosen_cells(r, &choice, cells, ends, None, places.tail, places.tail_positions)?;
         // SAFETY: as above, the cells are of the text's blocks and of the tokens after them. Of those only the ones up to
         // the token itself are not masked, which are rows of the caches.
-        let y = unsafe { sparse_attn_kv(r, query, gate, keys, values, &chosen)? };
+        let y = match self.chunk.form() {
+            Form::Step => unsafe { sparse_attn_kv_split(r, query, gate, keys, values, &chosen)? },
+            Form::Large => unsafe { sparse_attn_kv(r, query, gate, keys, values, &chosen)? },
+        };
         let (width, row) = (r.d(y).ne[0] * r.d(y).ne[1], r.d(y).nb[2]);
         Ok((self.quantized(&w.o, r.view_2d(y, width, rows, row, 0)?)?, chosen))
     }

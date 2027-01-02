@@ -220,3 +220,13 @@ attention 6% and the output head 6%. Large matrices are read at 150 to 200 GB/s,
 memory. Small ones reach 70 to 125 GB/s, and each launch starts about 2 µs after the one before it ended. ExLlamaV3's
 source has kernels that join several of these launches. Whether they explain the difference was not measured, because
 two profilers recorded nothing from it.
+
+The sparse attention of a step was the first of these parts to change. One workgroup for a token read its 2,051 cells,
+4.2 MB, in about 150 µs, while the rest of the GPU had nothing to do. Now ten workgroups share the cells and a second
+launch puts their sums together, as in ExLlamaV3's kernel for a few tokens. That takes about 38 µs for one token, and
+for 8 tokens, the most of a step, still a little less than before. `inspiral-qwen4-gpu time`, which feeds the tokens
+of a text one by one, ran with the old and the new program in turns, twice each: a step took 24.5 to 24.8 ms instead
+of 25.6 to 25.8. Writing 512 tokens as in the table, four times each while a browser was in use, gave 37.0 to 39.4
+tokens per second instead of 36.8 to 37.3. The results of a step are not bit for bit those of the numbers above: the
+second half, one token at a time, now has a mean KL divergence of 0.0073 (median 0.0024), a loss change of 0.143 and a
+perplexity of 7.885.

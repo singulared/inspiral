@@ -433,20 +433,21 @@ the experts: %23
     tail
     tail_positions
     positions
-%19 SparseAttnKv F32 [256, 16]
+%19 SparseAttnKvSplit F32 [256, 16]
     %4
     %3+1024 F32 [256, 16] by [4, 2048]
     %7
     %9
     %17
     %18
+    scratch 5 F32 [4128] (Scratch)
 %20 Exl3Linear F32 [2048]
     %19+0 F32 [4096] by [4]
     o.trellis
     o.suh
     o.svh
     the counters (Restoring)
-    scratch 5 F32 [65536] (Scratch)
+    scratch 6 F32 [65536] (Scratch)
 %21 GatedResidualWrite F32 [2048, 4]
     %0
     %1
@@ -466,14 +467,14 @@ the experts: %23
     %23
 %25 SoftmaxRouter I32 [8]
     %24+0 F32 [256] by [4]
-    scratch 6 F32 [8] (Out)
+    scratch 7 F32 [8] (Out)
 %26 Exl3LinearIds { x_div: 8 } F32 [512, 8]
     %23+0 F32 [2048] by [4]
     experts.gate.trellis
     experts.gate.suh
     experts.gate.svh
     the counters (Restoring)
-    scratch 7 F32 [65536] (Scratch)
+    scratch 8 F32 [65536] (Scratch)
     %25
 %27 Exl3LinearIds { x_div: 8 } F32 [512, 8]
     %23+0 F32 [2048] by [4]
@@ -481,7 +482,7 @@ the experts: %23
     experts.up.suh
     experts.up.svh
     the counters (Restoring)
-    scratch 8 F32 [65536] (Scratch)
+    scratch 9 F32 [65536] (Scratch)
     %25
 %28 Swiglu { limit: inf } F32 [512, 8]
     %26
@@ -492,7 +493,7 @@ the experts: %23
     experts.down.suh
     experts.down.svh
     the counters (Restoring)
-    scratch 9 F32 [65536] (Scratch)
+    scratch 10 F32 [65536] (Scratch)
     %25
 %30 Exl3Linear F32 [512]
     %23
@@ -500,14 +501,14 @@ the experts: %23
     shared.gate.suh
     shared.gate.svh
     the counters (Restoring)
-    scratch 10 F32 [8192] (Scratch)
+    scratch 11 F32 [8192] (Scratch)
 %31 Exl3Linear F32 [512]
     %23
     shared.up.trellis
     shared.up.suh
     shared.up.svh
     the counters (Restoring)
-    scratch 11 F32 [8192] (Scratch)
+    scratch 12 F32 [8192] (Scratch)
 %32 Swiglu { limit: inf } F32 [512]
     %30
     %31
@@ -517,10 +518,10 @@ the experts: %23
     shared.down.suh
     shared.down.svh
     the counters (Restoring)
-    scratch 12 F32 [8192] (Scratch)
+    scratch 13 F32 [8192] (Scratch)
 %34 MoeCombineGated F32 [2048]
     %29
-    scratch 6 F32 [8]
+    scratch 7 F32 [8]
     %33
     %24+1024 F32 [1] by [4]
     %25 (Order)

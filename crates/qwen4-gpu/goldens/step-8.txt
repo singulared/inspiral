@@ -441,20 +441,21 @@ the experts: %25
     tail
     tail_positions
     positions
-%19 SparseAttnKv F32 [256, 16, 8]
+%19 SparseAttnKvSplit F32 [256, 16, 8]
     %4
     %3+1024 F32 [256, 16, 8] by [4, 2048, 32768]
     %7
     %9
     %17
     %18
+    scratch 5 F32 [33024] (Scratch)
 %20 Exl3Linear F32 [2048, 8]
     %19+0 F32 [4096, 8] by [4, 16384]
     o.trellis
     o.suh
     o.svh
     the counters (Restoring)
-    scratch 5 F32 [524288] (Scratch)
+    scratch 6 F32 [524288] (Scratch)
 %21 GatedResidualWrite F32 [2048, 4, 8]
     %0
     %1
@@ -474,14 +475,14 @@ the experts: %25
     %23
 %25 SoftmaxRouter I32 [8, 8]
     %24+0 F32 [256, 8] by [4, 1028]
-    scratch 6 F32 [8, 8] (Out)
+    scratch 7 F32 [8, 8] (Out)
 %26 Exl3LinearIds { x_div: 8 } F32 [512, 8, 8]
     %23+0 F32 [2048, 1, 8] by [4, 8192, 8192]
     experts.gate.trellis
     experts.gate.suh
     experts.gate.svh
     the counters (Restoring)
-    scratch 7 F32 [524288] (Scratch)
+    scratch 8 F32 [524288] (Scratch)
     %25
 %27 Exl3LinearIds { x_div: 8 } F32 [512, 8, 8]
     %23+0 F32 [2048, 1, 8] by [4, 8192, 8192]
@@ -489,7 +490,7 @@ the experts: %25
     experts.up.suh
     experts.up.svh
     the counters (Restoring)
-    scratch 8 F32 [524288] (Scratch)
+    scratch 9 F32 [524288] (Scratch)
     %25
 %28 Swiglu { limit: inf } F32 [512, 8, 8]
     %26
@@ -500,7 +501,7 @@ the experts: %25
     experts.down.suh
     experts.down.svh
     the counters (Restoring)
-    scratch 9 F32 [524288] (Scratch)
+    scratch 10 F32 [524288] (Scratch)
     %25
 %30 Exl3Linear F32 [512, 8]
     %23
@@ -508,14 +509,14 @@ the experts: %25
     shared.gate.suh
     shared.gate.svh
     the counters (Restoring)
-    scratch 10 F32 [65536] (Scratch)
+    scratch 11 F32 [65536] (Scratch)
 %31 Exl3Linear F32 [512, 8]
     %23
     shared.up.trellis
     shared.up.suh
     shared.up.svh
     the counters (Restoring)
-    scratch 11 F32 [65536] (Scratch)
+    scratch 12 F32 [65536] (Scratch)
 %32 Swiglu { limit: inf } F32 [512, 8]
     %30
     %31
@@ -525,10 +526,10 @@ the experts: %25
     shared.down.suh
     shared.down.svh
     the counters (Restoring)
-    scratch 12 F32 [65536] (Scratch)
+    scratch 13 F32 [65536] (Scratch)
 %34 MoeCombineGated F32 [2048, 8]
     %29
-    scratch 6 F32 [8, 8]
+    scratch 7 F32 [8, 8]
     %33
     %24+1024 F32 [1, 8] by [4, 1028]
     %25 (Order)
