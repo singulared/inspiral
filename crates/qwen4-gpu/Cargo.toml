@@ -1,0 +1,28 @@
+[package]
+name = "inspiral-qwen4-gpu"
+version = "0.0.0"
+description = "Qwen4-35B-A3B on inspiral's GPU runtime: the weights of an EXL3 pack, the states and the output head"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/singulared/inspiral"
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[dependencies]
+inspiral-kernel-abi = { path = "../../kernels-rs/abi" }
+inspiral-loader = { path = "../loader" }
+inspiral-qwen4 = { path = "../qwen4" }
+inspiral-runtime = { path = "../runtime" }
+
+[dev-dependencies]
+half = "2"
+# A backend without a GPU, whose device memory is host memory.
+inspiral-runtime = { path = "../runtime", features = ["test-support"] }
+safetensors = { version = "0.8", default-features = false }
+serde_json = "1.0"

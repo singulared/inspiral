@@ -250,6 +250,20 @@ fn the_rows_of_the_head_the_embedding_and_the_table_come_in_the_order_asked() {
 }
 
 #[test]
+fn the_hash_of_a_layer_comes_without_the_layer() {
+    let mut source = CheckpointSource::open(fixture()).unwrap();
+    let alone = source.ngram_hash(1).unwrap().unwrap();
+    for index in [0, 2] {
+        assert!(source.ngram_hash(index).unwrap().is_none());
+    }
+    let layer = source.layer(1).unwrap();
+    let hash = layer.ngram.as_ref().unwrap().hash();
+    let (tokens, _) = sequence("long");
+    assert_eq!(alone.rows(&tokens), hash.rows(&tokens));
+    assert_eq!(alone.embed(&tokens).unwrap(), hash.embed(&tokens).unwrap());
+}
+
+#[test]
 #[should_panic(expected = "the row 256 is not below the number of rows, 256")]
 fn a_row_outside_the_head_panics() {
     let _ = CheckpointSource::open(fixture()).unwrap().head().gather(&[0, 256]);

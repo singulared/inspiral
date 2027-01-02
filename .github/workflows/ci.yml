@@ -125,8 +125,9 @@ jobs:
         run: sha256sum target/amdgcn-amd-amdhsa/release/inspiral_kernels.elf | tee -a "$GITHUB_STEP_SUMMARY"
 
   runtime:
-    # The runtime embeds the GPU kernels, so it is outside the workspace. Its tests need no GPU.
-    name: Runtime (without a GPU)
+    # The runtime embeds the GPU kernels, so it is outside the workspace, and so is Qwen4's graph, which is built on it.
+    # Their tests need no GPU.
+    name: Runtime and Qwen4's graph (without a GPU)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -138,7 +139,7 @@ jobs:
           persist-credentials: false
       - name: Install Rust, and the nightly that the kernels pin
         run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt --no-self-update
           rustup default "$RUST_VERSION"
           rustc --version
           cd kernels-rs/gpu && rustup toolchain install --no-self-update
@@ -158,5 +159,11 @@ jobs:
           echo "INSPIRAL_ROCM_INCLUDE=$PWD/opt/rocm-7.2.4/include" >> "$GITHUB_ENV"
       - run: cargo test --manifest-path crates/runtime/Cargo.toml --locked
       - run: cargo doc --manifest-path crates/runtime/Cargo.toml --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo fmt --manifest-path crates/qwen4-gpu/Cargo.toml --check
+      - run: cargo clippy --manifest-path crates/qwen4-gpu/Cargo.toml --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path crates/qwen4-gpu/Cargo.toml --locked
+      - run: cargo doc --manifest-path crates/qwen4-gpu/Cargo.toml --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings

@@ -459,12 +459,17 @@ impl Tensors {
         self.float(format!("{prefix}norm_query.weight"), &[width]);
         self.float(format!("{prefix}norm_conv.weight"), &[width]);
         self.float(format!("{prefix}conv1d.weight"), &[width, 1, config.ngram_kernel]);
+        self.ngram_hash(config, layer);
+    }
+
+    /// The hash of that n-gram embedding, with its table apart.
+    fn ngram_hash(&mut self, config: &Config, layer: &str) {
         let [multipliers, sizes, offsets] = hash_names(config.layout, layer);
         self.push(multipliers, Kind::Int, &[config.ngram_size]);
         self.push(sizes, Kind::Int, &[config.ngram_heads]);
         self.push(offsets, Kind::Int, &[config.ngram_heads]);
         let table = table_prefix(layer);
-        let row = embed / config.ngram_heads;
+        let row = config.ngram_embed_dim / config.ngram_heads;
         if config.layout == Layout::Exl3 {
             self.float(format!("{table}head_bias"), &[config.ngram_heads, row]);
         }
@@ -967,6 +972,59 @@ impl CheckpointSource {
         tensors
     }
 
+    /// The hash of the n-gram embedding of layer `index`, with its table, or `None` if the layer has no n-gram
+    /// embedding.
+    /// It is the same as that of the layer, and reads none of the layer's other tensors.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the read, or a [`SourceError::Part`] if the values do not make a hash.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` is not below the number of layers.
+    pub fn ngram_hash(&self, index: usize) -> Result<Option<NgramHash<CheckpointRows>>, SourceError> {
+        if !self.config.layers[index].ngram {
+            return Ok(None);
+        }
+        let layer = layer_prefix(index);
+        let mut tensors = Tensors::empty();
+        tensors.ngram_hash(&self.config, &layer);
+        let bytes = read(&self.checkpoint, &tensors.list)?.wait()?;
+        let mut values = Values::new(&self.checkpoint, &tensors.list, &bytes);
+        self.hash(&layer, &mut values).map(Some)
+    }
+
+    /// Makes the hash of the n-gram embedding of the layer whose names start with `layer`.
+    fn hash(&self, layer: &str, values: &mut Values) -> Result<NgramHash<CheckpointRows>, SourceError> {
+        let config = &self.config;
+        let table = table_prefix(layer);
+        let names: Vec<String> = (0..config.ngram_parts)
+            .map(|part| part_name(config.layout, &table, part))
+            .collect();
+        let [multipliers, sizes, offsets] = hash_names(config.layout, layer);
+        let offsets: Array1<i64> = values.i64s(&offsets);
+        let row = config.ngram_embed_dim / config.ngram_heads;
+        let codec = match config.layout {
+            Layout::Published => RowCodec::Plain,
+            Layout::Exl3 => {
+                let words = checked(&self.checkpoint, &names[0]).shape()[1];
+                RowCodec::Ngram(NgramRows {
+                    rings: Rings::new(row, words).expect("the checkpoint was checked"),
+                    bias: values.f32s(&format!("{table}head_bias")),
+                    offsets: offsets.to_vec(),
+                })
+            }
+        };
+        let hash = NgramHashWeights {
+            multipliers: values.i64s(&multipliers),
+            sizes: values.i64s(&sizes),
+            offsets,
+            table: CheckpointRows::new(&self.checkpoint, &names, row, codec),
+        };
+        NgramHash::new(hash, config.end_of_sequence).map_err(|error| part(&format!("{layer}ple."), error))
+    }
+
     /// Makes layer `index` from the bytes of its tensors.
     fn make(&self, index: usize, bytes: &SpanBytes) -> Result<Layer<CheckpointRows>, SourceError> {
         let config = &self.config;
@@ -977,31 +1035,7 @@ impl CheckpointSource {
 
         let ngram = if kind.ngram {
             let prefix = format!("{layer}ple.");
-            let table = table_prefix(&layer);
-            let names: Vec<String> = (0..config.ngram_parts)
-                .map(|part| part_name(config.layout, &table, part))
-                .collect();
-            let [multipliers, sizes, offsets] = hash_names(config.layout, &layer);
-            let offsets: Array1<i64> = values.i64s(&offsets);
-            let row = config.ngram_embed_dim / config.ngram_heads;
-            let codec = match config.layout {
-                Layout::Published => RowCodec::Plain,
-                Layout::Exl3 => {
-                    let words = checked(&self.checkpoint, &names[0]).shape()[1];
-                    RowCodec::Ngram(NgramRows {
-                        rings: Rings::new(row, words).expect("the checkpoint was checked"),
-                        bias: values.f32s(&format!("{table}head_bias")),
-                        offsets: offsets.to_vec(),
-                    })
-                }
-            };
-            let hash = NgramHashWeights {
-                multipliers: values.i64s(&multipliers),
-                sizes: values.i64s(&sizes),
-                offsets,
-                table: CheckpointRows::new(&self.checkpoint, &names, row, codec),
-            };
-            let hash = NgramHash::new(hash, config.end_of_sequence).map_err(|error| part(&prefix, error))?;
+            let hash = self.hash(&layer, &mut values)?;
             let weights = NgramLayerWeights {
                 key: values.f32s(&format!("{prefix}key_proj.weight")),
                 value: values.f32s(&format!("{prefix}value_proj.weight")),

@@ -24,9 +24,9 @@ yet (see the plan).
 
 ## Plan
 
-The runtime and kernels first ran GLM-5.3-Flash in a separate engine. To run Qwen4 here, the runtime needs to accept
-kernels from a model crate. The Qwen4 crate then needs a GPU graph and kernels for its operations, each checked against
-the CPU reference.
+The runtime and kernels first ran GLM-5.3-Flash in a separate engine. The kernels of Qwen4's operations are here too,
+each checked against the CPU reference. The graph that puts them together is next: `crates/qwen4-gpu` has the weights of
+an EXL3 pack on the GPU, the states of a text and the output head, and its layers follow.
 
 The CPU reference follows the published model description and configuration. Hugging Face transformers is used
 only as a test oracle: it supplies outputs for small random models. The MTP layer waits for a reference
@@ -41,6 +41,7 @@ implementation that runs it. A GGUF loader and a Rust converter for EXL3, the qu
 | `crates/loader`    | `inspiral-loader`: reads safetensors checkpoints (headers, tensors and rows)      |
 | `crates/mix`       | `inspiral-mix`: writes a pack in which some experts have more bits                |
 | `crates/qwen4`     | `inspiral-qwen4`: the CPU reference for Qwen4                                     |
+| `crates/qwen4-gpu` | `inspiral-qwen4-gpu`: Qwen4 on the GPU: weights, states and output head so far    |
 | `crates/replay`    | `inspiral-replay`: runs token sequences with experts of two precisions            |
 | `crates/runtime`   | `inspiral-runtime`: the GPU runtime: recorder, plans, executor, memory, libraries |
 | `crates/tokenizer` | `inspiral-tokenizer`: the tokenizer of Qwen4                                      |
@@ -147,6 +148,15 @@ directory when they are needed. This test shows which libraries a system gives, 
 
 ```sh
 cargo test --manifest-path crates/runtime/Cargo.toml open_finds_the_installed_rocm -- --ignored --nocapture
+```
+
+`crates/qwen4-gpu` builds on the runtime, so it is outside the workspace for the same reason and needs the same. Its
+tests write a small EXL3 pack and read each tensor back from a backend in host memory:
+
+```sh
+cargo fmt --manifest-path crates/qwen4-gpu/Cargo.toml --check
+cargo clippy --manifest-path crates/qwen4-gpu/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path crates/qwen4-gpu/Cargo.toml
 ```
 
 ## License

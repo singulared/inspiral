@@ -42,6 +42,11 @@ impl Rope {
         2 * self.rates.len()
     }
 
+    /// The rate of each pair: its angle at position 1.
+    pub fn rates(&self) -> &[f32] {
+        &self.rates
+    }
+
     /// Rotates the first [`Rope::dims`] values of `values` for a token at `position`.
     ///
     /// # Panics
@@ -71,6 +76,7 @@ mod tests {
         // Two pairs with rates 1 and 1/4, in a vector of five values.
         let rope = Rope::new(2, 16.0);
         assert_eq!(rope.dims(), 4);
+        assert_eq!(rope.rates(), [1.0, 0.25]);
         let mut values = [1.0, 1.0, 0.0, 0.0, 7.0];
         rope.rotate(&mut values, 2);
         let expected = [2.0f32.cos(), 0.5f32.cos(), 2.0f32.sin(), 0.5f32.sin(), 7.0];

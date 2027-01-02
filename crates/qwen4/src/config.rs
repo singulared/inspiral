@@ -511,6 +511,11 @@ impl Config {
         self.top_k
     }
 
+    /// The largest size of an n-gram of the n-gram embedding (`ngram_size`).
+    pub fn ngram_size(&self) -> usize {
+        self.ngram_size
+    }
+
     /// The epsilon of the normalisations (`rms_norm_eps`), which the sparse attention takes on its own.
     pub fn norm_eps(&self) -> f32 {
         self.norm_eps
