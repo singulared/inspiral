@@ -50,7 +50,7 @@ pub use moe::{moe_combine, moe_combine_gated, moe_router, softmax_router};
 pub use ngram::ngram_embedding;
 pub use norm::{l2_norm, layer_norm, rms_norm};
 pub use residual::gated_residual;
-pub use sparse::{block_scores, rms_norm_rope, rows_mean, sparse_attn_kv};
+pub use sparse::{block_scores, rms_norm_rope, rows_mean, sparse_attn_kv, sparse_attn_kv_fold, sparse_attn_kv_part};
 
 /// Kernels compiled with LLVM's launch bound `"amdgpu-flat-work-group-size"="1,<block>"` (the runtime's build.rs adds
 /// it to the IR and codegens through the toolchain's llc): Rust has no attribute for it, and without it LLVM plans

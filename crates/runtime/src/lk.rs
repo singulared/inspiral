@@ -101,6 +101,7 @@ pub enum Lk {
     /// the best `k` of a slot's `blocks`, the queries scored in groups or each alone
     BlockChoice { k: u32, blocks: u32, grouped: bool },
     SparseAttnKv,
+    SparseAttnKvSplit,
     KdaWin { entries: u32 },
     /// `variant` other than 0 is a test's mutant
     KdaScan { entries: u32, layer: u32, variant: u32 },
@@ -206,6 +207,7 @@ impl Lk {
             Lk::RowsMean => lower!(rows_mean),
             Lk::BlockChoice { .. } => lower!(block_choice),
             Lk::SparseAttnKv => lower!(sparse_attn_kv),
+            Lk::SparseAttnKvSplit => lower!(sparse_attn_kv_split),
             Lk::KdaWin { .. } => lower!(kda_win),
             Lk::KdaScan { .. } => lower!(kda_scan),
             Lk::KdaPut { .. } => lower!(kda_put),
@@ -255,7 +257,7 @@ impl Lk {
             | Lk::Mmv | Lk::Widen | Lk::Cont | Lk::ConcatRows | Lk::IndexerPool | Lk::KdaConvWin | Lk::KdaConv
             | Lk::HcPost | Lk::MoeCombine | Lk::DenseGemm | Lk::Spread | Lk::GatedResidualUp
             | Lk::GatedResidualWrite | Lk::GatedResidualWide | Lk::GatedResidualLow
-            | Lk::GatedResidualGates | Lk::RowsMean | Lk::SparseAttnKv | Lk::SoftmaxRouter
+            | Lk::GatedResidualGates | Lk::RowsMean | Lk::SparseAttnKv | Lk::SparseAttnKvSplit | Lk::SoftmaxRouter
             | Lk::MoeCombineGated => [0; PARAMS],
         }
     }
@@ -336,7 +338,8 @@ mod tests {
             Lk::SparseAttnWmma { scale: 0.05, layer: 3 }, Lk::SparseAttnSplit { scale: 0.06, layer: 4 },
             Lk::RmsNormRope { eps: 6e-6 }, Lk::RowsMean,
             Lk::BlockChoice { k: 512, blocks: 8192, grouped: true },
-            Lk::BlockChoice { k: 1, blocks: 2, grouped: false }, Lk::SparseAttnKv, Lk::KdaWin { entries: 6 },
+            Lk::BlockChoice { k: 1, blocks: 2, grouped: false }, Lk::SparseAttnKv, Lk::SparseAttnKvSplit,
+            Lk::KdaWin { entries: 6 },
             Lk::KdaScan { entries: 3, layer: 44, variant: 2 },
             Lk::KdaPut { entries: 5, state_len: 16384, restore: true },
             Lk::KdaPut { entries: 1, state_len: 32768, restore: false }, Lk::LidWmma(lid(true)), Lk::Lid(lid(false)),
@@ -398,7 +401,7 @@ mod tests {
             | Lk::Mmv | Lk::Widen | Lk::Cont | Lk::ConcatRows | Lk::IndexerPool | Lk::KdaConvWin | Lk::KdaConv
             | Lk::HcPost | Lk::MoeCombine | Lk::DenseGemm | Lk::Spread | Lk::GatedResidualUp
             | Lk::GatedResidualWrite | Lk::GatedResidualWide | Lk::GatedResidualLow
-            | Lk::GatedResidualGates | Lk::RowsMean | Lk::SparseAttnKv | Lk::SoftmaxRouter
+            | Lk::GatedResidualGates | Lk::RowsMean | Lk::SparseAttnKv | Lk::SparseAttnKvSplit | Lk::SoftmaxRouter
             | Lk::MoeCombineGated => (*lk, 0),
         }
     }

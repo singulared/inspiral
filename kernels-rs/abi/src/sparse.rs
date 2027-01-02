@@ -76,3 +76,38 @@ pub mod sparse_attn_kv {
     // a key head has a thread for each value of a head
     const _: () = assert!(HEAD_DIM <= PARTS * 32 && LDS_BYTES <= 65_536);
 }
+
+/// `sparse_attn_kv_part(q, k, v, cells, mask, part, n_sel, pieces)`: a piece of a token's `sparse_attn_kv`, for few
+/// tokens, where one block a token leaves most of the GPU idle. Block (p, t) has the cells p · PIECE .. + PIECE of
+/// token t for all heads, in the same way as that kernel's block has all cells; q, k, v, cells and mask are as there,
+/// and a cell whose mask is −inf is not read. `sparse_attn_kv_fold` puts the `pieces` parts of a token together.
+///
+/// The cut is part of the result's bits, and so is the STEP of the fold: another PIECE or STEP gives other bits from
+/// the same inputs. Nothing else in a launch changes the bits of a token: they are the same alone and beside others.
+///
+/// A part is PART floats, `part[t][p]`: the sums of p_c · v_c, `[HEADS][HEAD_DIM]`, with p_c = exp(score − largest) for
+/// the head's largest score in the piece, and then `[HEADS][2]`: that score, and the sum of the p_c. They are −inf and
+/// 0 in a piece without a cell, whose sums are 0, and in one whose scores are all a NaN, whose sums are NaN too.
+pub mod sparse_attn_kv_part {
+    use crate::sparse::sparse_attn_kv::{self as whole, HEADS, HEAD_DIM};
+
+    pub const NAME: &[u8] = b"sparse_attn_kv_part\0";
+    pub const BLOCK: u32 = whole::BLOCK;
+    pub const LDS_BYTES: u32 = whole::LDS_BYTES;
+    /// the cells of a block: 10 pieces at the 2,051 cells of the model
+    pub const PIECE: usize = 224;
+    pub const PART: usize = HEADS * HEAD_DIM + HEADS * 2;
+}
+
+/// `sparse_attn_kv_fold(part, gate, out, pieces, s_head, s_row)`: the parts of `sparse_attn_kv_part` put together in
+/// the order of the pieces, divided by the sum of their weights and times the sigmoid of the gate, which has the
+/// strides of `sparse_attn_kv`'s: that kernel's out. Block (h, t) has head h of token t, and a thread one value of it.
+pub mod sparse_attn_kv_fold {
+    use crate::sparse::sparse_attn_kv::HEAD_DIM;
+
+    pub const NAME: &[u8] = b"sparse_attn_kv_fold\0";
+    pub const BLOCK: u32 = HEAD_DIM as u32;
+    pub const LDS_BYTES: u32 = 0;
+    /// the parts that a thread reads at once
+    pub const STEP: usize = 4;
+}

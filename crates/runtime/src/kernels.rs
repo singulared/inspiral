@@ -1202,6 +1202,34 @@ pub fn sparse_attn_kv(q: *const f32, gate: *const f32, k: *const u16, v: *const 
     Dispatch::new(KernelId::sparse_attn_kv, geom, &args, "sparse_attn_kv")
 }
 
+/// Floats `sparse_attn_kv_split` needs in `part`.
+pub fn sparse_attn_kv_part_floats(n_sel: u32, n_tok: u32) -> usize {
+    use abi::sparse_attn_kv_part::{PART, PIECE};
+    scratch(&[n_tok, n_sel.div_ceil(PIECE as u32), PART as u32])
+}
+
+/// `sparse_attn_kv` for a few tokens, each token's cells split over several blocks: the pieces' sums to `part`, then
+/// those put together (see `abi::sparse_attn_kv_part` and `abi::sparse_attn_kv_fold`). `strides` are as there.
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_attn_kv_split(q: *const f32, gate: *const f32, k: *const u16, v: *const u16, cells: *const i32,
+                            mask: *const f32, part: *mut f32, out: *mut f32, n_sel: u32, n_tok: u32,
+                            strides: [u32; 2]) -> Result<Dispatches<2>, String> {
+    use abi::sparse_attn_kv_part::{BLOCK, LDS_BYTES, PIECE};
+    if n_sel == 0 || n_tok == 0 { return Err(format!("sparse_attn_kv_split: {n_tok} tokens over {n_sel} cells")); }
+    let pieces = n_sel.div_ceil(PIECE as u32);
+    let geom = Geom { grid: [pieces, n_tok, 1], block: BLOCK, lds: LDS_BYTES };
+    let args = k::sparse_attn_kv_part::Args { q: In(q), k: In(k.cast()), v: In(v.cast()), cells: In(cells),
+                                              mask: In(mask), part: Out(part), n_sel, pieces };
+    let mut ds = Dispatches::new();
+    ds.add(KernelId::sparse_attn_kv_part, geom, &args, "sparse_attn_kv_part")?;
+    let geom = Geom { grid: [abi::sparse_attn_kv::HEADS as u32, n_tok, 1], block: abi::sparse_attn_kv_fold::BLOCK,
+                      lds: abi::sparse_attn_kv_fold::LDS_BYTES };
+    let [s_head, s_row] = strides;
+    let args = k::sparse_attn_kv_fold::Args { part: In(part), gate: In(gate), out: Out(out), pieces, s_head, s_row };
+    ds.add(KernelId::sparse_attn_kv_fold, geom, &args, "sparse_attn_kv_fold")?;
+    Ok(ds)
+}
+
 /// The masked softmax (see `abi::softmax_rows`): `rows` rows of `ncols`, row r with mask row r / per_mask.
 #[allow(clippy::too_many_arguments)]
 pub fn softmax_rows(x: *const f32, mask: *const f32, y: *mut f32, rows: u32, ncols: u32, per_mask: u32,

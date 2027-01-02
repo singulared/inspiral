@@ -584,6 +584,13 @@ pub fn sparse_attn_kv(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String
                                              [step(gate, 1)?, step(gate, 2)?]))
 }
 
+pub fn sparse_attn_kv_split(sink: Sink, d: &T, s: &[T], _: &[u8]) -> Result<(), String> {
+    let (gate, cells) = (&s[1], &s[4]);
+    lower_into(sink, kernels::sparse_attn_kv_split(s[0].f32(), gate.f32(), s[2].u16(), s[3].u16(), cells.i32(),
+                                                   s[5].f32(), s[6].f32_mut(), d.f32_mut(), fits(cells.ne[0])?,
+                                                   fits(cells.ne[1])?, [step(gate, 1)?, step(gate, 2)?]))
+}
+
 pub fn kda_win(sink: Sink, d: &T, s: &[T], p: &[u8]) -> Result<(), String> {
     lower_into(sink, kernels::kda_win(d.f32_mut(), s[0].f32(), s[1].f32(), s[2].i32(), fits(d.ne[2])?, fits(d.ne[1])?,
                                       fits(d.ne[0])?, word(p, 0)))
@@ -710,12 +717,12 @@ mod tests {
 
     use super::readers::launches;
 
-    /// The launches of this file, each a `pub fn` over a sink, an output, its sources and its params: 72, no name twice
+    /// The launches of this file, each a `pub fn` over a sink, an output, its sources and its params: 73, no name twice
     /// (a tape names a launch by it)
     #[test]
     fn every_launch_is_named_once() {
         let all = launches();
-        assert_eq!((all.len(), all.iter().collect::<BTreeSet<_>>().len()), (72, 72));
+        assert_eq!((all.len(), all.iter().collect::<BTreeSet<_>>().len()), (73, 73));
     }
 }
 
@@ -770,7 +777,8 @@ mod lk {
     use super::norm::{l2_norm, l2_norm_add_eps, layer_norm, rms_norm, rms_norm_gate, rms_norm_pair};
     use super::residual::{gated_residual_mix, gated_residual_mix_blas, gated_residual_read, gated_residual_read_blas,
                           gated_residual_write, spread, stream_rows, Branches, GatedResidual, Mixer};
-    use super::sparse::{block_choice, chosen_cells, rms_norm_rope, rows_mean, sparse_attn_kv, Choice, Chosen, NormRope};
+    use super::sparse::{block_choice, chosen_cells, rms_norm_rope, rows_mean, sparse_attn_kv, sparse_attn_kv_split,
+                        Choice, Chosen, NormRope};
     use super::weights::{Exl3Dims, Exl3Matrix, Exl3Stack};
     use crate::SOURCES;
     use crate::exec::{Op as TapeOp, Step, NONE};
@@ -2309,13 +2317,23 @@ mod lk {
                    line: "sel_expand p=0100000004 d=F32[2051,1027,1,1][4,8204,8425508,8425508] s0=sel s1=cells s2=ends \
                           s3=tail s4=tail_pos s5=pos v=- n=sel_mask" },
             Case { what: "sparse_attn_kv", run: Run::Here, lks: &[Lk::SparseAttnKv], decl: NEW,
-                   call: |b| unsafe { attend(b, 3, 40, 24, 160) },
+                   call: |b| unsafe { attend(b, 3, 40, 24, 160, sparse_attn_kv) },
                    line: "sparse_attn_kv p=- d=F32[256,16,3,1][4,1024,16384,49152] s0=q s1=gate s2=k s3=v s4=chosen \
                           s5=mask v=- n=sparse_attn_kv" },
             Case { what: "sparse_attn_kv at the model's size", run: Run::Here, lks: &[Lk::SparseAttnKv], decl: NEW,
-                   call: |b| unsafe { attend(b, 1027, 32768, 512, 1 << 20) },
+                   call: |b| unsafe { attend(b, 1027, 32768, 512, 1 << 20, sparse_attn_kv) },
                    line: "sparse_attn_kv p=- d=F32[256,16,1027,1][4,1024,16384,16826368] s0=q s1=gate s2=k s3=v \
                           s4=chosen s5=mask v=- n=sparse_attn_kv" },
+            Case { what: "sparse_attn_kv_split, one piece", run: Run::Here, lks: &[Lk::SparseAttnKvSplit],
+                   decl: Decl { eff: &[(6, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { attend(b, 3, 40, 24, 160, sparse_attn_kv_split) },
+                   line: "sparse_attn_kv_split p=- d=F32[256,16,3,1][4,1024,16384,49152] s0=q s1=gate s2=k s3=v \
+                          s4=chosen s5=mask s6=leaf:F32[12384,1,1,1] v=- n=sparse_attn_kv_split" },
+            Case { what: "sparse_attn_kv_split of a step of the model", run: Run::Here, lks: &[Lk::SparseAttnKvSplit],
+                   decl: Decl { eff: &[(6, Eff::Scratch)], ..NEW },
+                   call: |b| unsafe { attend(b, 1, 32768, 512, 1 << 20, sparse_attn_kv_split) },
+                   line: "sparse_attn_kv_split p=- d=F32[256,16,1,1][4,1024,16384,16384] s0=q s1=gate s2=k s3=v \
+                          s4=chosen s5=mask s6=leaf:F32[41280,1,1,1] v=- n=sparse_attn_kv_split" },
             Case { what: "softmax_router, one token", run: Run::Here, lks: &[Lk::SoftmaxRouter],
                    decl: Decl { eff: &[(1, Eff::Out)], ..NEW },
                    call: |b| {
@@ -2558,9 +2576,13 @@ mod lk {
         chosen_cells(&b.r, &choice, cells, ends, base, tail, tail_pos)
     }
 
+    /// `sparse_attn_kv` or its split form
+    type Attention = unsafe fn(&Rec, Tn, Tn, Tn, Tn, &Chosen) -> Result<Tn, String>;
+
     /// Qwen4's attention of `t` tokens over the cells of the best k of `blocks`, its caches of `rows`, q and its gate
     /// side by side
-    unsafe fn attend(b: &mut Tensors, t: i64, blocks: i64, k: u32, rows: i64) -> Result<Tn, String> {
+    unsafe fn attend(b: &mut Tensors, t: i64, blocks: i64, k: u32, rows: i64, attention: Attention)
+                     -> Result<Tn, String> {
         let chosen = chosen(b, t, blocks, k, false)?;
         b.label("chosen", chosen.cells());
         b.label("mask", chosen.mask());
@@ -2568,7 +2590,7 @@ mod lk {
         let gate = b.r.view_4d(qg, [256, 16, t, 1], [2048, 32768, 32768 * t as usize], 1024)?;
         b.label("gate", gate);
         let (k, v) = (b.t("k", F16, &[512, rows]), b.t("v", F16, &[512, rows]));
-        sparse_attn_kv(&b.r, q, gate, k, v, &chosen)
+        attention(&b.r, q, gate, k, v, &chosen)
     }
 
     /// A stream of `rows` tokens of 4 branches of `d`, and the n-gram embedding's weights
@@ -2830,6 +2852,10 @@ mod lk {
                 eff[4] = Eff::Scratch;
                 (Out::New, DstEff::Full)
             }
+            ("sparse_attn_kv_split", _) => {
+                eff[6] = Eff::Scratch;
+                (Out::New, DstEff::Full)
+            }
             (_, Lk::KdaWin { .. }) => (Out::New, DstEff::Part),
             (_, Lk::BlockChoice { .. }) => {
                 eff[3] = Eff::Scratch;
@@ -2956,7 +2982,7 @@ mod lk {
     /// shown to be enough, each of those listed here with its proof beside its launch
     #[test]
     fn the_unchecked_indices_have_their_rules() {
-        let rules: [(&str, &str); 20] = [
+        let rules: [(&str, &str); 21] = [
             ("embed_q8", "In every run, each of `ids` is a row of `table`: 0 <= id < vocab."),
             ("gather_rows", "In every run, each of `idx` is a row of `x`: 0 <= idx < n."),
             ("set_rows", "In every run, each of `idx` is a row of `a`: 0 <= idx < a's dim 1."),
@@ -2996,6 +3022,8 @@ mod lk {
                                 the cache's rows."),
             ("sparse_attn_kv", "In every run, each of the cells of `chosen` whose mask is not −inf is a row of `k` and \
                                   `v`: 0 <= cell < their dim 1."),
+            ("sparse_attn_kv_split", "In every run, each of the cells of `chosen` whose mask is not −inf is a row of \
+                                        `k` and `v`: 0 <= cell < their dim 1."),
         ];
         let safe = ["add", "scale", "mmv", "softmax_rows", "swiglu", "rms_norm", "rms_norm_gate", "l2_norm",
                     "l2_norm_add_eps", "layer_norm", "rms_norm_pair", "to_f16", "copy", "cast", "widen", "cont",
@@ -3021,7 +3049,7 @@ mod lk {
                 doc.clear();
             }
         }
-        assert_eq!(builders, 75, "the builders read");
+        assert_eq!(builders, 76, "the builders read");
         assert_eq!(proved, safe, "the safe ones");
         assert_eq!(found.iter().map(|(f, _)| *f).collect::<Vec<_>>(), rules.map(|(f, _)| f), "who has a rule");
         for ((f, rule), (_, said)) in found.iter().zip(rules) {
@@ -4831,6 +4859,32 @@ mod lk {
         assert_eq!(kernels::sparse_attn_part_floats(u32::MAX, u32::MAX), usize::MAX, "past a usize");
     }
 
+    /// Qwen4's split attention: a block for each piece of a token's cells, the last one's too, then a block for each
+    /// head, the two launches over the same scratch, which has room for all pieces
+    #[test]
+    fn a_split_attention_of_qwen4_has_all_cells() {
+        let at = |k: usize| without_provenance_mut::<f32>(k * 4096);
+        let half = |k: usize| without_provenance_mut::<u16>(k * 4096);
+        let split = |n_sel, n_tok| kernels::sparse_attn_kv_split(at(1), at(2), half(3), half(4),
+                                                                 without_provenance_mut(5 * 4096), at(6), at(7), at(8),
+                                                                 n_sel, n_tok, [512, 8192]);
+        for (n_sel, n_tok, pieces) in [(1, 1, 1), (224, 2, 1), (225, 2, 2), (448, 1, 2), (2051, 8, 10), (2241, 3, 11)] {
+            let ds = split(n_sel, n_tok).expect("the launches");
+            let [part, fold] = [0, 1].map(|k| Step::Kernel(ds[k]).text());
+            assert_eq!(part, format!("sparse_attn_kv_part grid {pieces}x{n_tok}x1 block 1024 lds 34816 q=0x1000 \
+                                      k=0x3000 v=0x4000 cells=0x5000 mask=0x6000 part=0x7000 n_sel={n_sel:#x} \
+                                      pieces={pieces:#x}"));
+            assert_eq!(fold, format!("sparse_attn_kv_fold grid 16x{n_tok}x1 block 256 lds 0 part=0x7000 gate=0x2000 \
+                                      out=0x8000 pieces={pieces:#x} s_head=0x200 s_row=0x2000"));
+            let floats = kernels::sparse_attn_kv_part_floats(n_sel, n_tok);
+            assert_eq!(floats, (pieces * n_tok) as usize * (16 * 256 + 16 * 2), "{n_sel} {n_tok}");
+        }
+        for (n_sel, n_tok) in [(0, 1), (2051, 0)] {
+            assert!(split(n_sel, n_tok).is_err_and(|e| e.starts_with("sparse_attn_kv_split: ")), "{n_sel} {n_tok}");
+        }
+        assert_eq!(kernels::sparse_attn_kv_part_floats(u32::MAX, u32::MAX), usize::MAX, "past a usize");
+    }
+
     /// The blocks that a choice is of are at least its k, which is at most 512, and no more than the cache has or the
     /// cells have, and its cache begins where the kernel can read 16 values at once; the values of a mean are a u32;
     /// and the epsilon and the pairs of a norm's rotation
@@ -4894,12 +4948,18 @@ mod lk {
             let (q, k) = (leaf(r, F32, &[256, 16]), leaf(r, F16, &[512, 36]));
             unsafe { sparse_attn_kv(r, q, q, k, k, c) }.map(|_| ())
         };
+        let split = |r: &Rec, c: &Chosen| {
+            let (q, k) = (leaf(r, F32, &[256, 16]), leaf(r, F16, &[512, 36]));
+            unsafe { sparse_attn_kv_split(r, q, q, k, k, c) }.map(|_| ())
+        };
         let (a, b) = (Rec::new(), Rec::new());
         let chosen = |r: &Rec| cells(r, &choice(r)).expect("cells");
         assert_eq!((turn(&a, &w(&a)), attend(&a, &chosen(&a))), (Ok(()), Ok(())));
+        assert_eq!(split(&a, &chosen(&a)), Ok(()));
         assert_eq!(turn(&a, &w(&b)), Err(refused("rms_norm_rope")));
         assert_eq!(cells(&a, &choice(&b)).map(|_| ()), Err(refused("chosen_cells")));
         assert_eq!(attend(&a, &chosen(&b)), Err(refused("sparse_attn_kv")));
+        assert_eq!(split(&a, &chosen(&b)), Err(refused("sparse_attn_kv_split")));
         // after a clear, with as many tensors at the same places as before it
         let (before, of, at) = (w(&a), choice(&a), chosen(&a));
         a.clear();
@@ -4907,6 +4967,7 @@ mod lk {
         assert_eq!(turn(&a, &before), Err(refused("rms_norm_rope")));
         assert_eq!(cells(&a, &of).map(|_| ()), Err(refused("chosen_cells")));
         assert_eq!(attend(&a, &at), Err(refused("sparse_attn_kv")));
+        assert_eq!(split(&a, &at), Err(refused("sparse_attn_kv_split")));
     }
 
     /// A table of shared experts is of the recording it was made in, and the product through it takes an input for each
@@ -5206,20 +5267,26 @@ mod lk {
         // SAFETY: nothing runs it
         let y = unsafe { sparse_attn_kv(&b.r, q, gate, k, v, &chosen) }.expect("the attention");
         b.r.sink(y);
+        // the other form of it, over the same
+        // SAFETY: nothing runs it
+        let y = unsafe { sparse_attn_kv_split(&b.r, q, gate, k, v, &chosen) }.expect("the attention");
+        b.r.sink(y);
         let mut p = Planned::default();
         b.r.finish(None, &mut p).expect("a plan");
         let ops = &p.tape().ops;
         let names: Vec<&str> = ops.iter().map(|op| op.lk.name()).collect();
         assert_eq!(names, ["rms_norm_rope", "rms_norm_rope", "set_rows", "set_rows", "rms_norm_rope", "set_rows",
                            "rows_mean", "rms_norm_rope", "set_rows", "block_choice", "sel_expand", "sel_expand",
-                           "sparse_attn_kv"]);
+                           "sparse_attn_kv", "sparse_attn_kv_split"]);
         let lines: Vec<String> = (0..ops.len()).flat_map(|op| p.tape().step_lines(op)).collect();
         for (i, fields) in [(0, "16x9x1 ncols=0x100 nheads=0x10 pairs=0x20 s_head=0x200 s_row=0x2000"),
                             (1, "2x9x1 nheads=0x2 s_head=0x100 s_row=0x200"),
                             (4, "4x9x1 ncols=0x80 nheads=0x4 s_head=0x80 s_row=0x280"), (6, "1x1x1 row=0x80 n=0x100"),
                             (7, "1x2x1 nheads=0x1 s_row=0x80"), (9, "8x9x1 p=0x400 t=0x9 nq=0x1"),
                             (10, "9x1x1 p=0x400 k=0x200"), (11, "9x9x1 select_k=0x200"), (12, "9x9x1 select_k=0x200"),
-                            (13, "9x1x1 n_sel=0x803 s_head=0x200 s_row=0x2000")] {
+                            (13, "9x1x1 n_sel=0x803 s_head=0x200 s_row=0x2000"),
+                            (14, "10x9x1 n_sel=0x803 pieces=0xa"),
+                            (15, "16x9x1 pieces=0xa s_head=0x200 s_row=0x2000")] {
             let words: Vec<&str> = lines[i].split(' ').collect();
             assert!(fields.split(' ').all(|f| words.contains(&f)), "{fields}: {}", lines[i]);
         }
@@ -5227,8 +5294,8 @@ mod lk {
         // that are views of one are not seen here
         let maker = |j: u32| ops.iter().position(|op| op.dst == j);
         let made: Vec<Vec<usize>> = ops.iter().map(|op| op.srcs.iter().filter_map(|&j| maker(j)).collect()).collect();
-        let want: [&[usize]; 13] = [&[], &[], &[], &[], &[], &[], &[5], &[], &[], &[4, 8], &[9], &[9],
-                                    &[0, 2, 3, 10, 11]];
+        let want: [&[usize]; 14] = [&[], &[], &[], &[], &[], &[], &[5], &[], &[], &[4, 8], &[9], &[9],
+                                    &[0, 2, 3, 10, 11], &[0, 2, 3, 10, 11]];
         assert_eq!(made, want);
     }
 
@@ -5301,6 +5368,11 @@ mod lk {
             let chosen = chosen_cells(r, &choice, t[4], t[5], Some(t[6]), t[7], t[8])?;
             sparse_attn_kv(r, t[9], t[10], t[11], t[12], &chosen)
         };
+        let attention_split: Call = |r, t| unsafe {
+            let choice = block_choice(r, t[0], t[1], t[2], t[3], 40, 24)?;
+            let chosen = chosen_cells(r, &choice, t[4], t[5], Some(t[6]), t[7], t[8])?;
+            sparse_attn_kv_split(r, t[9], t[10], t[11], t[12], &chosen)
+        };
         // the logits of 5 tokens in rows of 257, the outputs of 4 experts for each, the shared expert's and its gates
         let routed = [(F32, [256, 5, 1, 1], Rows([1028, 5140, 5140])), plain(F32, [16, 4, 5, 1]),
                       plain(F32, [16, 5, 1, 1]), (F32, [1, 5, 1, 1], Rows([1028, 5140, 5140]))];
@@ -5357,7 +5429,12 @@ mod lk {
             all.push((k, (of, ne, Steps([2 * size, 1 << 12, 1 << 18]))));
             all
         }
-        let tables: [Table; 48] = [
+        // q, the gate, k and v of both forms of the attention; the gate may lie at any strides
+        let not_attended: Vec<_> = [others(9, F16), others(10, F16), others(11, F32), others(12, F32)].concat()
+            .into_iter().filter(|&(k, (ty, ne, how))| {
+                k != 10 || ty != F32 || ne != sparse[10].1 || matches!(how, Steps(_))
+            }).chain([(10, plain(I32, sparse[10].1))]).collect();
+        let tables: [Table; 49] = [
             ("exl3::exl3_share: ", |r, t| exl3_share(r, t[0]).map(|shared| shared.table()), &[slots],
              &[(0, plain(F32, slots.1)), (0, plain(I16, slots.1)), (0, plain(I32, [0, 3, 1, 1])),
                (0, plain(I32, [8, 0, 1, 1])), (0, plain(I32, [8, 33, 1, 1])), (0, plain(I32, [257, 1, 1, 1])),
@@ -5511,11 +5588,8 @@ mod lk {
             ("sparse::chosen_cells: ", attention, &sparse,
              &[others(4, F32), others(5, I32), others(6, I32), others(7, F32), others(8, I32),
                vec![(4, plain(I32, [4, 39, 1, 1])), (4, plain(I32, [2, 79, 1, 1]))]].concat()),
-            ("sparse::sparse_attn_kv: ", attention, &sparse,
-             &[others(9, F16), others(10, F16), others(11, F32), others(12, F32)].concat().into_iter()
-                 // the gate may lie at any strides
-                 .filter(|&(k, (ty, ne, how))| k != 10 || ty != F32 || ne != sparse[10].1 || matches!(how, Steps(_)))
-                 .collect::<Vec<_>>()),
+            ("sparse::sparse_attn_kv: ", attention, &sparse, &not_attended),
+            ("sparse::sparse_attn_kv_split: ", attention_split, &sparse, &not_attended),
             ("dsa::sparse_attn_split: ", |r, t| unsafe { sparse_attn_split(r, t[0], t[1], t[2], t[3], 0.5, 0) }, &split,
              &[near(0, split[0], F16), near(1, split[1], F32), near(2, split[2], F32), near(3, split[3], I32),
                vec![(1, plain(F16, [512, 0, 1, 1])), (2, plain(I32, [0, 5, 1, 1])), (2, plain(I32, [29, 5, 1, 1])),
@@ -5561,6 +5635,17 @@ mod lk {
                 let got = made(Some((k, (ty, ne, how))));
                 let at = || format!("{what}tensor {k} {ty:?} {ne:?} {how:?}: {got:?}");
                 assert!(got.as_ref().is_err_and(|e| e.starts_with(what)), "{}", at());
+            }
+        }
+        // caches that fit one another and not the attention
+        for (what, call) in [("sparse::sparse_attn_kv: ", attention),
+                             ("sparse::sparse_attn_kv_split: ", attention_split)] {
+            for (ne, builds) in [([512, 70, 1, 1], true), ([511, 70, 1, 1], false), ([512, 0, 1, 1], false),
+                                 ([512, 35, 2, 1], false)] {
+                let r = Rec::new();
+                let of = sparse.iter().enumerate().map(|(k, &t)| tensor(&r, if k < 11 { t } else { plain(F16, ne) }));
+                let made = call(&r, &of.map(|t| t.expect("a tensor")).collect::<Vec<_>>());
+                assert!(if builds { made.is_ok() } else { made.is_err_and(|e| e.starts_with(what)) }, "{what}{ne:?}");
             }
         }
         // a weight of no elements whose other dims' product is past an i64: an Err, and no overflow

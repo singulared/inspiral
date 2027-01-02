@@ -234,6 +234,11 @@ macro_rules! for_each_kernel {
     sparse_attn_kv [sparse_attn_kv] {
         q: $crate::In<f32>, gate: $crate::In<f32>, k: $crate::In<$crate::F16>, v: $crate::In<$crate::F16>,
         cells: $crate::In<i32>, mask: $crate::In<f32>, out: $crate::Out<f32>, n_sel: u32, s_head: u32, s_row: u32 }
+    sparse_attn_kv_part [sparse_attn_kv_part] {
+        q: $crate::In<f32>, k: $crate::In<$crate::F16>, v: $crate::In<$crate::F16>, cells: $crate::In<i32>,
+        mask: $crate::In<f32>, part: $crate::Out<f32>, n_sel: u32, pieces: u32 }
+    sparse_attn_kv_fold [sparse_attn_kv_fold] {
+        part: $crate::In<f32>, gate: $crate::In<f32>, out: $crate::Out<f32>, pieces: u32, s_head: u32, s_row: u32 }
 
     // ---- the lightning indexer and its top-k ----
     lid_scores [lid_scores] {

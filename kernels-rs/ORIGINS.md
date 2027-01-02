@@ -57,7 +57,7 @@ A file name below without a directory is in `ggml/src/ggml-cuda/` for ggml and P
 | `hc.rs` | design, comparison and original | ExLlamaV3: the design of Kyojin's mHC kernel (`exllamav3/exllamav3_ext/hc_mix.cu`): the Sinkhorn on 16 lanes of one wave, one lane per element of the comb, and partial sums before a finish. ggml: the arithmetic of the comb follows `dsv4_hc_comb_f32` (`dsv4-hc.cu`) in order (comparison), and the packed row is that of this project's own mix operation. The mix on the tensor cores is original. |
 | `residual.rs` | original | |
 | `ngram.rs` | original | |
-| `sparse.rs` | original | |
+| `sparse.rs` | original and design | ExLlamaV3: `part` and `fold` have the design of `sparse_split.rs`'s: a token's cells split over several blocks, and a largest score, a mass and sums for each put together in a second launch. `part`'s arithmetic is that of `attention`, which is original, as are the other kernels; `fold`'s is that of `sparse_split.rs`'s. |
 | `wmma.rs` | original | The `v_wmma` lane layout is AMD's, from its ISA documentation. |
 | `lib.rs` | original and port | The entry points; most bodies call their module's kernel. ggml: `lid_scores_v`, the body of `lid_scores`, follows the block of `lightning_indexer_kernel_vec` (`lightning-indexer.cu`): 8 waves of 8 keys, Q and w staged in LDS, each wave's scores written back together with the mask. |
 
@@ -76,7 +76,7 @@ A file name below without a directory is in `ggml/src/ggml-cuda/` for ggml and P
 | `hc.rs` | comparison | ggml: the semantics of `dsv4_hc_post_f32`, and the packed row of this project's own mix operation. |
 | `residual.rs` | original | |
 | `ngram.rs` | original | |
-| `sparse.rs` | original | |
+| `sparse.rs` | original and design | ExLlamaV3: the two launches of `sparse_attn_kv_part` and `sparse_attn_kv_fold` are Kyojin's design, as those of `dsa.rs`. The others are original. |
 | `legacy.rs` | design and comparison | ggml: the bitonic network of `argsort.cu`; rocPRIM's order; the EXL3 format. |
 
 ## `check/src`

@@ -14,7 +14,8 @@ use std::ptr::null;
 
 use half::f16;
 use inspiral_kernel_abi::k::{
-    block_scores, rms_norm_rope, rows_mean, sel_expand, sparse_attn_kv, topk_bitonic, topk_radix,
+    block_scores, rms_norm_rope, rows_mean, sel_expand, sparse_attn_kv, sparse_attn_kv_fold, sparse_attn_kv_part,
+    topk_bitonic, topk_radix,
 };
 use inspiral_kernel_abi::{self as abi, In, KernelId, Maybe, Out};
 use inspiral_qwen4::rope::Rope;
@@ -56,6 +57,9 @@ const INDEX_HEAD: usize = abi::block_scores::HEAD_DIM;
 const BLOCK: usize = abi::rows_mean::ROWS as usize;
 const PAIRS: usize = 32;
 const BASE: f32 = 1e7;
+const PIECE: usize = abi::sparse_attn_kv_part::PIECE;
+/// The most tokens that a step of Qwen4 has, whose attention is the split one.
+const STEP: usize = 8;
 const NORM_EPS: f32 = 1e-6;
 
 /// A fault that the comparison with the reference must see.
@@ -70,6 +74,24 @@ enum Fault {
     Ties,
     /// Each head has the gate of the head before it.
     Gate,
+}
+
+/// The forms of the attention.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Form {
+    /// `sparse_attn_kv`, a block for each token.
+    Whole,
+    /// `sparse_attn_kv_part` and `sparse_attn_kv_fold`, a block for each piece of a token's cells.
+    Split,
+}
+
+impl Display for Form {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Whole => "sparse_attn_kv",
+            Self::Split => "sparse_attn_kv_part and _fold",
+        })
+    }
 }
 
 /// All checks of the sparse attention.
@@ -98,12 +120,20 @@ pub fn check(device: &Device) -> Result<Vec<Outcome>, Box<dyn Error>> {
         let problem = problem.unwrap_or_else(|| "each choice in the order of the scores and the blocks".to_owned());
         outcomes.push((what, right, format!("a score off by {worst:.1e} at most, {problem}")));
     }
-    for cells in [1, 31, 99, 2051] {
-        let (worst, empty) = check_attention(device, cells)?;
-        let what = format!("sparse_attn_kv over {cells} cells");
-        let detail = format!("a head off by {worst:.1e} at most; without a cell {empty}");
-        outcomes.push((what, worst <= ATTENTION_TOLERANCE && empty == "0", detail));
+    // Some sizes, the model's, and around a piece of the split form, as many pieces as its second launch takes at once,
+    // and one more.
+    let at_once = abi::sparse_attn_kv_fold::STEP * PIECE;
+    let sizes = [1, 31, 99, PIECE - 1, PIECE, PIECE + 1, at_once, at_once + 1, 2051];
+    let cases = [Form::Whole, Form::Split].map(|form| sizes.map(|cells| (form, cells)));
+    for (form, cells) in cases.into_iter().flatten() {
+        let Attended { worst, empty, moved } = check_attention(device, form, cells)?;
+        let right = worst <= ATTENTION_TOLERANCE && empty == "0" && moved == 0;
+        let detail =
+            format!("a head off by {worst:.1e} at most; without a cell {empty}; {moved} tokens have other bits alone");
+        outcomes.push((format!("{form} over {cells} cells"), right, detail));
     }
+    outcomes.extend(control_cells(device)?);
+    outcomes.extend(check_nan(device)?);
 
     // A prefill, then tokens alone, a few at once, and a chunk that fills no group of the indexer.
     let chunks = [150, 1, 1, 1, 1, 5, 2, 90];
@@ -469,7 +499,7 @@ fn check_choice(device: &Device, blocks: usize) -> Result<(f64, Option<String>),
     Ok((worst, problem))
 }
 
-/// What `sparse_attn_kv` takes: `[tokens][HEADS][HEAD]` and its gate at the strides `gate_strides`, the caches of rows
+/// What the attention takes: q `[tokens][HEADS][HEAD]` and its gate at the strides `gate_strides`, the caches of rows
 /// of 512, and for each token as many cells and masks.
 struct Attention<'a> {
     q: &'a [f32],
@@ -481,9 +511,8 @@ struct Attention<'a> {
     mask: &'a [f32],
 }
 
-/// `sparse_attn_kv` of some tokens.
-fn attend(device: &Device, of: &Attention<'_>) -> Result<Vec<f32>, Box<dyn Error>> {
-    let id = KernelId::sparse_attn_kv;
+/// The attention of some tokens.
+fn attend(device: &Device, form: Form, of: &Attention<'_>) -> Result<Vec<f32>, Box<dyn Error>> {
     let tokens = of.q.len() / (HEADS * HEAD);
     let rows = of.k.len() / ROW;
     let real = of
@@ -496,6 +525,42 @@ fn attend(device: &Device, of: &Attention<'_>) -> Result<Vec<f32>, Box<dyn Error
     let (k, v) = (device.buffer(of.k)?, device.buffer(of.v)?);
     let (cells, mask) = (device.buffer(of.cells)?, device.buffer(of.mask)?);
     let out = floats(device, of.q.len())?;
+    let n_sel = (of.cells.len() / tokens) as u32;
+    let [s_head, s_row] = of.gate_strides.map(|stride| stride as u32);
+    if form == Form::Split {
+        let pieces = n_sel.div_ceil(PIECE as u32);
+        let part = floats(device, tokens * pieces as usize * abi::sparse_attn_kv_part::PART)?;
+        let args = sparse_attn_kv_part::Args {
+            q: In(q.as_ptr()),
+            k: In(k.as_ptr().cast()),
+            v: In(v.as_ptr().cast()),
+            cells: In(cells.as_ptr()),
+            mask: In(mask.as_ptr()),
+            part: Out(part.as_ptr().cast()),
+            n_sel,
+            pieces,
+        };
+        let (threads, lds) = (abi::sparse_attn_kv_part::BLOCK, abi::sparse_attn_kv_part::LDS_BYTES);
+        let id = KernelId::sparse_attn_kv_part;
+        // SAFETY: the buffers have these sizes, and each cell that is not masked is a row of both caches.
+        unsafe { device.run::<sparse_attn_kv_part::K>(id, &args, launch([pieces, tokens as u32, 1], threads, lds)) }?;
+        part.read(id)?;
+        let args = sparse_attn_kv_fold::Args {
+            part: In(part.as_ptr().cast()),
+            gate: In(gate.as_ptr()),
+            out: Out(out.as_ptr().cast()),
+            pieces,
+            s_head,
+            s_row,
+        };
+        let (threads, lds) = (abi::sparse_attn_kv_fold::BLOCK, abi::sparse_attn_kv_fold::LDS_BYTES);
+        let blocks = [HEADS as u32, tokens as u32, 1];
+        let id = KernelId::sparse_attn_kv_fold;
+        // SAFETY: as above, and the launch before wrote every part.
+        unsafe { device.run::<sparse_attn_kv_fold::K>(id, &args, launch(blocks, threads, lds)) }?;
+        return read(&out, id);
+    }
+    let id = KernelId::sparse_attn_kv;
     let args = sparse_attn_kv::Args {
         q: In(q.as_ptr()),
         gate: In(gate.as_ptr()),
@@ -504,9 +569,9 @@ fn attend(device: &Device, of: &Attention<'_>) -> Result<Vec<f32>, Box<dyn Error
         cells: In(cells.as_ptr()),
         mask: In(mask.as_ptr()),
         out: Out(out.as_ptr().cast()),
-        n_sel: (of.cells.len() / tokens) as u32,
-        s_head: of.gate_strides[0] as u32,
-        s_row: of.gate_strides[1] as u32,
+        n_sel,
+        s_head,
+        s_row,
     };
     let launch = launch(
         [tokens as u32, 1, 1],
@@ -520,8 +585,8 @@ fn attend(device: &Device, of: &Attention<'_>) -> Result<Vec<f32>, Box<dyn Error
 
 /// Tokens over `n` cells, against the formula: scores that lie close, scores so far apart that one cell has nearly all,
 /// with the best cells last, masks added to the scores, scattered masks, one cell alone, and none. Masked cells name a
-/// row of NaN. Gives the worst head and what the token without a cell has.
-fn check_attention(device: &Device, n: usize) -> Result<(f64, String), Box<dyn Error>> {
+/// row of NaN.
+fn check_attention(device: &Device, form: Form, n: usize) -> Result<Attended, Box<dyn Error>> {
     let (tokens, rows) = (7, 2300);
     let mut random = Random(n as u64);
     let mut signed = |len: usize| -> Vec<f32> { (0..len).map(|_| random.signed()).collect() };
@@ -570,7 +635,13 @@ fn check_attention(device: &Device, n: usize) -> Result<(f64, String), Box<dyn E
         cells: &cells,
         mask: &mask,
     };
-    let found = attend(device, &of)?;
+    let found = attend(device, form, &of)?;
+    let mut moved = 0;
+    for (at, among) in found.as_chunks::<{ HEADS * HEAD }>().0.iter().enumerate() {
+        let alone = attend(device, form, &of.token(at, n))?;
+        let bits = |values: &[f32]| -> Vec<u32> { values.iter().map(|value| value.to_bits()).collect() };
+        moved += usize::from(bits(among) != bits(&alone));
+    }
     let (mut worst, mut empty) = (0.0_f64, "0".to_owned());
     for (place, found) in found.as_chunks::<HEAD>().0.iter().enumerate() {
         let (at, head) = (place / HEADS, place % HEADS);
@@ -584,10 +655,137 @@ fn check_attention(device: &Device, n: usize) -> Result<(f64, String), Box<dyn E
         let found: Vec<f64> = found.iter().map(|&value| value.into()).collect();
         worst = worst.max(most([distance(&found, &expected)]));
     }
-    Ok((worst, empty))
+    Ok(Attended { worst, empty, moved })
+}
+
+/// A check that cannot fail shows nothing: each form must be off if one cell with much weight is another one, in the
+/// first piece and in the last.
+fn control_cells(device: &Device) -> Result<Vec<Outcome>, Box<dyn Error>> {
+    let (n, rows) = (2051, 2300);
+    let mut random = Random(5);
+    let mut signed = |len: usize| -> Vec<f32> { (0..len).map(|_| random.signed()).collect() };
+    let (q, gate) = (signed(HEADS * HEAD), signed(HEADS * HEAD));
+    let (k, v) = (halves(&signed(rows * ROW)), halves(&signed(rows * ROW)));
+    let cells: Vec<i32> = (0..n as i32).collect();
+    let mut outcomes = Vec::new();
+    for form in [Form::Whole, Form::Split] {
+        for at in [0, n - 1] {
+            // Only 4 cells at each end count.
+            let mask: Vec<f32> = (0..n)
+                .map(|cell| {
+                    if (4..n - 4).contains(&cell) {
+                        f32::NEG_INFINITY
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let of = |cells| Attention {
+                q: &q,
+                gate: &gate,
+                gate_strides: [HEAD, HEADS * HEAD],
+                k: &k,
+                v: &v,
+                cells,
+                mask: &mask,
+            };
+            let mut others = cells.clone();
+            others[at] = rows as i32 - 1;
+            let found = attend(device, form, &of(&others))?;
+            let off = found.as_chunks::<HEAD>().0.iter().enumerate().map(|(head, found)| {
+                let found: Vec<f64> = found.iter().map(|&value| value.into()).collect();
+                distance(&found, &of(&cells).formula(0, head, n))
+            });
+            let off = most(off);
+            let what = format!("control: {form} with another cell {at} must be off");
+            outcomes.push((
+                what,
+                off > 10.0 * ATTENTION_TOLERANCE,
+                format!("a head off by {off:.1e}"),
+            ));
+        }
+    }
+    Ok(outcomes)
+}
+
+/// A NaN that counts must come out of each form, and only in the heads that read it: one in a query, where the head has
+/// no largest score, and one in the key of a cell, in a piece of its own and among others.
+fn check_nan(device: &Device) -> Result<Vec<Outcome>, Box<dyn Error>> {
+    let (n, rows, head) = (2051, 2300, 11);
+    let mut random = Random(6);
+    let mut signed = |len: usize| -> Vec<f32> { (0..len).map(|_| random.signed()).collect() };
+    let (q, gate) = (signed(HEADS * HEAD), signed(HEADS * HEAD));
+    let (k, v) = (halves(&signed(rows * ROW)), halves(&signed(rows * ROW)));
+    let cells: Vec<i32> = (0..n as i32).collect();
+    let none = vec![0.0; n];
+    // Of the last piece only one cell counts.
+    let alone: Vec<f32> = (0..n)
+        .map(|cell| {
+            if (n / PIECE * PIECE..n - 1).contains(&cell) {
+                f32::NEG_INFINITY
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let mut outcomes = Vec::new();
+    for form in [Form::Whole, Form::Split] {
+        for (what, cell, mask) in [
+            ("a query", None, &none),
+            ("the key of cell 300", Some(300), &none),
+            ("the key of the only cell of a piece", Some(n - 1), &alone),
+        ] {
+            let (mut q, mut k) = (q.clone(), k.clone());
+            match cell {
+                None => q[head * HEAD + 5] = f32::NAN,
+                Some(cell) => k[cell * ROW + head / (HEADS / KEY_HEADS) * HEAD + 5] = f16::NAN,
+            }
+            let of = Attention {
+                q: &q,
+                gate: &gate,
+                gate_strides: [HEAD, HEADS * HEAD],
+                k: &k,
+                v: &v,
+                cells: &cells,
+                mask,
+            };
+            let found = attend(device, form, &of)?;
+            let reads = |at: usize| match cell {
+                None => at == head,
+                Some(_) => at / (HEADS / KEY_HEADS) == head / (HEADS / KEY_HEADS),
+            };
+            let heads = found.as_chunks::<HEAD>().0.iter().enumerate();
+            let wrong = heads.filter(|(at, found)| found.iter().any(|value| value.is_nan() != reads(*at)));
+            let wrong = wrong.count();
+            let what = format!("{form} with a NaN in {what}");
+            outcomes.push((what, wrong == 0, format!("{wrong} heads are wrong")));
+        }
+    }
+    Ok(outcomes)
+}
+
+/// How an attention compares with its formula.
+struct Attended {
+    /// The distance of the furthest head.
+    worst: f64,
+    /// What the token without a cell has.
+    empty: String,
+    /// The tokens that have other bits alone than among the others.
+    moved: usize,
 }
 
 impl Attention<'_> {
+    /// The token `at` alone, of `n` cells.
+    fn token(&self, at: usize, n: usize) -> Attention<'_> {
+        Attention {
+            q: &self.q[at * HEADS * HEAD..][..HEADS * HEAD],
+            gate: &self.gate[at * self.gate_strides[1]..],
+            cells: &self.cells[at * n..][..n],
+            mask: &self.mask[at * n..][..n],
+            ..*self
+        }
+    }
+
     /// The output of the token `at` in the head `head`, in f64, over its `n` cells.
     fn formula(&self, at: usize, head: usize, n: usize) -> Vec<f64> {
         let q = &self.q[(at * HEADS + head) * HEAD..][..HEAD];
@@ -977,7 +1175,8 @@ impl Layer {
             cells: &cells,
             mask: &mask,
         };
-        let output = attend(device, &of)?;
+        let form = if range.len() <= STEP { Form::Split } else { Form::Whole };
+        let output = attend(device, form, &of)?;
         let n = cells.len() / range.len();
         let of_tokens = cells.chunks_exact(n).zip(mask.chunks_exact(n)).map(|(cells, mask)| {
             let real = cells.iter().zip(mask).filter(|(_, mask)| **mask == 0.0);

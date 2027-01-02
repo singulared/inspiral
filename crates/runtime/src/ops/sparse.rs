@@ -9,7 +9,7 @@
 //! 2. A block's key is `rows_mean` of its tokens' raw keys, then `rms_norm_rope` at the position of its first token.
 //! 3. `block_choice` scores the blocks that a token sees and takes the best, and `chosen_cells` gives their cells, with
 //!    the tokens after the last complete block.
-//! 4. `sparse_attn_kv` attends to those cells.
+//! 4. `sparse_attn_kv` attends to those cells, or `sparse_attn_kv_split` for a step of a few tokens.
 //!
 //! A `Choice` and a `Chosen` are made by these builders alone. So the cells and the mask of an attention are of one
 //! choice, at the positions it was made for. One thing is the caller's: that no launch writes to the positions between
@@ -20,6 +20,7 @@ use inspiral_kernel_abi::{block_scores, rows_mean, sparse_attn_kv, topk_radix};
 use super::dsa::sel_expand;
 use super::weights::same_recording;
 use super::{fits, ins, product, strided};
+use crate::kernels::sparse_attn_kv_part_floats;
 use crate::lk::{DstEff, Eff, Lk};
 use crate::rec::{Desc, Out, Rec, Recording, Tn};
 use crate::tensor::Ty;
@@ -215,8 +216,35 @@ pub fn chosen_cells(ctx: &Rec, choice: &Choice, cells: Tn, ends: Tn, base: Optio
 /// In every run, each of the cells of `chosen` whose mask is not −inf is a row of `k` and `v`: 0 <= cell < their dim 1.
 /// The kernel reads there and does not check it; it does not read a cell whose mask is −inf.
 pub unsafe fn sparse_attn_kv(ctx: &Rec, q: Tn, gate: Tn, k: Tn, v: Tn, chosen: &Chosen) -> Result<Tn, String> {
+    let ne = attends(ctx, [q, gate, k, v], chosen, "sparse::sparse_attn_kv")?;
+    ctx.node(Lk::SparseAttnKv, Ty::F32, &ne, &ins(&[q, gate, k, v, chosen.cells, chosen.mask]), Out::New, DstEff::Full,
+             "sparse_attn_kv")
+}
+
+/// `sparse_attn_kv` for a few tokens, with the same arguments and the same shape out: a token's cells are split over
+/// several blocks, where the other's one block a token leaves most of the GPU idle, and a second launch puts the pieces
+/// together. At 2,051 cells it is the faster one for up to 8 tokens, four times so for one, and the slower one for 16.
+///
+/// A token has the same bits alone and beside others. They hang on the kernels' cut of the cells
+/// (`abi::sparse_attn_kv_part::PIECE` and `abi::sparse_attn_kv_fold::STEP`), and are not `sparse_attn_kv`'s. It takes
+/// 165 KB of scratch a token at 2,051 cells.
+///
+/// # Safety
+/// In every run, each of the cells of `chosen` whose mask is not −inf is a row of `k` and `v`: 0 <= cell < their dim 1.
+/// The kernel reads there and does not check it; it does not read a cell whose mask is −inf.
+pub unsafe fn sparse_attn_kv_split(ctx: &Rec, q: Tn, gate: Tn, k: Tn, v: Tn, chosen: &Chosen) -> Result<Tn, String> {
+    let ne = attends(ctx, [q, gate, k, v], chosen, "sparse::sparse_attn_kv_split")?;
+    let floats = sparse_attn_kv_part_floats(fits(chosen.n)?, fits(chosen.queries)?);
+    let part = ctx.leaf(Ty::F32, &[floats as i64])?;
+    let src = [(q, Eff::In), (gate, Eff::In), (k, Eff::In), (v, Eff::In), (chosen.cells, Eff::In),
+               (chosen.mask, Eff::In), (part, Eff::Scratch)];
+    ctx.node(Lk::SparseAttnKvSplit, Ty::F32, &ne, &src, Out::New, DstEff::Full, "sparse_attn_kv_split")
+}
+
+/// The shape of q and of the result for an attention over `chosen`, if its q, gate, k and v have the shapes that
+/// `sparse_attn_kv` says.
+fn attends(ctx: &Rec, [q, gate, k, v]: [Tn; 4], chosen: &Chosen, what: &str) -> Result<[i64; 4], String> {
     use sparse_attn_kv::{HEADS, HEAD_DIM, KEY_HEADS};
-    let what = "sparse::sparse_attn_kv";
     same_recording(ctx, chosen.of, what)?;
     let [dq, dg, dk, dv] = [q, gate, k, v].map(|t| ctx.d(t));
     let ne = [HEAD_DIM as i64, HEADS as i64, chosen.queries, 1];
@@ -229,6 +257,5 @@ pub unsafe fn sparse_attn_kv(ctx: &Rec, q: Tn, gate: Tn, k: Tn, v: Tn, chosen: &
                             [{row}, rows] contiguous, for {} cells a query; got {dq:?}, {dg:?}, {dk:?}, {dv:?}",
                            chosen.n));
     }
-    ctx.node(Lk::SparseAttnKv, Ty::F32, &ne, &ins(&[q, gate, k, v, chosen.cells, chosen.mask]), Out::New, DstEff::Full,
-             "sparse_attn_kv")
+    Ok(ne)
 }

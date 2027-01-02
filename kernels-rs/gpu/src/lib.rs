@@ -1306,6 +1306,21 @@ sparse_attn_kv! {
     unsafe { sparse::attention(q, gate, k.cast(), v.cast(), cells, mask, out, n_sel, s_head, s_row) }
 } }
 
+sparse_attn_kv_part! {
+    /// A piece of a token's attention over the chosen cells, `abi::sparse_attn_kv_part`.
+    (Args { q: In(q), k: In::<F16>(k), v: In::<F16>(v), cells: In(cells), mask: In(mask), part: Out(part), n_sel,
+            pieces }) => {
+    gpu::guard(abi::sparse_attn_kv_part::BLOCK, abi::sparse_attn_kv_part::LDS_BYTES);
+    unsafe { sparse::part(q, k.cast(), v.cast(), cells, mask, part, n_sel, pieces) }
+} }
+
+sparse_attn_kv_fold! {
+    /// The pieces of each token's attention put together, `abi::sparse_attn_kv_fold`.
+    (Args { part: In(part), gate: In(gate), out: Out(out), pieces, s_head, s_row }) => {
+    gpu::guard(abi::sparse_attn_kv_fold::BLOCK, abi::sparse_attn_kv_fold::LDS_BYTES);
+    unsafe { sparse::fold(part, gate, out, pieces, s_head, s_row) }
+} }
+
 sparse_attn_part! {
     /// A piece of a token's sparse attention, `abi::sparse_attn_part`.
     (Args { q: In(q), kv: In::<F16>(kv), cells: In(cells), mask: In(mask), part: Out(part), n_sel, pieces, scale }) => {

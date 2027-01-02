@@ -101,7 +101,7 @@ fn abi_hash_is_stable() {
     // offsets and sizes to the code object; only a reading of the bodies holds the kinds). The device's entries and the
     // host's `Args` both follow the list, by field name, so a change reaches both sides at once; the pin makes it
     // deliberate, and the hash names the ABI in the build's records and logs
-    assert_eq!(ABI_HASH, 0xcae9_a15f_f1a6_d83d, "the kernel list changed: check each changed field's kind against \
+    assert_eq!(ABI_HASH, 0x9b97_3d2c_7a62_d7cf, "the kernel list changed: check each changed field's kind against \
                                                  its kernel's body, then pin the new hash here");
 }
 

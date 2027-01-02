@@ -22,7 +22,7 @@ struct Lds32([u32; 8]);
 /// exp(x − most), for an x that is not above `most`. 0 for an x of −inf, also where `most` is −inf too: a cell that
 /// does not count, and a head that had no cell yet.
 #[inline(always)]
-fn share(x: f32, most: f32) -> f32 { if x == f32::NEG_INFINITY { 0.0 } else { expf_fast(x - most) } }
+pub(crate) fn share(x: f32, most: f32) -> f32 { if x == f32::NEG_INFINITY { 0.0 } else { expf_fast(x - most) } }
 
 /// The body of `sparse_attn_part`.
 #[inline(always)]
