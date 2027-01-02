@@ -16,9 +16,10 @@ use crate::error::Error;
 use crate::graph::{CHUNK_ROWS, STEP_ROWS};
 use crate::states::{BlockRow, Bound, CellRow, Position};
 
-/// The fewest tokens that [`Chunk::cut`] takes at once as more than a step. Few tokens go faster in steps. Where that
-/// changes is not measured yet: this number is a first guess.
-const LARGE: usize = 64;
+/// The fewest tokens that [`Chunk::cut`] takes at once as more than a step. Fewer go faster in steps. Measured on a
+/// Radeon 8060S, after 2,048 tokens and after 16,384: 24 tokens take 184 to 192 ms in steps and 207 to 212 in one
+/// chunk, and 32 take 245 to 248 ms in steps and 219 to 225 in one.
+const LARGE: usize = 32;
 
 /// Tokens of a text that follow one another. Up to [`STEP_ROWS`] of them are a step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +55,7 @@ impl Chunk {
     }
 
     /// The chunks that take the `tokens` tokens from the one at `from` on, one after another: each as many as it can
-    /// have, which is [`CHUNK_ROWS`]. Fewer than 64 tokens at the end go in steps of up to [`STEP_ROWS`].
+    /// have, which is [`CHUNK_ROWS`]. Fewer than 32 tokens at the end go in steps of up to [`STEP_ROWS`].
     ///
     /// # Errors
     ///
@@ -470,10 +471,10 @@ mod tests {
         assert_eq!(cut(2048), [2048]);
         assert_eq!(cut(4096), [2048, 2048]);
         assert_eq!(cut(4097), [2048, 2048, 1]);
-        // A rest of 64 tokens is one chunk, and one of fewer goes in steps.
-        assert_eq!(cut(64), [64]);
-        assert_eq!(cut(63), [8, 8, 8, 8, 8, 8, 8, 7]);
-        assert_eq!(cut(2048 + 64), [2048, 64]);
+        // A rest of 32 tokens is one chunk, and one of fewer goes in steps.
+        assert_eq!(cut(32), [32]);
+        assert_eq!(cut(31), [8, 8, 8, 7]);
+        assert_eq!(cut(2048 + 32), [2048, 32]);
         assert_eq!(cut(2048 + 17), [2048, 8, 8, 1]);
         assert!(Chunk::cut(Position(0), 0).is_err());
     }
