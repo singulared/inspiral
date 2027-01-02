@@ -175,7 +175,7 @@ impl BlockRow {
 }
 
 /// The most tokens of a text: the kernels have a position in `f32`, which holds the whole numbers up to here.
-const MOST_CELLS: usize = 1 << 24;
+pub const MOST_CELLS: usize = 1 << 24;
 
 /// The memory of the states of one text of up to [`Bound::cells`] tokens.
 ///

@@ -19,15 +19,17 @@ The reference has run the text model of **Qwen4-35B-A3B** from a published EXL3 
 The published BF16 weights have not been run. The [development history](docs/history.md) covers the comparison
 with ExLlamaV3, experiments with expert precision and the migration from ggml.
 
-The GPU runtime (`crates/runtime`) and its kernels (`kernels-rs`) are here. No program in this repository runs a
-model on them yet (see the plan).
+`inspiral-qwen4-gpu` runs the same pack on the GPU: it goes on with a text or answers a question. On the first 4,096
+tokens of the WikiText-2 raw test set, it gave **6.25 perplexity** and the CPU reference 6.23. On a Radeon 8060S it
+took 1.8 s for a prompt of 2,048 tokens, about as long as ExLlamaV3 1.7.4, and then wrote 37 to 38 tokens a second.
+ExLlamaV3 wrote 47 with the same pack. So the idea above is not shown yet. The
+[development history](docs/history.md) has the details and says where the time goes.
 
 ## Plan
 
 The runtime and kernels first ran GLM-5.3-Flash in a separate engine. The kernels of Qwen4's operations are here too,
 each checked against the CPU reference. `crates/qwen4-gpu` puts them together: it loads the weights of an EXL3 pack to
-the GPU and runs the model over a text, the prompt in chunks and then one token at a time. A program that writes text
-with it follows.
+the GPU and runs the model over a text, the prompt in chunks and then one token at a time.
 
 The CPU reference follows the published model description and configuration. Hugging Face transformers is used
 only as a test oracle: it supplies outputs for small random models. The MTP layer waits for a reference
@@ -42,7 +44,7 @@ implementation that runs it. A GGUF loader and a Rust converter for EXL3, the qu
 | `crates/loader`    | `inspiral-loader`: reads safetensors checkpoints (headers, tensors and rows)      |
 | `crates/mix`       | `inspiral-mix`: writes a pack in which some experts have more bits                |
 | `crates/qwen4`     | `inspiral-qwen4`: the CPU reference for Qwen4                                     |
-| `crates/qwen4-gpu` | `inspiral-qwen4-gpu`: Qwen4 on the GPU: weights, states, layers, prefill, decode  |
+| `crates/qwen4-gpu` | `inspiral-qwen4-gpu`: Qwen4 on the GPU, and the program that runs it              |
 | `crates/replay`    | `inspiral-replay`: runs token sequences with experts of two precisions            |
 | `crates/runtime`   | `inspiral-runtime`: the GPU runtime: recorder, plans, executor, memory, libraries |
 | `crates/tokenizer` | `inspiral-tokenizer`: the tokenizer of Qwen4                                      |
@@ -161,6 +163,32 @@ cargo fmt --manifest-path crates/qwen4-gpu/Cargo.toml --check
 cargo clippy --manifest-path crates/qwen4-gpu/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path crates/qwen4-gpu/Cargo.toml
 ```
+
+## Running Qwen4 on the GPU
+
+The program needs a gfx1151 GPU with about 19 GiB of memory for it, ROCm with HIP and hipBLASLt (ROCm 10 was used
+here), and the directory of an EXL3 pack of Qwen4-35B-A3B. The results above are for
+`turboderp/Qwen4-35B-A3B-exl3`, branch `4.17bpw_h5_ng8`.
+
+```sh
+cargo build --release --manifest-path crates/qwen4-gpu/Cargo.toml
+cd crates/qwen4-gpu/target/release
+echo "Why is the sky blue?" | ./inspiral-qwen4-gpu write PACK --chat
+./inspiral-qwen4-gpu time PACK TEXT
+./inspiral-qwen4-gpu compare PACK TEXT
+```
+
+`write` writes the text that follows the prompt, and with `--chat` the answer to a question, after the model's thoughts.
+It always takes the likeliest token, and stops after 1,024 tokens. The thoughts count too, and those about a hard
+question can be longer, so give it more tokens, such as `--tokens 16000`.
+
+`time` measures a prompt and the tokens after it, and `compare` holds the GPU to the CPU reference, both on the first
+tokens of the file `TEXT`. For 4,096 tokens `compare` takes about two minutes, most of them on the CPU, and 6 GiB of
+host memory.
+
+The first start measures which products of hipBLASLt are the fastest on the machine and keeps the choices in
+`inspiral/hipblaslt.tsv` in the user's cache directory. With the same choices, a prompt gave the same text twice. Other
+choices round differently, so it can give another text on another machine or with another version of ROCm.
 
 ## License
 

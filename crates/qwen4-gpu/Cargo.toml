@@ -19,10 +19,11 @@ inspiral-kernel-abi = { path = "../../kernels-rs/abi" }
 inspiral-loader = { path = "../loader" }
 inspiral-qwen4 = { path = "../qwen4" }
 inspiral-runtime = { path = "../runtime" }
+inspiral-tokenizer = { path = "../tokenizer" }
+ndarray = "0.17"
 
 [dev-dependencies]
 half = "2"
-ndarray = "0.17"
 # A backend without a GPU, whose device memory is host memory.
 inspiral-runtime = { path = "../runtime", features = ["test-support"] }
 safetensors = { version = "0.8", default-features = false }

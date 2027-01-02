@@ -1,6 +1,6 @@
 # Development history
 
-*July–December 2026. For current capabilities and build instructions, see the [README](../README.md).*
+*July 2026 – January 2027. For current capabilities and build instructions, see the [README](../README.md).*
 
 inspiral began with a question about decoding on AMD Strix Halo (`gfx1151`). How many weight bytes must the GPU
 read for each token the model accepts? This led to two lines of work. The first was a Rust engine for
@@ -194,3 +194,29 @@ different workloads. The n-gram table occupies about 20.8 GB across 128 shards, 
 508 MB per token before cache reuse. The n-gram indices depend on the tokens alone, and the second layer (layer 1)
 is the first to need the rows. The loader could therefore request them while layer 0 runs. These are layout
 estimates. The study had not measured streaming throughput or end-to-end latency.
+
+### The whole model on the GPU
+
+On 2 January 2027, `inspiral-qwen4-gpu compare` ran the first 4,096 tokens of the WikiText-2 raw test set on a
+Radeon 8060S and on the CPU reference. In chunks of 2,048, the mean KL divergence from
+the reference over all tokens was 0.0090 (median 0.0020), and the perplexity 6.255 against 6.233. The second half,
+one token at a time, gave 0.0076 (median 0.0023) and 7.890 against 7.898. Each token's loss changed by 0.150 (root mean
+square) in chunks and by 0.145 in single steps. Four runs of ExLlamaV3 on the same tokens changed it by 0.171 to 0.188,
+so token by token the GPU is closer to the reference than they are. Their perplexities, 6.225 to 6.248, are closer to
+6.233 than 6.255 is. That difference is a mean loss change of 0.0035, about 1.5 times its standard error of 0.0023
+(computed as if the tokens were independent), so it can be chance.
+
+For the speed, both engines got the same prompt of 2,048 tokens and wrote 512 more, always the likeliest token, in
+turns and twice each:
+
+| | Prompt | Tokens written per second |
+|---|---:|---:|
+| `inspiral-qwen4-gpu` | 1.77 s, 1.82 s | 37.1, 38.4 |
+| ExLlamaV3 1.7.4 | 1.71 s, 1.79 s | 46.8, 46.5 |
+
+A trace of the single steps shows 1,200 kernel launches in about 27 ms, with the tracing. The products with the 8-bit
+matrices take 37% of the time, the routed experts 15%, the gated residual 15%, the chosen cells of the sparse
+attention 6% and the output head 6%. Large matrices are read at 150 to 200 GB/s, which is near the limit of the
+memory. Small ones reach 70 to 125 GB/s, and each launch starts about 2 µs after the one before it ended. ExLlamaV3's
+source has kernels that join several of these launches. Whether they explain the difference was not measured, because
+two profilers recorded nothing from it.
